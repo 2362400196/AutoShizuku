@@ -12,6 +12,7 @@ import com.shizuku.toolbox.BuildConfig;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.record.RecordingStore;
+import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.UiTreeService;
 
 import org.json.JSONArray;
@@ -97,12 +98,13 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"tap\","
-            + "  \"description\": \"点击屏幕上的指定坐标。\","
+            + "  \"description\": \"点击屏幕上的指定坐标。可选 highlight=true 时点击前在目标处闪一个红色高亮圈（便于肉眼确认点对了位置）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"x\": {\"type\": \"integer\", \"description\": \"X 坐标（像素）\"},"
-            + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"}"
+            + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"},"
+            + "      \"highlight\": {\"type\": \"boolean\", \"description\": \"点击前闪高亮圈，默认 false\"}"
             + "    },"
             + "    \"required\": [\"x\", \"y\"]"
             + "  }"
@@ -270,6 +272,16 @@ public final class McpCore {
             + "    },"
             + "    \"required\": [\"name\"]"
             + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"pick_element\","
+            + "  \"description\": \"【需要悬浮球】进入手机端元素选取模式：屏幕出现提示条，用户点按任意控件，工具返回该点坐标与控件信息（文本/desc/类名/边界，走无障碍）。适合让用户手动指出目标，AI 再用 tap 精准点击。超时或取消返回错误。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"timeout\": {\"type\": \"integer\", \"minimum\": 5, \"maximum\": 60, \"description\": \"等待用户点选的秒数，默认 30\"}"
+            + "    }"
+            + "  }"
             + "}"
             + "]";
 
@@ -362,6 +374,9 @@ public final class McpCore {
                         break;
                     case "tap":
                         content = toolTap(args);
+                        break;
+                    case "pick_element":
+                        content = toolPickElement(args);
                         break;
                     case "swipe":
                         content = toolSwipe(args);
@@ -498,9 +513,79 @@ public final class McpCore {
         }
     }
 
+    /**
+     * 元素选取：屏幕上出现提示层，用户点按目标控件，
+     * 返回点选坐标 + 该处控件信息（文本/desc/类名/边界，走无障碍）。
+     */
+    private JSONArray toolPickElement(JSONObject args) throws Exception {
+        int timeout = optIntClamped(args, "timeout", 30, 5, 60);
+        if (!AutomationOverlayService.isRunning()) {
+            throw new ToolFailure("悬浮球未开启：请先在 App「操控」页开启悬浮球（选取模式由悬浮球实现）");
+        }
+        final java.util.concurrent.atomic.AtomicReference<JSONObject> picked =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<String> cancelReason =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        boolean ok = AutomationOverlayService.startPickMode(
+                new AutomationOverlayService.PickCallback() {
+                    @Override
+                    public void onPicked(int x, int y) {
+                        try {
+                            JSONObject result = new JSONObject();
+                            result.put("x", x);
+                            result.put("y", y);
+                            JSONObject node = UiTreeService.describeNodeAt(x, y, 1500);
+                            if (node != null) {
+                                result.put("element", node);
+                            }
+                            picked.set(result);
+                        } catch (Throwable t) {
+                            cancelReason.set("解析控件失败：" + t.getMessage());
+                        }
+                        latch.countDown();
+                    }
+
+                    @Override
+                    public void onCancelled(String reason) {
+                        cancelReason.set(reason);
+                        latch.countDown();
+                    }
+                });
+        if (!ok) {
+            throw new ToolFailure("无法进入选取模式（悬浮球服务异常）");
+        }
+        if (!latch.await(timeout, TimeUnit.SECONDS)) {
+            throw new ToolFailure("选取超时（" + timeout + "s）：用户未点选任何元素");
+        }
+        JSONObject r = picked.get();
+        if (r == null) {
+            throw new ToolFailure("选取已取消：" + (cancelReason.get() == null ? "未知原因" : cancelReason.get()));
+        }
+        StringBuilder sb = new StringBuilder("已选取 (")
+                .append(r.getInt("x")).append(", ").append(r.getInt("y")).append(")");
+        JSONObject el = r.optJSONObject("element");
+        if (el != null) {
+            String label = el.optString("text", "");
+            if (label.isEmpty()) {
+                label = el.optString("desc", "");
+            }
+            if (!label.isEmpty()) {
+                sb.append(" · 「").append(label).append("」");
+            }
+            sb.append("\n可直接 tap 该坐标；控件详情：\n").append(r.toString(2));
+        } else {
+            sb.append("\n（无障碍未读到该处控件信息，仅返回坐标）\n").append(r.toString(2));
+        }
+        return textContent(sb.toString());
+    }
+
     private JSONArray toolTap(JSONObject args) throws Exception {
         int x = requireInt(args, "x");
         int y = requireInt(args, "y");
+        if (args.optBoolean("highlight", false)) {
+            AutomationOverlayService.flashHighlight(x, y);
+        }
         runCommand("input tap " + x + " " + y, 10);
         return textContent("已点击 (" + x + ", " + y + ")");
     }
@@ -520,6 +605,9 @@ public final class McpCore {
         int x = requireInt(args, "x");
         int y = requireInt(args, "y");
         int duration = optIntClamped(args, "duration", 800, 300, 3000);
+        if (args.optBoolean("highlight", false)) {
+            AutomationOverlayService.flashHighlight(x, y);
+        }
         runCommand("input swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
         return textContent("已长按 (" + x + ", " + y + ")，时长 " + duration + " ms");
     }

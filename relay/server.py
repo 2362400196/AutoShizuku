@@ -12,17 +12,19 @@ MCP 客户端从任何地方向本服务发 HTTP 请求，本服务把请求包�
   GET  /ws                手机 WebSocket 注册端点（需 X-Relay-Token 与 X-Device-Id 头）
   POST /mcp               转发到默认设备（X-Device-Id 为 default 的手机）
   POST /d/<id>/mcp        转发到指定设备
+  GET  /admin?key=<RELAY_TOKEN>   设备管理面板（在线设备 / 调用统计 / 踢下线）
   *    /health            中继健康检查
   其余请求                原样转发给手机（如 GET / 信息页）
 
 环境变量：
-  RELAY_TOKEN  手机注册中继所需的共享密钥（必配）
+  RELAY_TOKEN  手机注册中继所需的共享密钥（必配，同时用于管理面板鉴权）
   PORT         监听端口，默认 8765
 """
 
 import asyncio
 import json
 import os
+import time
 import uuid
 
 from aiohttp import web, WSMsgType
@@ -34,6 +36,8 @@ PORT = int(os.environ.get("PORT", "8765"))
 devices = {}
 # (device_id, req_id) -> asyncio.Future
 pending = {}
+# device_id -> {"firstSeen": ts, "connectedAt": ts, "last": ts, "count": int}
+device_meta = {}
 
 # 转发给手机时允许透传的请求头
 PASSTHROUGH_HEADERS = {
@@ -58,6 +62,11 @@ async def ws_register(request: web.Request) -> web.WebSocketResponse:
         except Exception:
             pass
     devices[device_id] = ws
+    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+    meta["connectedAt"] = time.time()
+    meta["last"] = time.time()
+    if "kicked" in meta:
+        meta.pop("kicked", None)
     print(f"[relay] device '{device_id}' connected ({request.remote})", flush=True)
 
     try:
@@ -98,6 +107,10 @@ async def forward(request: web.Request) -> web.Response:
             {"error": "device offline", "device": device_id,
              "hint": "手机上的云端中继未连接到本服务器"},
             status=503)
+
+    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+    meta["count"] = int(meta.get("count", 0)) + 1
+    meta["last"] = time.time()
 
     req_id = uuid.uuid4().hex
     body = await request.read()
@@ -150,10 +163,141 @@ async def health(request: web.Request) -> web.Response:
     })
 
 
+# ---------------------------------------------------------------- 设备管理面板
+
+def _fmt_ts(ts) -> str:
+    if not ts:
+        return "—"
+    return time.strftime("%m-%d %H:%M:%S", time.localtime(float(ts)))
+
+
+def _check_admin(request: web.Request) -> bool:
+    return (request.query.get("key") == RELAY_TOKEN
+            or request.headers.get("X-Admin-Token") == RELAY_TOKEN)
+
+
+def _device_rows() -> list:
+    now = time.time()
+    ids = sorted(set(list(devices.keys()) + list(device_meta.keys())))
+    rows = []
+    for d in ids:
+        ws = devices.get(d)
+        online = ws is not None and not ws.closed
+        meta = device_meta.get(d, {})
+        rows.append({
+            "id": d,
+            "online": online,
+            "firstSeen": _fmt_ts(meta.get("firstSeen")),
+            "connectedAt": _fmt_ts(meta.get("connectedAt")) if online else "—",
+            "last": _fmt_ts(meta.get("last")),
+            "idleSec": int(now - meta["last"]) if meta.get("last") else None,
+            "count": int(meta.get("count", 0)),
+        })
+    return rows
+
+
+async def admin_api_devices(request: web.Request) -> web.Response:
+    if not _check_admin(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response({"devices": _device_rows()})
+
+
+async def admin_kick(request: web.Request) -> web.Response:
+    if not _check_admin(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    device_id = request.match_info["device_id"]
+    ws = devices.get(device_id)
+    if ws is None or ws.closed:
+        return web.json_response({"error": "device offline", "device": device_id}, status=404)
+    try:
+        await ws.close(code=4403, message=b"kicked by admin")
+    except Exception:
+        pass
+    print(f"[relay] device '{device_id}' kicked by admin", flush=True)
+    return web.json_response({"ok": True, "kicked": device_id})
+
+
+ADMIN_PAGE = """<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoShizuku 中继 · 设备管理</title>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+       background:#101418;color:#e8eaed;margin:0;padding:32px 20px;}
+  h1{font-size:20px;margin:0 0 4px;}
+  .sub{color:#9aa0a6;font-size:13px;margin-bottom:24px;}
+  table{border-collapse:collapse;width:100%;max-width:860px;background:#171b21;
+        border-radius:10px;overflow:hidden;}
+  th,td{padding:10px 14px;text-align:left;font-size:14px;border-bottom:1px solid #23282f;}
+  th{color:#9aa0a6;font-weight:500;font-size:12px;text-transform:uppercase;}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;}
+  .on{background:#34a853;}.off{background:#5f6368;}
+  .badge{font-size:12px;color:#9aa0a6;}
+  .kick{background:#3c1d1d;color:#f28b82;border:1px solid #5f2120;border-radius:6px;
+        padding:5px 12px;font-size:13px;cursor:pointer;}
+  .kick:hover{background:#5f2120;}
+  .empty{color:#9aa0a6;padding:24px;text-align:center;}
+  #err{color:#f28b82;font-size:13px;margin-top:12px;display:none;}
+</style></head><body>
+<h1>AutoShizuku 中继 · 设备管理</h1>
+<div class="sub">在线设备、调用统计与远程下线 · 每 5 秒自动刷新</div>
+<table id="tbl"><thead><tr>
+  <th>设备</th><th>状态</th><th>本次连接</th><th>最后调用</th><th>调用次数</th><th>操作</th>
+</tr></thead><tbody id="rows"></tbody></table>
+<div id="err"></div>
+<script>
+const key = new URLSearchParams(location.search).get('key') || '';
+async function refresh() {
+  try {
+    const r = await fetch('/admin/api/devices?key=' + encodeURIComponent(key));
+    if (r.status === 401) { showErr('密钥错误：URL 需带 ?key=<RELAY_TOKEN>'); return; }
+    const data = await r.json();
+    showErr('');
+    render(data.devices || []);
+  } catch (e) { showErr('加载失败：' + e.message); }
+}
+function render(list) {
+  const tb = document.getElementById('rows');
+  if (!list.length) { tb.innerHTML = '<tr><td colspan="6" class="empty">还没有设备连接过</td></tr>'; return; }
+  tb.innerHTML = list.map(d => `
+    <tr>
+      <td><b>${esc(d.id)}</b></td>
+      <td><span class="dot ${d.online ? 'on' : 'off'}"></span>${d.online ? '在线' : '离线'}
+          <span class="badge">${d.online ? '' : '· 首次 ' + esc(d.firstSeen)}</span></td>
+      <td>${esc(d.connectedAt)}</td>
+      <td>${esc(d.last)}${d.idleSec != null ? ' <span class="badge">(' + d.idleSec + 's 前)</span>' : ''}</td>
+      <td>${d.count}</td>
+      <td>${d.online ? `<button class="kick" onclick="kick('${esc(d.id)}')">踢下线</button>` : '—'}</td>
+    </tr>`).join('');
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function kick(id) {
+  if (!confirm('确定把设备「' + id + '」踢下线？')) return;
+  await fetch('/admin/kick/' + encodeURIComponent(id) + '?key=' + encodeURIComponent(key), {method: 'POST'});
+  refresh();
+}
+function showErr(msg) { const e = document.getElementById('err');
+  e.textContent = msg; e.style.display = msg ? 'block' : 'none'; }
+refresh(); setInterval(refresh, 5000);
+</script></body></html>"""
+
+
+async def admin_page(request: web.Request) -> web.Response:
+    if not _check_admin(request):
+        return web.Response(
+            text="<h1>401</h1><p>缺少或错误的密钥：请访问 /admin?key=&lt;RELAY_TOKEN&gt;</p>",
+            content_type="text/html", status=401)
+    return web.Response(text=ADMIN_PAGE, content_type="text/html")
+
+
 def build_app() -> web.Application:
     app = web.Application(client_max_size=32 * 1024 * 1024)
     app.router.add_get("/ws", ws_register)
     app.router.add_route("*", "/health", health)
+    app.router.add_get("/admin", admin_page)
+    app.router.add_get("/admin/api/devices", admin_api_devices)
+    app.router.add_post("/admin/kick/{device_id}", admin_kick)
     app.router.add_route("*", "/{tail:.*}", forward)
     return app
 

@@ -52,6 +52,17 @@ public final class TouchRecorder {
         void onFinished(List<JSONObject> steps);
     }
 
+    /** 可录制的系统按键：EV_KEY code 名 → key 步骤的 key 值 */
+    private static final Map<String, String> KEY_STEP_NAMES = new HashMap<>();
+    static {
+        KEY_STEP_NAMES.put("KEY_BACK", "back");
+        KEY_STEP_NAMES.put("KEY_HOMEPAGE", "home");
+        KEY_STEP_NAMES.put("KEY_HOME", "home");
+        KEY_STEP_NAMES.put("KEY_APP_SWITCH", "recents");
+        KEY_STEP_NAMES.put("KEY_VOLUMEUP", "volume_up");
+        KEY_STEP_NAMES.put("KEY_VOLUMEDOWN", "volume_down");
+    }
+
     // ---------------- 事件解析状态（仅读取线程访问） ----------------
 
     private static final class Finger {
@@ -122,35 +133,20 @@ public final class TouchRecorder {
         Thread worker = new Thread(() -> {
             try {
             List<TouchDevice> touchDevices = probeTouchDevices();
-            final String cmd;
-            if (touchDevices.isEmpty()) {
-                Log.w(TAG, "no touch device probed, listening to all inputs");
-                cmd = "getevent -lt";
-                defaultDevicePath = null;
-            } else if (touchDevices.size() == 1) {
-                // 单设备：指定路径监听（输出无设备前缀，归属 defaultDevicePath）
-                TouchDevice d = touchDevices.get(0);
-                cmd = "getevent -lt " + d.path;
-                defaultDevicePath = d.path;
+            // 全局监听：返回/主页/最近任务等按键来自 gpio-keys 等非触摸设备，
+            // 只监听触摸屏设备会漏掉系统导航键
+            for (TouchDevice d : touchDevices) {
                 DeviceState st = new DeviceState();
                 st.maxX = d.maxX;
                 st.maxY = d.maxY;
                 devices.put(d.path, st);
                 Log.i(TAG, "touch device: " + d.path + " max " + d.maxX + "x" + d.maxY);
-            } else {
-                // 多设备：全局监听（输出带设备前缀，可区分设备）
-                StringBuilder sb = new StringBuilder("getevent -lt");
-                for (TouchDevice d : touchDevices) {
-                    sb.append(' ').append(d.path);
-                    DeviceState st = new DeviceState();
-                    st.maxX = d.maxX;
-                    st.maxY = d.maxY;
-                    devices.put(d.path, st);
-                    Log.i(TAG, "touch device: " + d.path + " max " + d.maxX + "x" + d.maxY);
-                }
-                cmd = sb.toString();
-                defaultDevicePath = null;
             }
+            if (touchDevices.isEmpty()) {
+                Log.w(TAG, "no touch device probed, coordinates may be raw");
+            }
+            final String cmd = "getevent -lt";
+            defaultDevicePath = null;
                 running = true;
                 streamHandle = shell.execStream(cmd, this::onEventLine, error -> {
                     boolean normal = stopping;
@@ -332,8 +328,15 @@ public final class TouchRecorder {
                     default:
                         break;
                 }
-            } else if ("EV_KEY".equals(type) && "BTN_TOUCH".equals(code) && "UP".equals(value)) {
-                closeActiveGestures(ts);
+            } else if ("EV_KEY".equals(type)) {
+                if ("BTN_TOUCH".equals(code) && "UP".equals(value)) {
+                    closeActiveGestures(ts);
+                } else if ("DOWN".equals(value)) {
+                    String keyName = KEY_STEP_NAMES.get(code);
+                    if (keyName != null) {
+                        addKeyStep(keyName);
+                    }
+                }
             }
         } catch (Throwable t) {
             Log.v(TAG, "parse line failed: " + raw, t);
@@ -409,6 +412,19 @@ public final class TouchRecorder {
         steps.add(step);
         gestureCount++;
         notifyCount();
+    }
+
+    /** 按键步骤（返回/主页/最近任务/音量等） */
+    private void addKeyStep(String key) {
+        if (steps.size() >= MAX_STEPS) {
+            return;
+        }
+        try {
+            steps.add(new JSONObject().put("type", "key").put("key", key));
+            gestureCount++;
+            notifyCount();
+        } catch (Exception ignored) {
+        }
     }
 
     private void addStep(JSONObject step) {

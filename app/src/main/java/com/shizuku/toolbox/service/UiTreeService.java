@@ -99,6 +99,59 @@ public class UiTreeService extends AccessibilityService {
         return ref.get();
     }
 
+    /**
+     * 描述屏幕坐标 (x, y) 处的最深层控件（pick_element 用）。
+     * 返回 JSON：text / desc / className / resourceId / bounds / clickable；无障碍不可用时返回 null。
+     */
+    public static org.json.JSONObject describeNodeAt(int x, int y, long timeoutMs) {
+        AccessibilityNodeInfo root = rootOrNull(timeoutMs);
+        if (root == null) {
+            return null;
+        }
+        try {
+            AccessibilityNodeInfo best = findDeepest(root, x, y);
+            if (best == null) {
+                return null;
+            }
+            android.graphics.Rect r = new android.graphics.Rect();
+            best.getBoundsInScreen(r);
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("text", best.getText() == null ? "" : best.getText().toString());
+            o.put("desc", best.getContentDescription() == null ? "" : best.getContentDescription().toString());
+            CharSequence cls = best.getClassName();
+            o.put("className", cls == null ? "" : cls.toString());
+            CharSequence viewId = best.getViewIdResourceName() == null ? "" : best.getViewIdResourceName();
+            o.put("resourceId", viewId.toString());
+            o.put("bounds", new org.json.JSONArray()
+                    .put(r.left).put(r.top).put(r.right).put(r.bottom));
+            o.put("centerX", r.centerX());
+            o.put("centerY", r.centerY());
+            o.put("clickable", best.isClickable());
+            return o;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 递归找包含该点的最深层可见节点 */
+    private static AccessibilityNodeInfo findDeepest(AccessibilityNodeInfo n, int x, int y) {
+        AccessibilityNodeInfo best = null;
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c == null) {
+                continue;
+            }
+            android.graphics.Rect r = new android.graphics.Rect();
+            c.getBoundsInScreen(r);
+            if (r.contains(x, y) && r.width() > 0 && r.height() > 0) {
+                AccessibilityNodeInfo deeper = findDeepest(c, x, y);
+                best = deeper != null ? deeper : c;
+            }
+        }
+        return best;
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();

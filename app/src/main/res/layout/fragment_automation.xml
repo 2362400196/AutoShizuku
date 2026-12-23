@@ -309,7 +309,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="悬浮球显示在其他应用上方，可截屏、手势拾取、返回、主页"
+                    android:text="悬浮球显示在其他应用上方，支持手势录制与回放"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="11sp" />
             </LinearLayout>

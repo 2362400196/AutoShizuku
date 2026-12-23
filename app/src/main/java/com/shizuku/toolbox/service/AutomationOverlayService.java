@@ -174,6 +174,7 @@ public class AutomationOverlayService extends Service {
         themedContext = new ContextThemeWrapper(this, R.style.Theme_ShizukuToolbox);
         running = true;
         userEnabled = true;
+        instanceRef = this;  // pick_element / isRunning 依赖此引用
         DisplayMetrics dm = getResources().getDisplayMetrics();
         screenW = dm.widthPixels;
         screenH = dm.heightPixels;
@@ -225,10 +226,16 @@ public class AutomationOverlayService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        instanceRef = null;
         main.removeCallbacksAndMessages(null);
         stopRecording();
         hidePanel();
         hidePlaybackDialog();
+        hidePickOverlay();
+        PickCallback pendingPick = pickCallbackRef.getAndSet(null);
+        if (pendingPick != null) {
+            pendingPick.onCancelled("悬浮球服务已停止");
+        }
         finishPicker();
         closePreview();
         dismissRecordDialog();
@@ -619,6 +626,13 @@ public class AutomationOverlayService extends Service {
                         case "wait":
                             Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
                             break;
+                        case "key": {
+                            int kc = Automation.keyCodeForName(s.optString("key"));
+                            if (kc >= 0) {
+                                shell.execSync("input keyevent " + kc, 10);
+                            }
+                            break;
+                        }
                         default:
                             break;
                     }
@@ -839,6 +853,163 @@ public class AutomationOverlayService extends Service {
             showBall();
         }
     }
+
+    // ---------------------------------------------------------------- 元素选取 / 点击高亮
+
+    /** pick_element 选取结果回调（主线程触发） */
+    public interface PickCallback {
+        void onPicked(int x, int y);
+
+        void onCancelled(String reason);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicReference<PickCallback> pickCallbackRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private View pickView;
+    private boolean pickAdded;
+    private static final long PICK_TIMEOUT_MS = 60_000;
+
+    /** 进入元素选取模式：全屏透明层，用户点一下即回传坐标 */
+    public static boolean startPickMode(PickCallback cb) {
+        AutomationOverlayService s = instanceRef;
+        if (s == null || !s.running) {
+            return false;
+        }
+        PickCallback prev = pickCallbackRef.getAndSet(cb);
+        if (prev != null) {
+            MAIN_HANDLER.post(() -> prev.onCancelled("被新的选取请求取代"));
+        }
+        s.main.post(s::showPickOverlay);
+        s.main.postDelayed(() -> {
+            PickCallback c = pickCallbackRef.getAndSet(null);
+            if (c != null) {
+                s.hidePickOverlay();
+                c.onCancelled("选取超时");
+            }
+        }, PICK_TIMEOUT_MS);
+        return true;
+    }
+
+    private void showPickOverlay() {
+        if (pickAdded || !running) {
+            return;
+        }
+        android.widget.FrameLayout root = new android.widget.FrameLayout(themedContext);
+        root.setBackgroundColor(0x14000000); // 极淡的遮罩，示意选取中
+
+        TextView hint = new TextView(themedContext);
+        hint.setText("点按要选取的元素 · 点此取消");
+        hint.setTextSize(13);
+        hint.setTextColor(0xFFFFFFFF);
+        hint.setPadding(dp(16), dp(8), dp(16), dp(8));
+        hint.setBackground(new android.graphics.drawable.GradientDrawable() {{
+            setColor(0xCC323232);
+            setCornerRadius(dp(18));
+        }});
+        android.widget.FrameLayout.LayoutParams hintLp = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+        hintLp.topMargin = dp(64);
+        root.addView(hint, hintLp);
+        // 提示条点击 = 取消选取
+        hint.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == android.view.MotionEvent.ACTION_UP) {
+                hidePickOverlay();
+                PickCallback c = pickCallbackRef.getAndSet(null);
+                if (c != null) {
+                    c.onCancelled("用户取消");
+                }
+                return true;
+            }
+            return true;
+        });
+        // 其余任意位置点按 = 选取该坐标
+        root.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == android.view.MotionEvent.ACTION_UP) {
+                int px = Math.round(ev.getRawX());
+                int py = Math.round(ev.getRawY());
+                hidePickOverlay();
+                PickCallback c = pickCallbackRef.getAndSet(null);
+                if (c != null) {
+                    c.onPicked(px, py);
+                }
+                return true;
+            }
+            return true;
+        });
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        try {
+            wm.addView(root, lp);
+            pickView = root;
+            pickAdded = true;
+        } catch (Throwable t) {
+            PickCallback c = pickCallbackRef.getAndSet(null);
+            if (c != null) {
+                c.onCancelled("无法显示选取层：" + t.getMessage());
+            }
+        }
+    }
+
+    private void hidePickOverlay() {
+        if (pickAdded && pickView != null) {
+            try {
+                wm.removeView(pickView);
+            } catch (Throwable ignored) {
+            }
+        }
+        pickAdded = false;
+        pickView = null;
+    }
+
+    /** 在 (x, y) 处闪一个高亮圈（tap highlight 参数用），约 0.4s 自动消失 */
+    public static void flashHighlight(int x, int y) {
+        AutomationOverlayService s = instanceRef;
+        if (s == null || !s.running) {
+            return;
+        }
+        s.main.post(() -> s.showHighlight(x, y));
+    }
+
+    private void showHighlight(int x, int y) {
+        if (!running) {
+            return;
+        }
+        int size = dp(56);
+        android.view.View ring = new View(themedContext);
+        ring.setBackground(new android.graphics.drawable.GradientDrawable() {{
+            setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            setStroke(dp(3), 0xFFE53935);
+            setColor(0x33E53935);
+        }});
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                size, size,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.x = Math.max(0, x - size / 2);
+        lp.y = Math.max(0, y - size / 2);
+        try {
+            wm.addView(ring, lp);
+            main.postDelayed(() -> {
+                try {
+                    wm.removeView(ring);
+                } catch (Throwable ignored) {
+                }
+            }, 420);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     // ---------------------------------------------------------------- 面板
 

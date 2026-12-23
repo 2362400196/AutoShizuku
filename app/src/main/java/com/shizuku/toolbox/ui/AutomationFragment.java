@@ -539,6 +539,13 @@ public class AutomationFragment extends Fragment {
                         case "wait":
                             Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
                             break;
+                        case "key": {
+                            int kc = Automation.keyCodeForName(s.optString("key"));
+                            if (kc >= 0) {
+                                shell.execSync("input keyevent " + kc, 10);
+                            }
+                            break;
+                        }
                         default:
                             break;
                     }

@@ -38,9 +38,10 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `screenshot` | `format`（`jpeg` 默认 / `png`）、`quality`（1–100，默认 80）、`maxWidth`（可选缩放） | 截取当前屏幕，返回 MCP ImageContent（base64）+ 尺寸说明。坐标与屏幕像素一致。 |
-| `tap` | `x`, `y` | 点击坐标。 |
+| `tap` | `x`, `y`、`highlight`（默认 false） | 点击坐标。`highlight=true` 时点击前在目标处闪红色高亮圈，便于肉眼确认点对了位置。 |
+| `pick_element` | `timeout`（默认 30 秒，5–60） | **【需要悬浮球】** 手机屏幕出现提示条，请用户直接点按目标控件；返回点选坐标和该处控件信息（文本/desc/类名/边界，走无障碍）。适合"用户手动指出目标，AI 再精准点击"的协作场景。 |
 | `swipe` | `x1`, `y1`, `x2`, `y2`, `duration`（默认 300ms） | 滑动 / 滚动 / 拖拽。 |
-| `long_press` | `x`, `y`, `duration`（默认 800ms） | 长按。 |
+| `long_press` | `x`, `y`, `duration`（默认 800ms）、`highlight`（默认 false） | 长按。`highlight=true` 时长按前闪红色高亮圈。 |
 | `key` | `key` | 按键名（`back`、`home`、`recents`、`enter`、`delete`、`menu`、`power`、`volume_up`、`volume_down`、`wakeup`、`dpad_up/down/left/right`、`center`、`tab`、`escape`、`search`）或数字 keycode。 |
 | `text_input` | `text`, `submit`（默认 false） | 向焦点输入框键入文本，支持中文（非 ASCII 通过剪贴板+粘贴键注入，输入框需已聚焦），可选回车提交。 |
 | `find_element` | `text`（必填）、`regex`（默认 false，按正则匹配）、`limit`（默认 8，最多返回数） | **【需要无障碍服务】** 按文本 / content-desc 在控件树中查找元素并返回中心坐标，找到后可直接 tap 该坐标。走无障碍直读，无需等待界面空闲。 |
@@ -55,10 +56,11 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 ### 触摸录制（人手录制 → AI 回放）
 
-悬浮球面板点 **「录制」** 后正常操作手机，App 通过 `getevent` 被动监听触摸事件流（不拦截、不影响操作），把手势还原成 `tap / swipe / long_press / wait` 步骤序列；停止后在弹窗里命名保存。录制只捕获**真人手指触摸**，`input` 命令注入的事件不会进入录制。
+悬浮球面板点 **「录制」** 后正常操作手机，App 通过 `getevent` 被动监听输入事件流（不拦截、不影响操作），把手势和系统按键还原成 `tap / swipe / long_press / wait / key` 步骤序列；停止后在弹窗里命名保存。录制只捕获**真人手指触摸和实体导航键**，`input` 命令注入的事件不会进入录制。
 
-- 手机本地：「操控」页「录制回放」卡片可回放 / 删除
+- 手机本地：「操控」页「录制回放」卡片可回放 / 删除；悬浮球面板「回放」可直接列表回放
 - MCP 客户端：`recording_list` 查看 → `recording_play` 回放 → `recording_get` 导出 JSON 二次加工
+- 支持录制的按键：返回、主页、最近任务、音量加减（单指手势与按键不会同时录制）
 - 限制：最多 120 步；多指同时按下的手势无法还原（丢弃）；中文输入属输入法层面不在录制范围
 
 > **无障碍服务**：只有 `find_element` 需要开启无障碍服务（设置 → 无障碍 → 已下载的应用 → AutoShizuku）。`ui_dump` 在无障碍开启时直读更快、未开启时自动回退 `uiautomator`，其余工具均不依赖无障碍。
@@ -135,6 +137,8 @@ docker run -d --name autoshizuku-relay --restart unless-stopped \
 **手机端**：MCP 页 → 「云端中继」卡片 → 填服务器地址（如 `http://1.2.3.4:8765`）和中继密钥 → 「保存并连接中继」。启动 MCP 服务后自动连接，卡片会显示连接状态。
 
 **客户端**：把 URL 换成 `http://服务器IP:8765/mcp`，**令牌仍然用手机上显示的访问令牌**（服务器只做转发，鉴权在手机端完成）。多台手机可各配不同「设备 ID」，用 `http://服务器IP:8765/d/<设备ID>/mcp` 分别访问。
+
+**设备管理面板**：浏览器打开 `http://服务器IP:8765/admin?key=<RELAY_TOKEN>`——查看所有设备（在线状态、首次接入时间、最后调用时间、调用次数），并可一键把设备踢下线。密钥错误返回 401；面板每 5 秒自动刷新。
 
 安全提示：公网暴露意味着任何拿到令牌的人都能操控手机——务必使用长随机令牌；生产环境建议在服务器上加 HTTPS（nginx/caddy 反代 + 域名）。
 
