@@ -355,7 +355,6 @@ async function renderWorkbench(view) {
   const img = $("#mirror-img");
 
   // 十字准星 + 实时坐标跟随（映射为手机屏幕物理坐标）
-  const wrap = $(".mirror-wrap");
   const coord = document.createElement("div");
   coord.className = "coord-badge";
   wrap.appendChild(coord);
