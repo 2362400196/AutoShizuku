@@ -237,7 +237,22 @@ public class McpFragment extends Fragment {
                 : url);
         tvSseUrl.setText(sseUrl);
         tvToken.setText(token.isEmpty() ? "（未设置，无鉴权）" : token);
-        tvConfig.setText(buildConfigText(url, token));
+
+        // 云端中继开启时，客户端配置自动切换为公网中继地址（含设备 ID 路径），访问令牌不变
+        String relayUrl = McpConfig.getRelayUrl(ctx).trim();
+        boolean relayOn = McpConfig.isRelayEnabled(ctx) && !relayUrl.isEmpty();
+        String clientUrl = url;
+        if (relayOn) {
+            if (relayUrl.endsWith("/")) {
+                relayUrl = relayUrl.substring(0, relayUrl.length() - 1);
+            }
+            String deviceId = McpConfig.getDeviceId(ctx).trim();
+            if (deviceId.isEmpty()) {
+                deviceId = "default";
+            }
+            clientUrl = relayUrl + "/d/" + deviceId + "/mcp";
+        }
+        tvConfig.setText(buildConfigText(clientUrl, token, relayOn));
 
         if (!etPort.hasFocus()) {
             etPort.setText(String.valueOf(port));
@@ -348,14 +363,18 @@ public class McpFragment extends Fragment {
         }
     }
 
-    private static String buildConfigText(String url, String token) {
+    private static String buildConfigText(String url, String token, boolean viaRelay) {
         String sseUrl = url.endsWith("/mcp")
                 ? url.substring(0, url.length() - 4) + "/sse" : url;
         String authPart = token.isEmpty()
                 ? "" : ",\n      \"headers\": { \"Authorization\": \"Bearer " + token + "\" }";
         String bridgeTokenPart = token.isEmpty()
                 ? "" : ", \"--token\", \"" + token + "\"";
-        return "// 1) 支持远程 MCP（Streamable HTTP）的客户端，如 Cursor、Cherry Studio、VS Code\n"
+        String relayNote = viaRelay
+                ? "// 当前为云端中继模式：以下地址经中继服务器转发，任何网络环境均可访问\n"
+                : "";
+        return relayNote
+                + "// 1) 支持远程 MCP（Streamable HTTP）的客户端，如 Cursor、Cherry Studio、VS Code\n"
                 + "{\n"
                 + "  \"mcpServers\": {\n"
                 + "    \"autoshizuku\": {\n"
