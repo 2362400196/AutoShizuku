@@ -263,7 +263,7 @@ async function renderDevices(view) {
 
 // ---------------------------------------------------------------- 工作台 / 实时监控
 
-const MON = { timer: null, busy: false, fps: 30, device: null, cacheHits: 0, frames: 0, liveMode: true };
+const MON = { timer: null, busy: false, fps: 30, device: null, cacheHits: 0, frames: 0, liveMode: true, probe: 0 };
 
 function stopMonitor() {
   if (MON.timer) { clearInterval(MON.timer); MON.timer = null; }
@@ -397,6 +397,19 @@ async function renderWorkbench(view) {
   async function tick() {
     if (MON.busy || $("#w-dev").value !== MON.device) return;
     MON.busy = true;
+    // 降级模式下每 10 次（约 5 秒）尝试探测一次实时流，设备开启推流后自动恢复
+    if (!MON.liveMode && (++MON.probe % 10 === 0)) {
+      MON.busy = false;
+      MON.liveMode = true;
+      try { await grabFrame(MON.device); } catch (e) { /* silent */ }
+      if (MON.liveMode) {
+        clearInterval(MON.timer);
+        MON.timer = setInterval(tick, 1000 / MON.fps);
+        $("#s-extra").textContent = "";
+        toast("检测到实时流，已恢复 " + MON.fps + "fps 实时模式");
+      }
+      return;
+    }
     try { await grabFrame(MON.device); } catch (e) { /* silent */ } finally { MON.busy = false; }
   }
   async function grabFrame(devId, alert) {
