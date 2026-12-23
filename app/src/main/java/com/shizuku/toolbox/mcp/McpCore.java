@@ -189,6 +189,11 @@ public final class McpCore {
             + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
             + "},"
             + "{"
+            + "  \"name\": \"stream_status\","
+            + "  \"description\": \"查询 H.264 实时推流状态：运行/泵线程/已推帧数/码率/最近成功推流距今毫秒/编码器重建次数。推流异常时用于诊断。\","
+            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
+            + "},"
+            + "{"
             + "  \"name\": \"actions\","
             + "  \"description\": \"一次调用按顺序执行多个动作并（默认）在结束时截屏返回，减少往返、显著加快操作。steps 中每个元素含 type，可为：tap{x,y}、swipe{x1,y1,x2,y2,duration}、long_press{x,y,duration}、key{key}、text_input{text,submit,支持中文}、wait{ms}。典型用法：刷视频/翻页 = [{type:'swipe',x1:640,y1:2150,x2:640,y2:650,duration:220},{type:'wait',ms:1200}] 且 screenshot=true。\","
             + "  \"inputSchema\": {"
@@ -398,6 +403,9 @@ public final class McpCore {
                         break;
                     case "device_info":
                         content = toolDeviceInfo();
+                        break;
+                    case "stream_status":
+                        content = toolStreamStatus();
                         break;
                     case "actions":
                         content = toolActions(args);
@@ -696,6 +704,17 @@ public final class McpCore {
             return textContent(clip(xml, 100_000));
         }
         return textContent(summarizeUiXml(xml));
+    }
+
+    private JSONArray toolStreamStatus() throws Exception {
+        StringBuilder sb = new StringBuilder("-- stream --\n");
+        sb.append("running: ").append(com.shizuku.toolbox.stream.StreamService.isRunning()).append('\n');
+        sb.append("drainAlive: ").append(com.shizuku.toolbox.stream.StreamService.isDrainAlive()).append('\n');
+        sb.append("frames: ").append(com.shizuku.toolbox.stream.StreamService.getFrameCount()).append('\n');
+        sb.append("bitrate: ").append(com.shizuku.toolbox.stream.StreamService.getBitrate()).append('\n');
+        sb.append("lastPushAgoMs: ").append(com.shizuku.toolbox.stream.StreamService.getLastPushAgoMs()).append('\n');
+        sb.append("rebuilds: ").append(com.shizuku.toolbox.stream.StreamService.getRebuildCount()).append('\n');
+        return textContent(sb.toString());
     }
 
     private JSONArray toolDeviceInfo() throws Exception {

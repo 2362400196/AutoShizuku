@@ -66,14 +66,17 @@ public class StreamService extends Service {
 
     /** 画面内容短边目标：虚拟屏边长按长边等比换算，两个方向的画面短边都 ≈ 该值 */
     private static final int TARGET_SHORT_SIDE = 720;
-    private static final long BITRATE_INIT = 3_000_000L;
-    private static final long BITRATE_MIN = 500_000L;
-    private static final long BITRATE_MAX = 6_000_000L;
+    private static final long BITRATE_INIT = 6_000_000L;
+    private static final long BITRATE_MIN = 1_000_000L;
+    private static final long BITRATE_MAX = 15_000_000L;
     private static final long ADAPT_PERIOD_MS = 2000;
     private static final long CALM_UP_MS = 10_000L;
 
     private static volatile boolean running;
     private static final AtomicLong framesPushed = new AtomicLong();
+    private static final AtomicLong lastPushAt = new AtomicLong();  // 最近一次成功推流（elapsedRealtime）
+    private static volatile boolean drainAlive;                     // 编码输出泵线程是否存活
+    private static volatile int rebuildCnt;                         // 编码器自动重建次数
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -82,7 +85,7 @@ public class StreamService extends Service {
     private final Object encoderLock = new Object();
     private int frameW;
     private int frameH;
-    private volatile long bitrate = BITRATE_INIT;
+    private static volatile long bitrate = BITRATE_INIT;
 
     private HandlerThread drainThread;
     private HandlerThread displayThread;
@@ -100,6 +103,24 @@ public class StreamService extends Service {
 
     public static int getFrameCount() {
         return (int) framesPushed.get();
+    }
+
+    public static long getBitrate() {
+        return bitrate;
+    }
+
+    public static boolean isDrainAlive() {
+        return drainAlive;
+    }
+
+    /** 最近一次成功推流距今毫秒数；从未推流返回 -1。 */
+    public static long getLastPushAgoMs() {
+        long t = lastPushAt.get();
+        return t == 0 ? -1 : android.os.SystemClock.elapsedRealtime() - t;
+    }
+
+    public static int getRebuildCount() {
+        return rebuildCnt;
     }
 
     public static void start(Context context, int resultCode, Intent resultData) {
@@ -168,6 +189,8 @@ public class StreamService extends Service {
 
     /** 创建编码器 + 方形虚拟屏 + 输出泵，整个会话不重建。 */
     private void startCapture() {
+        running = true;                       // 必须先于泵线程启动，否则 while(running) 竞态直接退出
+        bitrate = BITRATE_INIT;               // 每次会话从初始档位开始自适应
         DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
         DisplayMetrics dm = new DisplayMetrics();
@@ -185,7 +208,7 @@ public class StreamService extends Service {
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) bitrate);
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
@@ -254,7 +277,6 @@ public class StreamService extends Service {
             }
         }, displayHandler);
 
-        running = true;
         sendMeta();
         displayHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
         Log.i(TAG, "H264 stream started, frame " + frameW + "x" + frameH
@@ -281,26 +303,50 @@ public class StreamService extends Service {
         }
     }
 
-    /** 编码输出泵：NAL → 二进制包推中继（独立线程，循环至 running=false）。 */
+    /** 编码输出泵：NAL → 二进制包推中继（独立线程，循环至 running=false）。
+     *  带自动恢复：编码器异常或长时间无输出时重建编码器（换面不重建虚拟屏），泵线程绝不静默死亡。 */
     private void drainLoop() {
+        drainAlive = true;
+        Log.i(TAG, "drain loop started");
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long stallMs = 0;                 // 连续无编码输出的时长
+        int consecutiveErr = 0;
         while (running) {
             int idx;
             try {
                 idx = encoder.dequeueOutputBuffer(info, 20_000);
+                consecutiveErr = 0;
             } catch (Exception e) {
-                break;
+                if (!running) break;
+                Log.w(TAG, "encoder dequeue failed, rebuilding", e);
+                rebuildEncoder();
+                if (++consecutiveErr > 5) {
+                    Log.e(TAG, "encoder rebuild keeps failing, giving up");
+                    break;
+                }
+                continue;
             }
-            if (idx == MediaCodec.INFO_TRY_AGAIN_LATER
-                    || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED
-                    || idx < 0) {
+            if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                stallMs += 20;
+                if (stallMs >= 8000) {
+                    Log.w(TAG, "encoder stalled " + stallMs + "ms, rebuilding (rebuilds="
+                            + rebuildCnt + ", frames=" + framesPushed.get() + ")");
+                    stallMs = 0;
+                    rebuildEncoder();
+                }
+                continue;
+            }
+            stallMs = 0;
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || idx < 0) {
                 continue;
             }
             ByteBuffer buf;
             try {
                 buf = encoder.getOutputBuffer(idx);
             } catch (Exception e) {
-                break;
+                Log.w(TAG, "getOutputBuffer failed, rebuilding", e);
+                rebuildEncoder();
+                continue;
             }
             if (buf == null) {
                 try { encoder.releaseOutputBuffer(idx, false); } catch (Exception ignored) { }
@@ -324,11 +370,65 @@ public class StreamService extends Service {
             if (McpServerService.pushH264(annexb, kind, info.presentationTimeUs)) {
                 sentCnt.incrementAndGet();
                 framesPushed.incrementAndGet();
+                lastPushAt.set(android.os.SystemClock.elapsedRealtime());
             } else {
                 dropCnt.incrementAndGet();
             }
         }
+        drainAlive = false;
         Log.i(TAG, "drain loop exited");
+    }
+
+    /** 重建编码器：新编码器 + 新输入面；VirtualDisplay 只 setSurface 换面，绝不重建虚拟屏
+     *  （重建虚拟屏会触发 HyperOS requestConsentForInvalidProjection 反复弹授权窗）。 */
+    private long lastRebuildAttemptAt;
+
+    private void rebuildEncoder() {
+        final long now = android.os.SystemClock.elapsedRealtime();
+        synchronized (encoderLock) {
+            if (!running) return;
+            if (now - lastRebuildAttemptAt < 15_000 && rebuildCnt > 0) {
+                return;   // 刚重建过仍无输出（如熄屏镜像暂停），稍后再试，避免频繁重建
+            }
+            lastRebuildAttemptAt = now;
+            try {
+                if (virtualDisplay != null) virtualDisplay.setSurface(null);
+            } catch (Throwable ignored) { }
+            try {
+                if (encoderSurface != null) encoderSurface.release();
+            } catch (Throwable ignored) { }
+            encoderSurface = null;
+            try {
+                if (encoder != null) { encoder.stop(); encoder.release(); }
+            } catch (Throwable ignored) { }
+            encoder = null;
+            try {
+                encoder = MediaCodec.createEncoderByType("video/avc");
+                MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                        frameW, frameH);
+                fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) bitrate);
+                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+                fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+                fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);      // realtime
+                }
+                encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                encoderSurface = encoder.createInputSurface();
+                encoder.start();
+                if (virtualDisplay != null) {
+                    virtualDisplay.setSurface(encoderSurface);
+                }
+                rebuildCnt++;
+                Log.i(TAG, "encoder rebuilt #" + rebuildCnt + " (frame " + frameW + "x" + frameH + ")");
+            } catch (Exception e) {
+                Log.w(TAG, "encoder rebuild failed", e);
+                new Handler(getMainLooper()).post(() -> { releaseAll(); stopSelf(); });
+            }
+        }
     }
 
     private static int align2(int v) {

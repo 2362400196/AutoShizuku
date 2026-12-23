@@ -272,6 +272,15 @@ function stopMonitor() {
   MON.busy = false;
   if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
   if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
+  const v = $("#mirror-video");
+  if (v && v.src) {
+    try { v.pause(); } catch (e) { /* ignore */ }
+    v.removeAttribute("src");
+    try { v.load(); } catch (e) { /* ignore */ }
+    v.style.display = "none";
+  }
+  MON.mseSb = null; MON.mseMs = null; MON.mseReady = false;
+  MON.remux = null; MON.msePend = []; MON.engine = null;
   MON.device = null;
   MON.mode = "idle";
   MON.vmeta = null;
@@ -324,6 +333,7 @@ async function renderWorkbench(view) {
       </div>
       <div class="mirror-empty" id="mirror-empty">开始监控后，这里会显示手机实时画面<br>点击画面即可远程操作</div>
       <img id="mirror-img" style="display:none">
+      <video id="mirror-video" style="display:none" muted playsinline></video>
       <canvas id="mirror-canvas" style="display:none"></canvas>
     </div>
     <div class="mirror-status">
@@ -361,6 +371,7 @@ async function renderWorkbench(view) {
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
 
   const img = $("#mirror-img");
+  const video = $("#mirror-video");
   const canvas = $("#mirror-canvas");
   const ctx2d = canvas.getContext("2d");
   const wrap = $("#mirror");
@@ -370,13 +381,34 @@ async function renderWorkbench(view) {
   coord.className = "coord-badge";
   wrap.appendChild(coord);
 
-  // 显示区域坐标 → 手机物理坐标（视频模式用画布，其他模式用 img）
+  // 显示区域坐标 → 手机物理坐标（视频模式用画布/video，其他模式用 img）
   function pointToScreen(cx, cy) {
     if (MON.mode === "video" && MON.vmeta) {
-      const r = canvas.getBoundingClientRect();
-      if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
-      return { x: Math.round((cx - r.left) / r.width * MON.vmeta.screen[0]),
-               y: Math.round((cy - r.top) / r.height * MON.vmeta.screen[1]) };
+      const m = MON.vmeta;
+      const isMse = MON.engine === "mse";
+      const el = isMse ? video : canvas;
+      const natW = isMse ? el.videoWidth : el.width;
+      const natH = isMse ? el.videoHeight : el.height;
+      if (!natW || !natH) return null;
+      // object-fit: contain 会在元素框内居中留边，必须先算出实际渲染的画面矩形
+      const r = el.getBoundingClientRect();
+      const scale = Math.min(r.width / natW, r.height / natH);
+      const drawW = natW * scale, drawH = natH * scale;
+      const off = { x: r.left + (r.width - drawW) / 2, y: r.top + (r.height - drawH) / 2 };
+      if (cx < off.x || cx > off.x + drawW || cy < off.y || cy > off.y + drawH) return null;
+      const fx = (cx - off.x) / scale, fy = (cy - off.y) / scale;   // 帧内像素
+      let px, py;
+      if (isMse) {
+        // video 显示完整方形帧（含黑边）：扣掉内容区外的黑边
+        px = fx - (m.frame[0] - m.content[0]) / 2;
+        py = fy - (m.frame[1] - m.content[1]) / 2;
+      } else {
+        // WebCodecs canvas 只画内容区（黑边已裁掉）
+        px = fx; py = fy;
+      }
+      if (px < 0 || px >= m.content[0] || py < 0 || py >= m.content[1]) return null;
+      return { x: Math.round(px / m.content[0] * m.screen[0]),
+               y: Math.round(py / m.content[1] * m.screen[1]) };
     }
     return imgToScreen(cx, cy, img);
   }
@@ -394,7 +426,7 @@ async function renderWorkbench(view) {
   // 点击 = tap；拖动 = swipe（仅画面区域响应，按键栏不触发）
   let drag = null;
   wrap.addEventListener("pointerdown", e => {
-    if (e.target !== canvas && e.target !== img) return;
+    if (e.target !== canvas && e.target !== img && e.target !== video) return;
     if (!$("#w-ctrl").checked || !pointToScreen(e.clientX, e.clientY)) return;
     drag = { x: e.clientX, y: e.clientY, t: Date.now() };
   });
@@ -431,15 +463,24 @@ async function renderWorkbench(view) {
     MON.device = devId;
     MON.frames = 0; MON.lastSig = ""; MON.probe = 0;
     MON.stats = setInterval(sampleStats, 1000);
-    if (window.VideoDecoder && window.EncodedVideoChunk) {
-      startVideo(devId);
+    const engine = pickEngine();
+    if (engine) {
+      startVideo(devId, engine);
     } else {
-      degrade(devId, "浏览器不支持 WebCodecs（需 Chrome/Edge 94+），使用截图模式");
+      degrade(devId, "浏览器不支持 WebCodecs / MSE 硬解码（建议 Chrome / Edge 94+），使用截图模式");
     }
   }
-  // H.264 实时视频：WS 接入平台代理，WebCodecs 硬解码
-  function startVideo(devId) {
+  // 解码引擎选择：优先 WebCodecs（低延迟），回退 MSE（兼容性最广），都没有才降级截图
+  function pickEngine() {
+    if (window.VideoDecoder && window.EncodedVideoChunk) return "webcodecs";
+    if (window.MediaSource && window.MediaSource.isTypeSupported &&
+        MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')) return "mse";
+    return null;
+  }
+  // H.264 实时视频：WS 接入平台代理，WebCodecs 或 MSE 硬解码
+  function startVideo(devId, engine) {
     MON.mode = "video";
+    MON.engine = engine;
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
     let ws;
     try { ws = new WebSocket(`${proto}${location.host}/api/devices/${devId}/video`); }
@@ -456,9 +497,15 @@ async function renderWorkbench(view) {
         try { msg = JSON.parse(ev.data); } catch (e) { return; }
         if (msg.type === "video-meta") {
           MON.vmeta = msg;
-          canvas.width = msg.content[0];
-          canvas.height = msg.content[1];
-          canvas.style.display = "block";
+          if (engine === "webcodecs") {
+            canvas.width = msg.content[0];
+            canvas.height = msg.content[1];
+            canvas.style.display = "block";
+            video.style.display = "none";
+          } else {
+            video.style.display = "block";
+            canvas.style.display = "none";
+          }
           img.style.display = "none";
           $("#mirror-empty").style.display = "none";
           $("#s-res").textContent = `${msg.screen[0]} × ${msg.screen[1]}`;
@@ -477,41 +524,60 @@ async function renderWorkbench(view) {
       const payload = u8.subarray(14, 14 + len);
       if (kind === 1) {
         // 配置帧（SPS+PPS）→ 组装解码器
-        try {
-          const nals = splitNals(payload);
-          const sps = nals.find(n => (n[0] & 0x1f) === 7);
-          const pps = nals.find(n => (n[0] & 0x1f) === 8);
-          if (!sps || !pps) throw new Error("缺少 SPS/PPS");
-          const codec = "avc1." + [sps[1], sps[2], sps[3]]
-            .map(b => b.toString(16).padStart(2, "0")).join("");
-          decoder = new VideoDecoder({
-            output: frame => {
-              MON.frames++;
-              drawFrame(frame);
-              frame.close();
-            },
-            error: err => degrade(devId, "解码失败：" + err.message)
-          });
-          decoder.configure({
-            codec,
-            description: buildAvcDescription(sps, pps),
-            optimizeForLatency: true
-          });
-          MON.decoder = decoder;
-          $("#s-extra").textContent = "";
-        } catch (e) {
-          degrade(devId, "WebCodecs 初始化失败：" + e.message);
+        if (engine === "webcodecs") {
+          try {
+            const nals = splitNals(payload);
+            const sps = nals.find(n => (n[0] & 0x1f) === 7);
+            const pps = nals.find(n => (n[0] & 0x1f) === 8);
+            if (!sps || !pps) throw new Error("缺少 SPS/PPS");
+            const codec = "avc1." + [sps[1], sps[2], sps[3]]
+              .map(b => b.toString(16).padStart(2, "0")).join("");
+            decoder = new VideoDecoder({
+              output: frame => {
+                MON.frames++;
+                drawFrame(frame);
+                frame.close();
+              },
+              error: err => degrade(devId, "解码失败：" + err.message)
+            });
+            decoder.configure({
+              codec,
+              description: buildAvcDescription(sps, pps),
+              optimizeForLatency: true
+            });
+            MON.decoder = decoder;
+            $("#s-extra").textContent = "";
+          } catch (e) {
+            degrade(devId, "WebCodecs 初始化失败：" + e.message);
+          }
+        } else {
+          try {
+            const nals = splitNals(payload);
+            const sps = nals.find(n => (n[0] & 0x1f) === 7);
+            const pps = nals.find(n => (n[0] & 0x1f) === 8);
+            if (!sps || !pps) throw new Error("缺少 SPS/PPS");
+            teardownMse();
+            setupMse(devId, sps, pps)
+              .then(() => { $("#s-extra").textContent = ""; })
+              .catch(e => degrade(devId, "MSE 初始化失败：" + e.message));
+          } catch (e) {
+            degrade(devId, "MSE 初始化失败：" + e.message);
+          }
         }
         return;
       }
-      if (!decoder || decoder.state !== "configured") return;
-      try {
-        decoder.decode(new EncodedVideoChunk({
-          type: kind === 2 ? "key" : "delta",
-          timestamp: pts,
-          data: annexbToAvcc(payload)
-        }));
-      } catch (e) { /* 单包失败忽略，下个关键帧自动恢复 */ }
+      if (engine === "webcodecs") {
+        if (!decoder || decoder.state !== "configured") return;
+        try {
+          decoder.decode(new EncodedVideoChunk({
+            type: kind === 2 ? "key" : "delta",
+            timestamp: pts,
+            data: annexbToAvcc(payload)
+          }));
+        } catch (e) { /* 单包失败忽略，下个关键帧自动恢复 */ }
+      } else if (MON.mseReady) {
+        mseFrame(annexbToAvcc(payload), pts, kind === 2);
+      }
     };
     ws.onerror = () => {
       if (MON.device === devId && MON.mode === "video") degrade(devId, "实时流连接失败");
@@ -532,10 +598,13 @@ async function renderWorkbench(view) {
   function degrade(devId, hint) {
     if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
     if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
+    teardownMse();
     MON.mode = "shot";
+    MON.engine = null;
     img.onerror = null;
     img.removeAttribute("src");
     img.style.display = "none";
+    video.style.display = "none";
     canvas.style.display = "none";
     clearInterval(MON.timer);
     MON.timer = setInterval(tick, 500);
@@ -546,13 +615,16 @@ async function renderWorkbench(view) {
   async function tick() {
     if (MON.mode !== "shot" || !MON.device || $("#w-dev").value !== MON.device) return;
     MON.busy = true;
-    if (++MON.probe % 10 === 0 && window.VideoDecoder) {
-      MON.busy = false;
-      clearInterval(MON.timer);
-      MON.timer = null;
-      MON.mode = "idle";
-      startVideo(MON.device);
-      return;
+    if (++MON.probe % 10 === 0) {
+      const eng = pickEngine();
+      if (eng) {
+        MON.busy = false;
+        clearInterval(MON.timer);
+        MON.timer = null;
+        MON.mode = "idle";
+        startVideo(MON.device, eng);
+        return;
+      }
     }
     try { await grabFrame(MON.device); } catch (e) { /* silent */ }
     finally { MON.busy = false; }
@@ -590,7 +662,8 @@ async function renderWorkbench(view) {
     if (!MON.device) return;
     if (MON.mode === "video") {
       $("#s-state").textContent = (MON.ws && MON.ws.readyState === 1)
-        ? "H.264 实时流（硬解码）" : "重连中";
+        ? (MON.engine === "webcodecs" ? "H.264 实时流（WebCodecs 硬解码）" : "H.264 实时流（MSE 硬解码）")
+        : "重连中";
     } else if (MON.mode === "shot" && img.naturalWidth > 0) {
       try {
         sigCtx.drawImage(img, 0, 0, 16, 16);
@@ -651,16 +724,186 @@ async function renderWorkbench(view) {
     out.set(pps, o + 3);
     return out;
   }
+  // ---- MSE 回退：AnnexB H.264 → fMP4 实时重封装 → MediaSource 硬解 ----
+  // 兼容不支持 WebCodecs 的浏览器（Firefox / 旧内核 / 国产壳浏览器等）
+  function bytesU32(v) { return new Uint8Array([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]); }
+  function bytesU16(v) { return new Uint8Array([(v >>> 8) & 255, v & 255]); }
+  function bytesStr(s) { const b = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return b; }
+  function bytesJoin(list) {
+    let len = 0; list.forEach(a => len += a.length);
+    const out = new Uint8Array(len);
+    let o = 0; list.forEach(a => { out.set(a, o); o += a.length; });
+    return out;
+  }
+  function mp4Box(type, ...parts) {
+    const body = bytesJoin(parts);
+    const out = new Uint8Array(8 + body.length);
+    out.set(bytesU32(8 + body.length), 0);
+    out.set(bytesStr(type), 4);
+    out.set(body, 8);
+    return out;
+  }
+  const MP4_MATRIX = bytesJoin([
+    bytesU32(0x00010000), bytesU32(0), bytesU32(0),
+    bytesU32(0), bytesU32(0x00010000), bytesU32(0),
+    bytesU32(0), bytesU32(0), bytesU32(0x40000000)]);
+  const F4 = () => new Uint8Array(4); // version 0 + flags 0
+
+  // ftyp + moov 初始化段（含 avcC：SPS/PPS）
+  function buildMp4Init(sps, pps, width, height) {
+    const ftyp = mp4Box("ftyp", bytesStr("isom"), bytesU32(512),
+      bytesStr("isom"), bytesStr("iso2"), bytesStr("avc1"), bytesStr("mp41"));
+    const mvhd = mp4Box("mvhd", bytesJoin([
+      F4(), bytesU32(0), bytesU32(0), bytesU32(1000), bytesU32(0),
+      bytesU32(0x00010000), bytesU16(0x0100), new Uint8Array(10),
+      MP4_MATRIX, new Uint8Array(24), bytesU32(2)]));
+    const tkhd = mp4Box("tkhd", bytesJoin([
+      new Uint8Array([0, 0, 0, 3]), bytesU32(0), bytesU32(0),
+      bytesU32(1), bytesU32(0), bytesU32(0), new Uint8Array(8),
+      bytesU16(0), bytesU16(0), bytesU16(0), new Uint8Array(2),
+      MP4_MATRIX, bytesU32(width << 16), bytesU32(height << 16)]));
+    const mdhd = mp4Box("mdhd", bytesJoin([
+      F4(), bytesU32(0), bytesU32(0), bytesU32(90000), bytesU32(0),
+      bytesU16(0x55c4), bytesU16(0)]));
+    const hdlr = mp4Box("hdlr", bytesJoin([
+      F4(), bytesU32(0), bytesStr("vide"), new Uint8Array(12),
+      bytesStr("VideoHandler"), new Uint8Array([0])]));
+    const avc1 = mp4Box("avc1", bytesJoin([
+      new Uint8Array(6), bytesU16(1),
+      new Uint8Array(16),
+      bytesU16(width), bytesU16(height),
+      bytesU32(0x00480000), bytesU32(0x00480000),
+      bytesU32(0), bytesU16(1), new Uint8Array(32),
+      bytesU16(0x0018), bytesU16(0xffff)]),
+      mp4Box("avcC", buildAvcDescription(sps, pps)));
+    const stbl = mp4Box("stbl",
+      mp4Box("stsd", bytesJoin([F4(), bytesU32(1), avc1])),
+      mp4Box("stts", bytesJoin([F4(), bytesU32(0)])),
+      mp4Box("stsc", bytesJoin([F4(), bytesU32(0)])),
+      mp4Box("stsz", bytesJoin([F4(), bytesU32(0), bytesU32(0)])),
+      mp4Box("stco", bytesJoin([F4(), bytesU32(0)])));
+    const minf = mp4Box("minf",
+      mp4Box("vmhd", bytesJoin([new Uint8Array([0, 0, 0, 1]), bytesU16(0), bytesU16(0), bytesU16(0), bytesU16(0)])),
+      mp4Box("dinf", mp4Box("dref", bytesJoin([F4(), bytesU32(1),
+        mp4Box("url ", new Uint8Array([0, 0, 0, 1]))]))),
+      stbl);
+    const trak = mp4Box("trak", tkhd, mp4Box("mdia", mdhd, hdlr, minf));
+    return bytesJoin([ftyp, mp4Box("moov", mvhd, trak)]);
+  }
+  // 单帧媒体段：moof(mfhd+traf) + mdat
+  function buildMp4Segment(avcc, dts, isKey, dur, seq) {
+    const mfhd = mp4Box("mfhd", bytesJoin([F4(), bytesU32(seq)]));
+    const tfhd = mp4Box("tfhd", bytesJoin([F4(), bytesU32(0x020000), bytesU32(1)]));
+    const tfdt = mp4Box("tfdt", bytesJoin([new Uint8Array([1, 0, 0, 0]),
+      bytesU32(Math.floor(dts / 4294967296)), bytesU32(dts % 4294967296)]));
+    const trun = mp4Box("trun", bytesJoin([
+      F4(), bytesU32(0x000701), bytesU32(1), bytesU32(0),
+      bytesU32(dur), bytesU32(avcc.length),
+      bytesU32(isKey ? 0x02000000 : 0x01010000)]));
+    const moof = mp4Box("moof", mfhd, mp4Box("traf", tfhd, tfdt, trun));
+    const mdat = mp4Box("mdat", avcc);
+    const off = moof.length + 8; // data_offset：moof 起点到 mdat payload
+    trun[16] = (off >>> 24) & 255; trun[17] = (off >>> 16) & 255;
+    trun[18] = (off >>> 8) & 255; trun[19] = off & 255;
+    return bytesJoin([moof, mdat]);
+  }
+  function makeRemuxer(sps, pps, w, h) {
+    let lastDts = null, lastDur = 3000, seq = 0;
+    return {
+      init: buildMp4Init(sps, pps, w || 1280, h || 720),
+      segment(avcc, ptsUs, isKey) {
+        const dts = Math.round(ptsUs * 90000 / 1e6);
+        let dur = lastDur;
+        if (lastDts !== null) {
+          dur = dts - lastDts;
+          if (dur <= 0 || dur > 90000) dur = lastDur; else lastDur = dur;
+        }
+        lastDts = dts;
+        return buildMp4Segment(avcc, dts, isKey, dur, ++seq);
+      },
+    };
+  }
+  function teardownMse() {
+    MON.mseReady = false;
+    MON.mseSb = null;
+    MON.remux = null;
+    MON.msePend = [];
+    if (video.src) {
+      try { video.pause(); } catch (e) { /* ignore */ }
+      video.removeAttribute("src");
+      try { video.load(); } catch (e) { /* ignore */ }
+    }
+    MON.mseMs = null;
+  }
+  async function setupMse(devId, sps, pps) {
+    const codec = "avc1." + [sps[1], sps[2], sps[3]]
+      .map(b => b.toString(16).padStart(2, "0")).join("");
+    if (!window.MediaSource || !MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`)) {
+      throw new Error(`浏览器不支持 ${codec}（MSE）`);
+    }
+    MON.remux = makeRemuxer(sps, pps,
+      MON.vmeta ? MON.vmeta.content[0] : 0, MON.vmeta ? MON.vmeta.content[1] : 0);
+    MON.msePend = [];
+    const ms = new MediaSource();
+    MON.mseMs = ms;
+    video.src = URL.createObjectURL(ms);
+    await new Promise((res, rej) => {
+      ms.addEventListener("sourceopen", res, { once: true });
+      setTimeout(() => rej(new Error("MediaSource 打开超时")), 5000);
+    });
+    const sb = ms.addSourceBuffer(`video/mp4; codecs="${codec}"`);
+    sb.mode = "segments";
+    MON.mseSb = sb;
+    sb.onerror = () => { if (MON.device === devId && MON.mode === "video") degrade(devId, "MSE 解码错误"); };
+    await mseAppend(MON.remux.init);
+    MON.mseReady = true;
+    video.style.display = "block";
+    img.style.display = "none";
+    $("#mirror-empty").style.display = "none";
+    video.play().catch(() => {});
+    const pend = MON.msePend; MON.msePend = [];
+    pend.forEach(f => mseFrame(f.avcc, f.pts, f.key));
+  }
+  function mseFrame(avcc, pts, isKey) {
+    if (!MON.mseReady) {
+      // 初始化期间缓存帧（上限 300 帧防内存膨胀）
+      if (MON.msePend.length < 300) MON.msePend.push({ avcc, pts, key: isKey });
+      return;
+    }
+    mseAppend(MON.remux.segment(avcc, pts, isKey));
+  }
+  function mseAppend(data) {
+    const sb = MON.mseSb;
+    if (!sb || sb.error) return;
+    try { sb.appendBuffer(data); } catch (e) { return; }
+    MON.frames++;
+    if (!sb.updating) catchUp();
+    else sb.addEventListener("updateend", catchUp, { once: true });
+  }
+  // 追实时边缘：缓冲过多则清旧，播放落后则跳到最新
+  function catchUp() {
+    const v = video, sb = MON.mseSb;
+    if (!sb || sb.updating || !v.buffered.length || v.seeking) return;
+    const end = v.buffered.end(v.buffered.length - 1);
+    if (end - v.currentTime > 5) {
+      try { sb.remove(0, end - 1); } catch (e) { /* ignore */ }
+      return;
+    }
+    if (v.paused) v.play().catch(() => {});
+    if (end - v.currentTime > 0.6) v.currentTime = end - 0.15;
+  }
   function imgToScreen(cx, cy, el) {
+    const nw = el.videoWidth || el.naturalWidth, nh = el.videoHeight || el.naturalHeight;
+    if (!nw || !nh) return null;
     const r = el.getBoundingClientRect();
     if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
     // object-fit: contain 存在留边，需映射到实际渲染的图像区域
-    const scale = Math.min(r.width / el.naturalWidth, r.height / el.naturalHeight);
-    const drawW = el.naturalWidth * scale, drawH = el.naturalHeight * scale;
+    const scale = Math.min(r.width / nw, r.height / nh);
+    const drawW = nw * scale, drawH = nh * scale;
     const offX = r.left + (r.width - drawW) / 2, offY = r.top + (r.height - drawH) / 2;
     if (cx < offX || cx > offX + drawW || cy < offY || cy > offY + drawH) return null;
-    const x = Math.round((cx - offX) / drawW * el.naturalWidth);
-    const y = Math.round((cy - offY) / drawH * el.naturalHeight);
+    const x = Math.round((cx - offX) / drawW * nw);
+    const y = Math.round((cy - offY) / drawH * nh);
     return { x, y };
   }
 }

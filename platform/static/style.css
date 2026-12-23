@@ -170,6 +170,8 @@ input, select, textarea { font-family: inherit; font-size: 13px; }
   display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .mirror-wrap img { width: 100%; height: 560px; object-fit: contain; display: block; user-select: none;
   cursor: crosshair; }
+.mirror-wrap video { width: 100%; height: 560px; object-fit: contain; display: block; user-select: none;
+  -webkit-user-select: none; pointer-events: auto; }
 .mirror-wrap canvas { width: 100%; height: 560px; object-fit: contain; display: block;
   user-select: none; cursor: crosshair; }
 .coord-badge { position: absolute; z-index: 6; pointer-events: none; display: none;
