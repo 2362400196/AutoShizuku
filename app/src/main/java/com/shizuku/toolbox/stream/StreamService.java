@@ -120,9 +120,9 @@ public class StreamService extends Service {
         }
         startForeground(NOTIFICATION_ID, buildNotification("实时流已开启"));
 
-        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1);
+        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Integer.MIN_VALUE);
         Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
-        if (resultCode < 0 || resultData == null) {
+        if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
             Log.w(TAG, "missing projection consent result");
             stopSelf();
             return START_NOT_STICKY;
