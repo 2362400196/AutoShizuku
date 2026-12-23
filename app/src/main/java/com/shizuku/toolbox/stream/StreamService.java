@@ -54,24 +54,22 @@ public class StreamService extends Service {
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
 
-    /** 推流目标（等比缩放，短边），30fps 下的带宽/耗电折中 */
+    /** 推流尺寸（等比缩放，短边）——固定不变；自适应只调质量与丢帧，严禁频繁重建虚拟屏
+     * （HyperOS 会在会话内反复重建时触发 requestConsentForInvalidProjection 不停弹授权窗） */
     private static final int STREAM_WIDTH = 720;
-    private static final int JPEG_QUALITY = 60;
     private static final long FRAME_INTERVAL_MS = 33;   // 目标 ~30fps
 
-    /** 自适应码流档位 [短边, JPEG 质量]：拥塞降档、畅通 10s 回升一档（借鉴 clashofclans 打鱼脚本） */
-    private static final int[][] LEVELS = {{1440, 70}, {1200, 62}, {960, 55}, {800, 48}, {640, 40}};
+    /** 自适应 JPEG 质量档：拥塞降、畅通 10s 升（不重建抓屏链路） */
+    private static final int[] QUALITIES = {70, 62, 55, 48, 40};
     private static final long ADAPT_PERIOD_MS = 2000;
     private static final long CALM_UP_MS = 10000;
 
-    private int level = 1;          // 初始中档，按链路自动升降
-    private int shortSide = 1200;
-    private int jpegQuality = 62;
+    private int qualityIdx = 1;
+    private int jpegQuality = QUALITIES[1];
     private int dpi;
     private int sentOk;             // 本窗口成功入队帧数
     private int dropCnt;            // 本窗口拥塞丢帧数
     private long calmMs;            // 连续畅通时长
-    private long lastAdaptAt;
 
     private static volatile boolean running;
 
@@ -237,11 +235,11 @@ public class StreamService extends Service {
         this.dpi = dpi;
         int sw, sh;
         if (srcW <= srcH) {
-            sw = shortSide;
-            sh = Math.round((float) srcH * shortSide / srcW);
+            sw = STREAM_WIDTH;
+            sh = Math.round((float) srcH * STREAM_WIDTH / srcW);
         } else {
-            sh = shortSide;
-            sw = Math.round((float) srcW * shortSide / srcH);
+            sh = STREAM_WIDTH;
+            sw = Math.round((float) srcW * STREAM_WIDTH / srcH);
         }
         imageReader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(reader -> {
@@ -321,7 +319,7 @@ public class StreamService extends Service {
         }
     }
 
-    /** 自适应码流评估（captureHandler 线程，每 2s）：拥塞降档、畅通 10s 升一档 */
+    /** 自适应码流评估（captureHandler 线程，每 2s）：只调 JPEG 质量，不重建虚拟屏 */
     private void adaptTick() {
         if (!running || captureHandler == null) {
             return;
@@ -330,34 +328,29 @@ public class StreamService extends Service {
         int drop = dropCnt;
         sentOk = 0;
         dropCnt = 0;
-        boolean congested = drop > 0 || sent == 0;
-        if (congested && level < LEVELS.length - 1) {
-            applyLevel(level + 1);
+        boolean congested = drop > 1 || sent == 0;   // 容忍偶发积压，防止档位抖动
+        if (congested && qualityIdx < QUALITIES.length - 1) {
+            applyQuality(qualityIdx + 1);
             calmMs = 0;
         } else if (!congested) {
             calmMs += ADAPT_PERIOD_MS;
-            if (calmMs >= CALM_UP_MS && level > 0) {
-                applyLevel(level - 1);
+            if (calmMs >= CALM_UP_MS && qualityIdx > 0) {
+                applyQuality(qualityIdx - 1);
                 calmMs = 0;
             }
         }
         captureHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
     }
 
-    /** 应用档位：短边/质量更新，分辨率变化需重建抓屏链路 */
-    private void applyLevel(int idx) {
-        idx = Math.max(0, Math.min(LEVELS.length - 1, idx));
-        if (idx == level) {
+    /** 应用质量档（仅改 JPEG 压缩参数，不重建任何显示组件） */
+    private void applyQuality(int idx) {
+        idx = Math.max(0, Math.min(QUALITIES.length - 1, idx));
+        if (idx == qualityIdx) {
             return;
         }
-        level = idx;
-        shortSide = LEVELS[level][0];
-        jpegQuality = LEVELS[level][1];
-        if (curSrcW > 0 && curSrcH > 0) {
-            rebuildStream(curSrcW, curSrcH, dpi);
-        }
-        Log.i(TAG, "adaptive level " + (level + 1) + "/" + LEVELS.length
-                + " shortSide=" + shortSide + " q=" + jpegQuality);
+        qualityIdx = idx;
+        jpegQuality = QUALITIES[idx];
+        Log.i(TAG, "adaptive quality " + jpegQuality);
     }
 
     private void mainSafe(Runnable r) {
