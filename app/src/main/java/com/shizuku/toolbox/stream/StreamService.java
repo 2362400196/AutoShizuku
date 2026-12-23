@@ -55,8 +55,8 @@ public class StreamService extends Service {
     public static final String EXTRA_RESULT_DATA = "resultData";
 
     /** 推流宽度（等比缩放），30fps 下的带宽/耗电折中 */
-    private static final int STREAM_WIDTH = 540;
-    private static final int JPEG_QUALITY = 55;
+    private static final int STREAM_WIDTH = 720;
+    private static final int JPEG_QUALITY = 60;
     private static final long FRAME_INTERVAL_MS = 33;   // 目标 ~30fps
 
     private static volatile boolean running;

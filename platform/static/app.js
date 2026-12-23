@@ -404,7 +404,7 @@ async function renderWorkbench(view) {
     let url = `/api/devices/${devId}/live`;
     if (!MON.liveMode) {
       const q = quality;
-      url = `/api/devices/${devId}/screen?q=${q}&w=480`;
+      url = `/api/devices/${devId}/screen?q=${q}&w=720`;
     }
     try {
       const resp = await fetch(url, { credentials: "same-origin" });
@@ -448,8 +448,13 @@ async function renderWorkbench(view) {
   function imgToScreen(cx, cy, el) {
     const r = el.getBoundingClientRect();
     if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
-    const x = Math.round((cx - r.left) / r.width * el.naturalWidth);
-    const y = Math.round((cy - r.top) / r.height * el.naturalHeight);
+    // object-fit: contain 存在留边，需映射到实际渲染的图像区域
+    const scale = Math.min(r.width / el.naturalWidth, r.height / el.naturalHeight);
+    const drawW = el.naturalWidth * scale, drawH = el.naturalHeight * scale;
+    const offX = r.left + (r.width - drawW) / 2, offY = r.top + (r.height - drawH) / 2;
+    if (cx < offX || cx > offX + drawW || cy < offY || cy > offY + drawH) return null;
+    const x = Math.round((cx - offX) / drawW * el.naturalWidth);
+    const y = Math.round((cy - offY) / drawH * el.naturalHeight);
     return { x, y };
   }
 }
