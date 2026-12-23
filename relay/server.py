@@ -38,6 +38,8 @@ devices = {}
 pending = {}
 # device_id -> {"firstSeen": ts, "connectedAt": ts, "last": ts, "count": int}
 device_meta = {}
+# device_id -> set(asyncio.Queue)  H.264 实时流观看者（平台 WS 代理）
+viewers = {}
 
 # 转发给手机时允许透传的请求头
 PASSTHROUGH_HEADERS = {
@@ -72,10 +74,12 @@ async def ws_register(request: web.Request) -> web.WebSocketResponse:
     try:
         async for msg in ws:
             if msg.type == WSMsgType.BINARY:
-                # 二进制推流帧（v1.9.5+）：[0x01][ts 8B][w 2B][h 2B][JPEG]，缓存最新一帧
+                # 二进制推流帧
                 b = msg.data
+                meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+                meta["last"] = time.time()
                 if len(b) > 13 and b[0] == 1:
-                    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+                    # 旧版 JPEG 帧：[0x01][ts 8B][w 2B][h 2B][JPEG]，缓存最新一帧
                     meta["frame"] = {
                         "raw": b[13:],
                         "ts": int.from_bytes(b[1:9], "big"),
@@ -83,13 +87,47 @@ async def ws_register(request: web.Request) -> web.WebSocketResponse:
                         "h": int.from_bytes(b[11:13], "big"),
                         "at": time.time(),
                     }
+                elif len(b) > 14 and b[0] == 2:
+                    # H.264 NAL 包（v1.10.0+）：[0x02][kind][pts 8B][len 4B][AnnexB 数据]
+                    # kind: 1=config(SPS+PPS) 2=关键帧 3=增量
+                    kind = b[1]
+                    hb = meta.setdefault("h264", {"cfg": None, "buf": [], "bytes": 0})
+                    if kind == 1:
+                        hb["cfg"] = b
+                    elif kind == 2:
+                        # 新关键帧：丢弃旧缓冲（从该关键帧重新起播）
+                        hb["buf"] = [b]
+                        hb["bytes"] = len(b)
+                    else:
+                        hb["buf"].append(b)
+                        hb["bytes"] += len(b)
+                        # 缓冲超限只裁增量帧，保住最近关键帧
+                        while hb["bytes"] > 6 * 1024 * 1024 and hb["buf"] and hb["buf"][0][1] == 3:
+                            dropped = hb["buf"].pop(0)
+                            hb["bytes"] -= len(dropped)
+                    # 实时转发给所有观看者
+                    for q in list(viewers.get(device_id, ())):
+                        try:
+                            q.put_nowait(b)
+                        except asyncio.QueueFull:
+                            pass
                 continue
             if msg.type == WSMsgType.TEXT:
                 try:
                     data = json.loads(msg.data)
                 except (ValueError, TypeError):
                     continue
-                # 手机主动推送的实时视频帧：缓存最新一帧，不入请求/响应管道
+                if data.get("type") == "video-meta":
+                    # 画面元信息（编码帧尺寸/内容区域/真实分辨率）：缓存并转发观看者
+                    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+                    meta["vmeta"] = data
+                    for q in list(viewers.get(device_id, ())):
+                        try:
+                            q.put_nowait(msg.data)
+                        except asyncio.QueueFull:
+                            pass
+                    continue
+                # 手机主动推送的实时视频帧（旧版 JPEG base64）：缓存最新一帧，不入请求/响应管道
                 if data.get("type") == "frame":
                     meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
                     meta["frame"] = {
@@ -244,6 +282,51 @@ async def admin_kick(request: web.Request) -> web.Response:
 FRAME_MAX_AGE = 5.0   # 超过该秒数的帧视为过期（推流已停止）
 
 
+async def device_stream_ws(request: web.Request) -> web.WebSocketResponse:
+    """H.264 实时流观看端点（平台服务端代理用，需管理密钥）。
+
+    连接后：先回放元信息 + SPS/PPS + 最近关键帧以来的增量，再实时转发。
+    多个观看者互不影响。"""
+    if not _check_admin(request):
+        raise web.HTTPUnauthorized(text="bad relay token")
+    device_id = request.match_info["device_id"]
+    ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=16 * 1024 * 1024)
+    await ws.prepare(request)
+
+    meta = device_meta.get(device_id) or {}
+    q = asyncio.Queue(maxsize=512)
+    viewers.setdefault(device_id, set()).add(q)
+    try:
+        vm = meta.get("vmeta")
+        if vm:
+            await ws.send_json(vm)
+        hb = meta.get("h264")
+        if hb:
+            if hb.get("cfg"):
+                await ws.send_bytes(hb["cfg"])
+            for pkt in hb.get("buf", []):
+                await ws.send_bytes(pkt)
+        # 手机未推流时通知观看者，前端进入降级模式
+        if not hb:
+            await ws.send_json({"type": "error",
+                                "message": "设备未推流：需在手机「操控」页开启实时视频流"})
+        while True:
+            pkt = await q.get()
+            if isinstance(pkt, str):
+                await ws.send_str(pkt)
+            else:
+                await ws.send_bytes(pkt)
+    except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
+        pass
+    finally:
+        qs = viewers.get(device_id)
+        if qs is not None:
+            qs.discard(q)
+            if not qs:
+                viewers.pop(device_id, None)
+    return ws
+
+
 async def device_frame(request: web.Request) -> web.Response:
     """取设备最新实时帧（二进制 JPEG）；手机端 StreamService 推流时有效。"""
     if not _check_admin(request):
@@ -353,6 +436,7 @@ def build_app() -> web.Application:
     app.router.add_get("/admin/api/devices", admin_api_devices)
     app.router.add_post("/admin/kick/{device_id}", admin_kick)
     app.router.add_get("/frame/{device_id}", device_frame)
+    app.router.add_get("/stream/{device_id}", device_stream_ws)
     app.router.add_route("*", "/{tail:.*}", forward)
     return app
 

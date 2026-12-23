@@ -303,6 +303,40 @@ public class CloudRelayClient {
         }
     }
 
+    /**
+     * 二进制推流 H.264 NAL 包（scrcpy 方案）：
+     * [0x02][kind 1B: 1=config(SPS+PPS) 2=关键帧 3=增量][pts 8B 大端][len 4B 大端][AnnexB 数据]
+     * 返回 false 表示连接不可用或发送队列积压超限（拥塞丢帧，调用方据此自适应降码率）。
+     */
+    public boolean pushH264(@Nullable byte[] payload, int kind, long pts) {
+        WebSocket s = socket;
+        if (s == null || !connected || payload == null || payload.length == 0) {
+            return false;
+        }
+        // 拥塞保护：发送队列积压 > 1MB 直接拒绝入队
+        if (s instanceof okhttp3.internal.ws.RealWebSocket
+                && ((okhttp3.internal.ws.RealWebSocket) s).queueSize() > 1_048_576) {
+            return false;
+        }
+        int len = payload.length;
+        byte[] out = new byte[14 + len];
+        out[0] = 0x02;
+        out[1] = (byte) kind;
+        for (int i = 0; i < 8; i++) {
+            out[2 + i] = (byte) (pts >>> (56 - 8 * i));
+        }
+        out[10] = (byte) (len >>> 24);
+        out[11] = (byte) (len >>> 16);
+        out[12] = (byte) (len >>> 8);
+        out[13] = (byte) len;
+        System.arraycopy(payload, 0, out, 14, len);
+        try {
+            return s.send(okio.ByteString.of(out));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static String brief(Throwable t) {
         String m = t.getMessage();
         if (m == null || m.isEmpty()) {

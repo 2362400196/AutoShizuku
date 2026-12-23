@@ -6,42 +6,52 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.SystemClock;
-import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.Surface;
 
 import androidx.annotation.Nullable;
-import androidx.annotation.RequiresApi;
 
 import com.shizuku.toolbox.service.McpServerService;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 实时视频流服务：MediaProjection 抓屏 → 缩放 → JPEG → 经云端中继 WS 推帧。
+ * 实时视频流服务（scrcpy 同款方案）：MediaProjection 抓屏 → MediaCodec 硬编码 H.264
+ * → 经云端中继 WS 二进制上行 → 平台 WS 代理 → 浏览器 WebCodecs 硬解码。
  *
- * 帧协议：{"type":"frame","ts":ms,"w":宽,"h":高,"data":base64jpeg}
- * 中继收到后缓存该设备最新一帧，平台服务端轮询取帧（浏览器可达 ~30fps）。
+ * 关键设计：
+ * - 虚拟屏固定为「正方形」（边长 = 物理长边 × 目标短边 / 物理短边，短边目标 720）。
+ *   横竖屏切换时，镜像内容会在方屏内自动等比缩放居中（带黑边），整个投影会话
+ *   不重建虚拟屏 —— 彻底规避 HyperOS 的 requestConsentForInvalidProjection
+ *   反复弹授权窗机制。旋转后只需重发一次元信息（JSON，前端据此裁掉黑边）。
+ * - 自适应只调编码码率（MediaCodec.setParameters），不触碰任何显示组件。
+ * - 编码输出直接为 H.264 NAL（比 JPEG 小一个数量级），30fps 带宽无忧。
  *
- * 启动流程：App「操控」页点「开启实时流」→ 系统投屏授权弹窗 →
- * onActivityResult 携带 resultCode + resultData 启动本服务。
+ * 二进制帧协议（手机 → 中继）：
+ *   [0x02][kind 1B: 1=config(SPS+PPS) 2=关键帧 3=增量帧][pts 8B 大端][len 4B 大端][AnnexB NAL 数据]
+ * 元信息（JSON 文本帧）：
+ *   {"type":"video-meta","frame":[w,h],"content":[vw,vh],"screen":[sw,sh]}
+ *   frame = 编码帧尺寸（正方形）；content = 方屏内实际画面区域（其余为黑边）；
+ *   screen = 手机当前真实分辨率（前端坐标换算用）。
  */
 public class StreamService extends Service {
 
@@ -54,35 +64,35 @@ public class StreamService extends Service {
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
 
-    /** 推流尺寸（等比缩放，短边）——固定不变；自适应只调质量与丢帧，严禁频繁重建虚拟屏
-     * （HyperOS 会在会话内反复重建时触发 requestConsentForInvalidProjection 不停弹授权窗） */
-    private static final int STREAM_WIDTH = 720;
-    private static final long FRAME_INTERVAL_MS = 33;   // 目标 ~30fps
-
-    /** 自适应 JPEG 质量档：拥塞降、畅通 10s 升（不重建抓屏链路） */
-    private static final int[] QUALITIES = {70, 62, 55, 48, 40};
+    /** 画面内容短边目标：虚拟屏边长按长边等比换算，两个方向的画面短边都 ≈ 该值 */
+    private static final int TARGET_SHORT_SIDE = 720;
+    private static final long BITRATE_INIT = 3_000_000L;
+    private static final long BITRATE_MIN = 500_000L;
+    private static final long BITRATE_MAX = 6_000_000L;
     private static final long ADAPT_PERIOD_MS = 2000;
-    private static final long CALM_UP_MS = 10000;
-
-    private int qualityIdx = 1;
-    private int jpegQuality = QUALITIES[1];
-    private int dpi;
-    private int sentOk;             // 本窗口成功入队帧数
-    private int dropCnt;            // 本窗口拥塞丢帧数
-    private long calmMs;            // 连续畅通时长
+    private static final long CALM_UP_MS = 10_000L;
 
     private static volatile boolean running;
+    private static final AtomicLong framesPushed = new AtomicLong();
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
-    private ImageReader imageReader;
-    private HandlerThread captureThread;
-    private Handler captureHandler;
-    private int curSrcW;
-    private int curSrcH;
-    private long lastPushAt;
-    private static final java.util.concurrent.atomic.AtomicLong framesPushed =
-            new java.util.concurrent.atomic.AtomicLong();
+    private Surface encoderSurface;
+    private MediaCodec encoder;
+    private final Object encoderLock = new Object();
+    private int frameW;
+    private int frameH;
+    private volatile long bitrate = BITRATE_INIT;
+
+    private HandlerThread drainThread;
+    private HandlerThread displayThread;
+    private Handler displayHandler;
+
+    private final AtomicInteger sentCnt = new AtomicInteger();
+    private final AtomicInteger dropCnt = new AtomicInteger();
+    private long calmMs;
+    private volatile int curSrcW;
+    private volatile int curSrcH;
 
     public static boolean isRunning() {
         return running;
@@ -130,7 +140,7 @@ public class StreamService extends Service {
         if (intent == null || !ACTION_START.equals(intent.getAction())) {
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION_ID, buildNotification("实时流已开启"));
+        startForeground(NOTIFICATION_ID, buildNotification("H.264 实时流已开启"));
 
         int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Integer.MIN_VALUE);
         Intent resultData = intent.getParcelableExtra(EXTRA_RESULT_DATA);
@@ -152,18 +162,61 @@ public class StreamService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startCapturing();
-        running = true;
+        startCapture();
         return START_STICKY;
     }
 
-    private void startCapturing() {
-        captureThread = new HandlerThread("live-stream");
-        captureThread.start();
-        captureHandler = new Handler(captureThread.getLooper());
-
+    /** 创建编码器 + 方形虚拟屏 + 输出泵，整个会话不重建。 */
+    private void startCapture() {
         DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
-        // 监听旋转/分辨率变化：重建虚拟屏，使镜像画面始终铺满真实屏幕方向
+        Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+        DisplayMetrics dm = new DisplayMetrics();
+        d.getRealMetrics(dm);
+        curSrcW = dm.widthPixels;
+        curSrcH = dm.heightPixels;
+        int longSide = Math.max(curSrcW, curSrcH);
+        int shortSide = Math.min(curSrcW, curSrcH);
+        frameW = frameH = align2(Math.round(longSide * (float) TARGET_SHORT_SIDE / shortSide));
+
+        try {
+            encoder = MediaCodec.createEncoderByType("video/avc");
+            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
+                    frameW, frameH);
+            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, (int) bitrate);
+            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);      // realtime
+            }
+            encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            encoderSurface = encoder.createInputSurface();
+            encoder.start();
+        } catch (Exception e) {
+            Log.w(TAG, "encoder init failed", e);
+            releaseAll();
+            stopSelf();
+            return;
+        }
+
+        virtualDisplay = projection.createVirtualDisplay("autoshizuku-live",
+                frameW, frameH, dm.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                encoderSurface, null, null);
+
+        drainThread = new HandlerThread("h264-drain");
+        drainThread.start();
+        new Handler(drainThread.getLooper()).post(this::drainLoop);
+
+        displayThread = new HandlerThread("h264-display");
+        displayThread.start();
+        displayHandler = new Handler(displayThread.getLooper());
+
+        // 旋转/分辨率变化：镜像内容在方屏内自动重排，这里只重发元信息（JSON），
+        // 绝不重建虚拟屏（HyperOS 会因频繁重建而循环弹授权窗）
         dpm.registerDisplayListener(new DisplayManager.DisplayListener() {
             @Override
             public void onDisplayAdded(int displayId) { }
@@ -176,216 +229,266 @@ public class StreamService extends Service {
                 if (displayId != Display.DEFAULT_DISPLAY || projection == null) {
                     return;
                 }
-                Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
-                if (d == null) {
+                Display nd = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+                if (nd == null) {
                     return;
                 }
                 android.graphics.Point p = new android.graphics.Point();
-                d.getRealSize(p);
+                nd.getRealSize(p);
                 if (p.x > 0 && p.y > 0 && (p.x != curSrcW || p.y != curSrcH)) {
-                    DisplayMetrics dmx = new DisplayMetrics();
-                    d.getRealMetrics(dmx);
-                    rebuildStream(p.x, p.y, dmx.densityDpi);
+                    curSrcW = p.x;
+                    curSrcH = p.y;
+                    sendMeta();
                 }
             }
-        }, captureHandler);
-
-        Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
-        android.graphics.Point p = new android.graphics.Point();
-        d.getRealSize(p);
-        DisplayMetrics dm = new DisplayMetrics();
-        d.getRealMetrics(dm);
-        rebuildStream(p.x, p.y, dm.densityDpi);
+        }, displayHandler);
 
         projection.registerCallback(new MediaProjection.Callback() {
             @Override
             public void onStop() {
                 // 用户从系统通知/状态栏停止投屏
-                mainSafe(() -> {
+                new Handler(getMainLooper()).post(() -> {
                     releaseAll();
                     stopSelf();
                 });
             }
-        }, captureHandler);
+        }, displayHandler);
 
-        captureHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
+        running = true;
+        sendMeta();
+        displayHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
+        Log.i(TAG, "H264 stream started, frame " + frameW + "x" + frameH
+                + " (screen " + curSrcW + "x" + curSrcH + ")");
     }
 
-    /** 按「短边 = STREAM_WIDTH」缩放创建抓屏链路（在 captureHandler 线程执行） */
-    private void rebuildStream(int srcW, int srcH, int dpi) {
-        if (projection == null) {
-            return;
-        }
+    /** 广播画面元信息：编码帧尺寸 / 方屏内内容区域 / 手机真实分辨率。 */
+    private void sendMeta() {
+        int longSide = Math.max(curSrcW, curSrcH);
+        float scale = (float) frameW / longSide;
+        int vw = align2(Math.round(curSrcW * scale));
+        int vh = align2(Math.round(curSrcH * scale));
         try {
-            if (virtualDisplay != null) {
-                virtualDisplay.release();
-                virtualDisplay = null;
-            }
-        } catch (Throwable ignored) {
+            JSONObject meta = new JSONObject()
+                    .put("type", "video-meta")
+                    .put("frame", new JSONArray().put(frameW).put(frameH))
+                    .put("content", new JSONArray().put(vw).put(vh))
+                    .put("screen", new JSONArray().put(curSrcW).put(curSrcH));
+            McpServerService.pushLiveFrame(meta.toString());
+            Log.i(TAG, "video-meta frame=" + frameW + "x" + frameH
+                    + " content=" + vw + "x" + vh + " screen=" + curSrcW + "x" + curSrcH);
+        } catch (Exception e) {
+            Log.w(TAG, "sendMeta failed", e);
         }
-        try {
-            if (imageReader != null) {
-                imageReader.close();
-                imageReader = null;
-            }
-        } catch (Throwable ignored) {
-        }
-        curSrcW = srcW;
-        curSrcH = srcH;
-        this.dpi = dpi;
-        int sw, sh;
-        if (srcW <= srcH) {
-            sw = STREAM_WIDTH;
-            sh = Math.round((float) srcH * STREAM_WIDTH / srcW);
-        } else {
-            sh = STREAM_WIDTH;
-            sw = Math.round((float) srcW * STREAM_WIDTH / srcH);
-        }
-        imageReader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2);
-        imageReader.setOnImageAvailableListener(reader -> {
-            // 帧率节流：跳过间隔内的帧，避免 ImageReader 堆积
-            long now = SystemClock.uptimeMillis();
-            if (now - lastPushAt < FRAME_INTERVAL_MS) {
-                Image skip = null;
-                try {
-                    skip = reader.acquireLatestImage();
-                } catch (Exception ignored) {
-                }
-                if (skip != null) {
-                    skip.close();
-                }
-                return;
-            }
-            lastPushAt = now;
-            pushOneFrame(reader);
-        }, captureHandler);
-
-        virtualDisplay = projection.createVirtualDisplay("autoshizuku-live",
-                sw, sh, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader.getSurface(), null, captureHandler);
-        Log.i(TAG, "live stream surface " + sw + "x" + sh + " (screen " + srcW + "x" + srcH + ")");
     }
 
-    /** 抓取一帧并推送到中继（在 captureHandler 线程执行） */
-    private void pushOneFrame(ImageReader reader) {
-        Image image = null;
-        try {
-            image = reader.acquireLatestImage();
-            if (image == null) {
-                return;
+    /** 编码输出泵：NAL → 二进制包推中继（独立线程，循环至 running=false）。 */
+    private void drainLoop() {
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        while (running) {
+            int idx;
+            try {
+                idx = encoder.dequeueOutputBuffer(info, 20_000);
+            } catch (Exception e) {
+                break;
             }
-            int width = image.getWidth();
-            int height = image.getHeight();
-            Image.Plane plane = image.getPlanes()[0];
-            ByteBuffer buffer = plane.getBuffer();
-            byte[] row = new byte[plane.getRowStride()];
-            int[] pixels = new int[width * height];
-            for (int y = 0; y < height; y++) {
-                buffer.position(y * plane.getRowStride());
-                buffer.get(row, 0, width * 4);
-                int off = y * width;
-                for (int x = 0; x < width; x++) {
-                    int o = x * 4;
-                    // RGBA_8888 → ARGB int
-                    pixels[off + x] = 0xFF000000
-                            | ((row[o] & 0xFF) << 16)     // R → 高 16
-                            | ((row[o + 1] & 0xFF) << 8)  // G
-                            | (row[o + 2] & 0xFF);        // B
-                }
+            if (idx == MediaCodec.INFO_TRY_AGAIN_LATER
+                    || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED
+                    || idx < 0) {
+                continue;
             }
-            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-            bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
-
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out);
-            bitmap.recycle();
-
-            // 二进制帧推送到中继；拥塞（发送队列超限）返回 false → 丢帧计数
-            boolean ok = McpServerService.pushLiveFrameBytes(
-                    out.toByteArray(), width, height, System.currentTimeMillis());
-            if (ok) {
-                sentOk++;
+            ByteBuffer buf;
+            try {
+                buf = encoder.getOutputBuffer(idx);
+            } catch (Exception e) {
+                break;
+            }
+            if (buf == null) {
+                try { encoder.releaseOutputBuffer(idx, false); } catch (Exception ignored) { }
+                continue;
+            }
+            int kind;
+            if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                kind = 1;                                  // SPS+PPS
+            } else if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                kind = 2;
+            } else {
+                kind = 3;
+            }
+            byte[] annexb = toAnnexB(buf, info.size, info.offset);
+            try {
+                encoder.releaseOutputBuffer(idx, false);
+            } catch (Exception ignored) { }
+            if (annexb == null || annexb.length == 0) {
+                continue;
+            }
+            if (McpServerService.pushH264(annexb, kind, info.presentationTimeUs)) {
+                sentCnt.incrementAndGet();
                 framesPushed.incrementAndGet();
             } else {
-                dropCnt++;
-            }
-        } catch (Throwable t) {
-            Log.v(TAG, "push frame failed", t);
-        } finally {
-            if (image != null) {
-                image.close();
+                dropCnt.incrementAndGet();
             }
         }
+        Log.i(TAG, "drain loop exited");
     }
 
-    /** 自适应码流评估（captureHandler 线程，每 2s）：只调 JPEG 质量，不重建虚拟屏 */
+    private static int align2(int v) {
+        return (v + 1) & ~1;
+    }
+
+    private static long u32(byte[] d, int p) {
+        return ((d[p] & 0xFFL) << 24) | ((d[p + 1] & 0xFFL) << 16)
+                | ((d[p + 2] & 0xFFL) << 8) | (d[p + 3] & 0xFFL);
+    }
+
+    /** 返回 00 00 01 / 00 00 00 01 起始码位置，无则 -1。 */
+    private static int findStartCode(byte[] d, int from) {
+        for (int i = Math.max(from, 0); i < d.length - 2; i++) {
+            if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 编码器输出统一转 AnnexB（00 00 00 01 起始码）。兼容 AnnexB / AVCC / 裸 NAL。 */
+    private static byte[] toAnnexB(ByteBuffer src, int size, int offset) {
+        if (size <= 0) {
+            return null;
+        }
+        byte[] data = new byte[size];
+        src.position(offset);
+        src.get(data);
+
+        int sc = findStartCode(data, 0);
+        if (sc == 0) {
+            return data;                       // 已是 AnnexB
+        }
+        if (sc > 0) {
+            byte[] out = new byte[size - sc];  // 前缀垃圾，裁掉
+            System.arraycopy(data, sc, out, 0, out.length);
+            return out;
+        }
+        // 无起始码：尝试 AVCC（4 字节大端长度前缀链）
+        if (size > 4) {
+            int pos = 0;
+            boolean chain = true;
+            int nals = 0;
+            while (pos < size) {
+                if (pos + 4 > size) {
+                    chain = false;
+                    break;
+                }
+                int n = (int) u32(data, pos);
+                if (n <= 0 || pos + 4 + n > size) {
+                    chain = false;
+                    break;
+                }
+                pos += 4 + n;
+                nals++;
+            }
+            if (chain && pos == size && nals > 0) {
+                byte[] out = new byte[size + 4 * nals];
+                int o = 0;
+                pos = 0;
+                while (pos < size) {
+                    int n = (int) u32(data, pos);
+                    out[o] = 0;
+                    out[o + 1] = 0;
+                    out[o + 2] = 0;
+                    out[o + 3] = 1;
+                    System.arraycopy(data, pos + 4, out, o + 4, n);
+                    o += 4 + n;
+                    pos += 4 + n;
+                }
+                return out;
+            }
+        }
+        // 裸 NAL（无任何边界信息，多为单 NAL 配置包）：前置起始码
+        byte[] out = new byte[size + 4];
+        out[3] = 1;
+        System.arraycopy(data, 0, out, 4, size);
+        return out;
+    }
+
+    /** 自适应码率（每 2s）：拥塞降码率、畅通 10s 回升 —— 只动编码参数，不碰显示组件。 */
     private void adaptTick() {
-        if (!running || captureHandler == null) {
+        if (!running) {
             return;
         }
-        int sent = sentOk;
-        int drop = dropCnt;
-        sentOk = 0;
-        dropCnt = 0;
-        boolean congested = drop > 1 || sent == 0;   // 容忍偶发积压，防止档位抖动
-        if (congested && qualityIdx < QUALITIES.length - 1) {
-            applyQuality(qualityIdx + 1);
+        int sent = sentCnt.getAndSet(0);
+        int drop = dropCnt.getAndSet(0);
+        boolean congested = drop > 2 || sent == 0;
+        if (congested && bitrate > BITRATE_MIN) {
+            bitrate = Math.max(BITRATE_MIN, bitrate * 6 / 10);
+            applyBitrate();
             calmMs = 0;
         } else if (!congested) {
             calmMs += ADAPT_PERIOD_MS;
-            if (calmMs >= CALM_UP_MS && qualityIdx > 0) {
-                applyQuality(qualityIdx - 1);
+            if (calmMs >= CALM_UP_MS && bitrate < BITRATE_MAX) {
+                bitrate = Math.min(BITRATE_MAX, bitrate * 5 / 4);
+                applyBitrate();
                 calmMs = 0;
             }
         }
-        captureHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
-    }
-
-    /** 应用质量档（仅改 JPEG 压缩参数，不重建任何显示组件） */
-    private void applyQuality(int idx) {
-        idx = Math.max(0, Math.min(QUALITIES.length - 1, idx));
-        if (idx == qualityIdx) {
-            return;
+        if (displayHandler != null) {
+            displayHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
         }
-        qualityIdx = idx;
-        jpegQuality = QUALITIES[idx];
-        Log.i(TAG, "adaptive quality " + jpegQuality);
     }
 
-    private void mainSafe(Runnable r) {
-        android.os.Handler h = new Handler(getMainLooper());
-        h.post(r);
+    private void applyBitrate() {
+        try {
+            Bundle p = new Bundle();
+            p.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, (int) bitrate);
+            synchronized (encoderLock) {
+                if (encoder != null) {
+                    encoder.setParameters(p);
+                }
+            }
+            Log.i(TAG, "adaptive bitrate " + bitrate);
+        } catch (Exception e) {
+            Log.v(TAG, "set bitrate failed", e);
+        }
     }
 
     private void releaseAll() {
         running = false;
         try {
-            if (imageReader != null) {
-                imageReader.close();
-                imageReader = null;
-            }
-        } catch (Throwable ignored) {
-        }
-        try {
             if (virtualDisplay != null) {
                 virtualDisplay.release();
                 virtualDisplay = null;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable ignored) { }
+        synchronized (encoderLock) {
+            try {
+                if (encoderSurface != null) {
+                    encoderSurface.release();
+                    encoderSurface = null;
+                }
+            } catch (Throwable ignored) { }
+            try {
+                if (encoder != null) {
+                    encoder.stop();
+                    encoder.release();
+                    encoder = null;
+                }
+            } catch (Throwable ignored) { }
         }
         try {
             if (projection != null) {
                 projection.stop();
                 projection = null;
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable ignored) { }
+        if (drainThread != null) {
+            drainThread.quitSafely();
+            drainThread = null;
         }
-        if (captureThread != null) {
-            captureThread.quitSafely();
-            captureThread = null;
+        if (displayThread != null) {
+            displayThread.quitSafely();
+            displayThread = null;
+            displayHandler = null;
         }
-        Log.i(TAG, "live stream stopped, frames pushed: " + framesPushed.get());
+        Log.i(TAG, "H264 live stream stopped, packets pushed: " + framesPushed.get());
     }
 
     private Notification buildNotification(String text) {
@@ -399,7 +502,6 @@ public class StreamService extends Service {
                 .build();
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
     private void createNotificationChannel() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "实时视频流",

@@ -263,11 +263,18 @@ async function renderDevices(view) {
 
 // ---------------------------------------------------------------- 工作台 / 实时监控
 
-const MON = { timer: null, busy: false, fps: 30, device: null, cacheHits: 0, frames: 0, liveMode: true, probe: 0 };
+const MON = { mode: "idle", device: null, ws: null, decoder: null, frames: 0,
+  vmeta: null, timer: null, stats: null, busy: false, probe: 0, lastSig: "", fps: 30 };
 
 function stopMonitor() {
-  if (MON.timer) { clearInterval(MON.timer); MON.timer = null; }
+  clearInterval(MON.timer); MON.timer = null;
+  clearInterval(MON.stats); MON.stats = null;
   MON.busy = false;
+  if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
+  if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
+  MON.device = null;
+  MON.mode = "idle";
+  MON.vmeta = null;
 }
 
 async function renderWorkbench(view) {
@@ -317,6 +324,7 @@ async function renderWorkbench(view) {
       </div>
       <div class="mirror-empty" id="mirror-empty">开始监控后，这里会显示手机实时画面<br>点击画面即可远程操作</div>
       <img id="mirror-img" style="display:none">
+      <canvas id="mirror-canvas" style="display:none"></canvas>
     </div>
     <div class="mirror-status">
       <span>状态 <b id="s-state">未连接</b></span>
@@ -331,7 +339,7 @@ async function renderWorkbench(view) {
   $$("#w-fps button").forEach(b => b.onclick = () => {
     MON.fps = +b.dataset.f;
     $$("#w-fps button").forEach(x => x.classList.toggle("active", x === b));
-    if (MON.timer) { stopMonitor(); startMonitor(); }
+    if (MON.device) { stopMonitor(); startMonitor(); }
   });
   let quality = 60;
   $$("#w-quality button").forEach(b => b.onclick = () => {
@@ -342,46 +350,62 @@ async function renderWorkbench(view) {
   $("#btn-mon").onclick = () => {
     const devId = $("#w-dev").value;
     if (!devId) { toast("请先绑定设备", true); return; }
-    if (MON.timer) { stopMonitor(); setMonUi(false); } else { startMonitor(); setMonUi(true); }
+    if (MON.device) { stopMonitor(); setMonUi(false); } else { startMonitor(); setMonUi(true); }
   };
   $("#btn-shot").onclick = async () => {
     const devId = $("#w-dev").value;
     if (!devId) { toast("请先绑定设备", true); return; }
-    if (MON.streamOn) { toast("实时流已开启，画面即为实时帧"); return; }
+    if (MON.mode === "video") { toast("实时流已开启，画面即为实时帧"); return; }
     await grabFrame(devId, true);
   };
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
 
   const img = $("#mirror-img");
+  const canvas = $("#mirror-canvas");
+  const ctx2d = canvas.getContext("2d");
+  const wrap = $("#mirror");
 
   // 十字准星 + 实时坐标跟随（映射为手机屏幕物理坐标）
   const coord = document.createElement("div");
   coord.className = "coord-badge";
   wrap.appendChild(coord);
-  img.addEventListener("mousemove", e => {
-    const p = imgToScreen(e.clientX, e.clientY, img);
-    if (!p) { coord.style.display = "none"; return; }
+
+  // 显示区域坐标 → 手机物理坐标（视频模式用画布，其他模式用 img）
+  function pointToScreen(cx, cy) {
+    if (MON.mode === "video" && MON.vmeta) {
+      const r = canvas.getBoundingClientRect();
+      if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
+      return { x: Math.round((cx - r.left) / r.width * MON.vmeta.screen[0]),
+               y: Math.round((cy - r.top) / r.height * MON.vmeta.screen[1]) };
+    }
+    return imgToScreen(cx, cy, img);
+  }
+  wrap.addEventListener("mousemove", e => {
+    const p = pointToScreen(e.clientX, e.clientY);
+    if (!p || MON.mode === "idle") { coord.style.display = "none"; return; }
     const wr = wrap.getBoundingClientRect();
     coord.style.display = "block";
     coord.style.left = Math.min(e.clientX - wr.left + 14, wr.width - 90) + "px";
     coord.style.top = Math.min(e.clientY - wr.top + 14, wr.height - 30) + "px";
     coord.textContent = `(${p.x}, ${p.y})`;
   });
-  img.addEventListener("mouseleave", () => { coord.style.display = "none"; });
-  const wrap = $("#mirror");
-  // 点击 = tap；拖动 = swipe
+  wrap.addEventListener("mouseleave", () => { coord.style.display = "none"; });
+
+  // 点击 = tap；拖动 = swipe（仅画面区域响应，按键栏不触发）
   let drag = null;
-  img.addEventListener("pointerdown", e => {
-    if (!$("#w-ctrl").checked) return;
+  wrap.addEventListener("pointerdown", e => {
+    if (e.target !== canvas && e.target !== img) return;
+    if (!$("#w-ctrl").checked || !pointToScreen(e.clientX, e.clientY)) return;
     drag = { x: e.clientX, y: e.clientY, t: Date.now() };
   });
-  img.addEventListener("pointerup", async e => {
-    if (!drag || !$("#w-ctrl").checked) { drag = null; return; }
+  wrap.addEventListener("pointerup", async e => {
+    if (!drag) return;
+    if (!$("#w-ctrl").checked) { drag = null; return; }
     const pressMs = Date.now() - drag.t;
-    const p1 = imgToScreen(drag.x, drag.y, img);
-    const p2 = imgToScreen(e.clientX, e.clientY, img);
+    const p1 = pointToScreen(drag.x, drag.y);
+    const p2 = pointToScreen(e.clientX, e.clientY);
     drag = null;
-    if (!p1) return;
+    if (!p1 || !p2) return;
     const devId = $("#w-dev").value;
     const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
     try {
@@ -392,83 +416,150 @@ async function renderWorkbench(view) {
         await control(devId, "swipe", { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: 400 });
         toast(`已滑动 (${p1.x},${p1.y}) → (${p2.x},${p2.y})`);
       }
-      grabFrame(devId, quality);
     } catch (err) { toast(err.message, true); }
   });
 
   function setMonUi(on) {
     $("#btn-mon").textContent = on ? "■ 停止监控" : "▶ 开始监控";
-    $("#s-state").textContent = on ? "监控中" : "未连接";
+    $("#s-state").textContent = on ? "连接中" : "未连接";
     $("#side-keys").style.display = on ? "flex" : "none";
   }
   function startMonitor() {
     const devId = $("#w-dev").value;
     if (!devId) return;
+    stopMonitor();
     MON.device = devId;
     MON.frames = 0; MON.lastSig = ""; MON.probe = 0;
-    MON.liveMode = true; MON.streamOn = false;
-    // 统计采样（fps/分辨率）每秒一次
     MON.stats = setInterval(sampleStats, 1000);
-    // 先探测一次设备是否在推流，在推流则直接挂 MJPEG 常驻流（无逐帧往返）
-    fetch(`/api/devices/${devId}/live`, { credentials: "same-origin" })
-      .then(r => {
-        if (r.ok && MON.device === devId) {
-          startStream(devId);
-        } else {
-          degrade(devId, "设备未开启实时流，开启后 5 秒内自动恢复");
-        }
-      })
-      .catch(() => degrade(devId, "连接失败"));
+    if (window.VideoDecoder && window.EncodedVideoChunk) {
+      startVideo(devId);
+    } else {
+      degrade(devId, "浏览器不支持 WebCodecs（需 Chrome/Edge 94+），使用截图模式");
+    }
   }
-  function startStream(devId) {
-    MON.streamOn = true;
-    MON.liveMode = true;
-    img.onerror = () => { if (MON.streamOn && MON.device === devId) degrade(devId, "实时流断开"); };
-    img.style.display = "block";
-    $("#mirror-empty").style.display = "none";
-    img.src = `/api/devices/${devId}/stream?t=${Date.now()}`;
-    $("#s-extra").textContent = "";
+  // H.264 实时视频：WS 接入平台代理，WebCodecs 硬解码
+  function startVideo(devId) {
+    MON.mode = "video";
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    let ws;
+    try { ws = new WebSocket(`${proto}${location.host}/api/devices/${devId}/video`); }
+    catch (e) { degrade(devId, "实时流连接失败"); return; }
+    ws.binaryType = "arraybuffer";
+    MON.ws = ws;
+    $("#s-state").textContent = "H.264 连接中";
     $("#s-latency").textContent = "流式";
+    let decoder = null;
+
+    ws.onmessage = ev => {
+      if (typeof ev.data === "string") {
+        let msg = null;
+        try { msg = JSON.parse(ev.data); } catch (e) { return; }
+        if (msg.type === "video-meta") {
+          MON.vmeta = msg;
+          canvas.width = msg.content[0];
+          canvas.height = msg.content[1];
+          canvas.style.display = "block";
+          img.style.display = "none";
+          $("#mirror-empty").style.display = "none";
+          $("#s-res").textContent = `${msg.screen[0]} × ${msg.screen[1]}`;
+        } else if (msg.type === "error") {
+          degrade(devId, msg.message || "实时流不可用");
+        }
+        return;
+      }
+      // H.264 包：[0x02][kind][pts 8B][len 4B][payload]
+      const u8 = new Uint8Array(ev.data);
+      if (u8.length < 14 || u8[0] !== 2) return;
+      const dv = new DataView(ev.data);
+      const kind = u8[1];
+      const pts = Number(dv.getBigUint64(2));
+      const len = dv.getUint32(10);
+      const payload = u8.subarray(14, 14 + len);
+      if (kind === 1) {
+        // 配置帧（SPS+PPS）→ 组装解码器
+        try {
+          const nals = splitNals(payload);
+          const sps = nals.find(n => (n[0] & 0x1f) === 7);
+          const pps = nals.find(n => (n[0] & 0x1f) === 8);
+          if (!sps || !pps) throw new Error("缺少 SPS/PPS");
+          const codec = "avc1." + [sps[1], sps[2], sps[3]]
+            .map(b => b.toString(16).padStart(2, "0")).join("");
+          decoder = new VideoDecoder({
+            output: frame => {
+              MON.frames++;
+              drawFrame(frame);
+              frame.close();
+            },
+            error: err => degrade(devId, "解码失败：" + err.message)
+          });
+          decoder.configure({
+            codec,
+            description: buildAvcDescription(sps, pps),
+            optimizeForLatency: true
+          });
+          MON.decoder = decoder;
+          $("#s-extra").textContent = "";
+        } catch (e) {
+          degrade(devId, "WebCodecs 初始化失败：" + e.message);
+        }
+        return;
+      }
+      if (!decoder || decoder.state !== "configured") return;
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: kind === 2 ? "key" : "delta",
+          timestamp: pts,
+          data: annexbToAvcc(payload)
+        }));
+      } catch (e) { /* 单包失败忽略，下个关键帧自动恢复 */ }
+    };
+    ws.onerror = () => {
+      if (MON.device === devId && MON.mode === "video") degrade(devId, "实时流连接失败");
+    };
+    ws.onclose = () => {
+      if (MON.device === devId && MON.mode === "video") {
+        degrade(devId, "实时流已断开（手机端未开启或离线），5 秒内自动重试");
+      }
+    };
+  }
+  // 解码帧绘制：裁掉方形编码帧的黑边，只画内容区
+  function drawFrame(frame) {
+    const m = MON.vmeta;
+    if (!m) return;
+    ctx2d.drawImage(frame, (m.frame[0] - m.content[0]) / 2, (m.frame[1] - m.content[1]) / 2,
+      m.content[0], m.content[1], 0, 0, canvas.width, canvas.height);
   }
   function degrade(devId, hint) {
-    MON.streamOn = false;
-    MON.liveMode = false;
+    if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
+    if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
+    MON.mode = "shot";
     img.onerror = null;
     img.removeAttribute("src");
+    img.style.display = "none";
+    canvas.style.display = "none";
     clearInterval(MON.timer);
     MON.timer = setInterval(tick, 500);
     $("#s-state").textContent = "截图模式（2fps）";
     $("#s-extra").textContent = hint || "设备未开启实时流";
   }
-  function stopMonitor() {
-    clearInterval(MON.timer); clearInterval(MON.stats);
-    MON.timer = null; MON.stats = null;
-    if (MON.streamOn) { MON.streamOn = false; img.onerror = null; img.removeAttribute("src"); }
-    MON.device = null;
-  }
-  // 降级轮询模式：每 10 次（约 5 秒）探测实时流是否恢复
+  // 降级轮询：每 5 秒探测一次实时流是否恢复
   async function tick() {
-    if (MON.busy || MON.streamOn || !MON.device || $("#w-dev").value !== MON.device) return;
+    if (MON.mode !== "shot" || !MON.device || $("#w-dev").value !== MON.device) return;
     MON.busy = true;
-    if (++MON.probe % 10 === 0) {
-      try {
-        const r = await fetch(`/api/devices/${MON.device}/live`, { credentials: "same-origin" });
-        if (r.ok) {
-          MON.busy = false;
-          clearInterval(MON.timer);
-          MON.timer = null;
-          startStream(MON.device);
-          toast("检测到实时流，已恢复实时模式");
-          return;
-        }
-      } catch (e) { /* silent */ }
+    if (++MON.probe % 10 === 0 && window.VideoDecoder) {
+      MON.busy = false;
+      clearInterval(MON.timer);
+      MON.timer = null;
+      MON.mode = "idle";
+      startVideo(MON.device);
+      return;
     }
     try { await grabFrame(MON.device); } catch (e) { /* silent */ }
     finally { MON.busy = false; }
   }
-  // 单帧抓取：仅降级模式使用；流模式下由 MJPEG 自动更新
+  // 单帧抓取：仅降级截图模式使用
   async function grabFrame(devId, alert) {
-    if (MON.streamOn) return;
+    if (MON.mode !== "shot") return;
     const t0 = performance.now();
     const url = `/api/devices/${devId}/screen?q=${quality}&w=720`;
     try {
@@ -491,22 +582,74 @@ async function renderWorkbench(view) {
       if (alert) toast(e.message, true);
     }
   }
-  // 统计采样：16x16 签名比对估算帧率
+  // 统计采样（每秒）：视频模式直接用解码帧计数
   const sigCanvas = document.createElement("canvas");
   sigCanvas.width = 16; sigCanvas.height = 16;
   const sigCtx = sigCanvas.getContext("2d");
   function sampleStats() {
     if (!MON.device) return;
-    try {
-      if (img.naturalWidth > 0) {
+    if (MON.mode === "video") {
+      $("#s-state").textContent = (MON.ws && MON.ws.readyState === 1)
+        ? "H.264 实时流（硬解码）" : "重连中";
+    } else if (MON.mode === "shot" && img.naturalWidth > 0) {
+      try {
         sigCtx.drawImage(img, 0, 0, 16, 16);
         const sig = sigCanvas.toDataURL();
         if (sig !== MON.lastSig) { MON.frames++; MON.lastSig = sig; }
-        $("#s-res").textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
-      }
-    } catch (e) { /* 图片未就绪 */ }
+      } catch (e) { /* 未就绪 */ }
+    }
     $("#s-frames").textContent = MON.frames;
-    $("#s-state").textContent = MON.streamOn ? "实时流（MJPEG）" : "截图模式（2fps）";
+  }
+  // ---- H.264 NAL 工具 ----
+  // AnnexB → NAL 数组（识别 00 00 01 / 00 00 00 01 起始码）
+  function splitNals(u8) {
+    const nals = [];
+    let i = 0;
+    while (i < u8.length - 2) {
+      if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) {
+        let j = i + 3;
+        let end = u8.length;
+        for (let k = j; k < u8.length - 2; k++) {
+          if (u8[k] === 0 && u8[k + 1] === 0 && u8[k + 2] === 1) { end = k; break; }
+        }
+        nals.push(u8.subarray(j, end));
+        i = end;
+      } else {
+        i++;
+      }
+    }
+    return nals;
+  }
+  // AnnexB → AVCC（4 字节长度前缀，WebCodecs description 模式所需格式）
+  function annexbToAvcc(u8) {
+    const nals = splitNals(u8);
+    let size = 0;
+    nals.forEach(n => size += 4 + n.length);
+    const out = new Uint8Array(size);
+    let o = 0;
+    nals.forEach(n => {
+      out[o] = (n.length >>> 24) & 255;
+      out[o + 1] = (n.length >>> 16) & 255;
+      out[o + 2] = (n.length >>> 8) & 255;
+      out[o + 3] = n.length & 255;
+      out.set(n, o + 4);
+      o += 4 + n.length;
+    });
+    return out;
+  }
+  // SPS+PPS → AVCDecoderConfigurationRecord
+  function buildAvcDescription(sps, pps) {
+    const out = new Uint8Array(11 + sps.length + pps.length);
+    out[0] = 1;
+    out[1] = sps[1]; out[2] = sps[2]; out[3] = sps[3];
+    out[4] = 0xFC | 3; out[5] = 0xE0 | 1;
+    out[6] = sps.length >>> 8; out[7] = sps.length & 255;
+    out.set(sps, 8);
+    const o = 8 + sps.length;
+    out[o] = 1;
+    out[o + 1] = pps.length >>> 8; out[o + 2] = pps.length & 255;
+    out.set(pps, o + 3);
+    return out;
   }
   function imgToScreen(cx, cy, el) {
     const r = el.getBoundingClientRect();

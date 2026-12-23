@@ -32,7 +32,7 @@ import secrets
 import sqlite3
 import time
 
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 
 PORT = int(os.environ.get("PORT", "8787"))
 RELAY_URL = os.environ.get("RELAY_URL", "http://127.0.0.1:8765").rstrip("/")
@@ -553,6 +553,81 @@ async def api_device_stream(request: web.Request):
     return resp
 
 
+async def api_device_video(request: web.Request):
+    """H.264 实时视频 WebSocket 代理（浏览器 ↔ 平台 ↔ 中继）。
+
+    浏览器经 Cookie 鉴权接入本端点，平台以中继密钥连中继 /stream/<device>，
+    双向转发（浏览器→中继方向目前仅保活）。"""
+    user = require_user(request)
+    dev = _owned_device(user, int(request.match_info["row_id"]))
+    ws_b = web.WebSocketResponse(heartbeat=20.0, max_msg_size=16 * 1024 * 1024)
+    await ws_b.prepare(request)
+
+    session = request.app["client"]
+    try:
+        ws_r = await session.ws_connect(
+            f"{RELAY_URL}/stream/{dev['device_id']}?key={RELAY_TOKEN}",
+            heartbeat=20.0, max_msg_size=16 * 1024 * 1024,
+            timeout=ClientTimeout(total=15, sock_connect=10))
+    except Exception as e:
+        try:
+            await ws_b.send_json({"type": "error", "message": f"中继连接失败：{e}"})
+            await ws_b.close(code=4500)
+        except Exception:
+            pass
+        return ws_b
+
+    async def relay_to_browser():
+        try:
+            async for msg in ws_r:
+                if msg.type == WSMsgType.BINARY:
+                    await ws_b.send_bytes(msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    await ws_b.send_str(msg.data)
+                elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSING):
+                    break
+        except Exception:
+            pass
+        if not ws_b.closed:
+            try:
+                await ws_b.send_json({"type": "error", "message": "实时流连接断开"})
+            except Exception:
+                pass
+            try:
+                await ws_b.close(code=4501)
+            except Exception:
+                pass
+
+    async def browser_to_relay():
+        try:
+            async for msg in ws_b:
+                if msg.type == WSMsgType.TEXT:
+                    await ws_r.send_str(msg.data)
+                elif msg.type == WSMsgType.BINARY:
+                    await ws_r.send_bytes(msg.data)
+                else:
+                    break
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(relay_to_browser())
+    t2 = asyncio.create_task(browser_to_relay())
+    try:
+        await t1
+        t2.cancel()
+    finally:
+        try:
+            await ws_r.close()
+        except Exception:
+            pass
+        if not ws_b.closed:
+            try:
+                await ws_b.close()
+            except Exception:
+                pass
+    return ws_b
+
+
 async def api_device_control(request: web.Request):
     """统一控制端点：body = {tool, args}，仅放行白名单工具。"""
     user = require_user(request)
@@ -726,6 +801,7 @@ def build_app() -> web.Application:
     app.router.add_get("/api/devices/{row_id}/screen", api_device_screen)
     app.router.add_get("/api/devices/{row_id}/live", api_device_live)
     app.router.add_get("/api/devices/{row_id}/stream", api_device_stream)
+    app.router.add_get("/api/devices/{row_id}/video", api_device_video)
     app.router.add_post("/api/devices/{row_id}/control", api_device_control)
     # 任务
     app.router.add_get("/api/tasks", api_tasks)

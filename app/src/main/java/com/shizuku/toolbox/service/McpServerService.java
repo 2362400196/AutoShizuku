@@ -86,6 +86,12 @@ public class McpServerService extends Service {
         return c != null && c.pushFrameBytes(jpeg, w, h, ts);
     }
 
+    /** H.264 NAL 推流入口（v1.10.0+，scrcpy 方案）；MCP 服务未运行时返回 false。 */
+    public static boolean pushH264(byte[] payload, int kind, long pts) {
+        CloudRelayClient c = instance == null ? null : instance.relayClient;
+        return c != null && c.pushH264(payload, kind, pts);
+    }
+
     public static void start(Context context) {
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, McpServerService.class);
