@@ -263,7 +263,7 @@ async function renderDevices(view) {
 
 // ---------------------------------------------------------------- 工作台 / 实时监控
 
-const MON = { timer: null, busy: false, fps: 2, device: null, lastTs: 0, cacheHits: 0, frames: 0 };
+const MON = { timer: null, busy: false, fps: 30, device: null, cacheHits: 0, frames: 0, liveMode: true };
 
 function stopMonitor() {
   if (MON.timer) { clearInterval(MON.timer); MON.timer = null; }
@@ -298,7 +298,7 @@ async function renderWorkbench(view) {
       <button class="btn small" id="w-refresh">刷新</button>
       <span class="lbl">帧率</span>
       <span class="seg" id="w-fps">
-        ${[1, 2, 5, 10].map(f => `<button data-f="${f}" class="${f === MON.fps ? "active" : ""}">${f}</button>`).join("")}
+        ${[10, 20, 30].map(f => `<button data-f="${f}" class="${f === MON.fps ? "active" : ""}">${f}</button>`).join("")}
       </span>
       <span class="lbl">画质</span>
       <span class="seg" id="w-quality">
@@ -309,11 +309,11 @@ async function renderWorkbench(view) {
     </div>
     <div class="mirror-wrap" id="mirror">
       <div class="side-keys" id="side-keys" style="display:none">
-        <button class="key-btn" data-key="back" title="返回">←</button>
-        <button class="key-btn" data-key="home" title="主页">⌂</button>
-        <button class="key-btn" data-key="recents" title="最近任务">☰</button>
-        <button class="key-btn" data-key="volume_up" title="音量加">＋</button>
-        <button class="key-btn" data-key="volume_down" title="音量减">－</button>
+        <button class="key-btn" data-key="back">返回</button>
+        <button class="key-btn" data-key="home">主页</button>
+        <button class="key-btn" data-key="recents">最近</button>
+        <button class="key-btn" data-key="volume_up">音量+</button>
+        <button class="key-btn" data-key="volume_down">音量-</button>
       </div>
       <div class="mirror-empty" id="mirror-empty">开始监控后，这里会显示手机实时画面<br>点击画面即可远程操作</div>
       <img id="mirror-img" style="display:none">
@@ -347,7 +347,7 @@ async function renderWorkbench(view) {
   $("#btn-shot").onclick = async () => {
     const devId = $("#w-dev").value;
     if (!devId) { toast("请先绑定设备", true); return; }
-    await grabFrame(devId, quality, true);
+    await grabFrame(devId, true);
   };
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
 
@@ -390,21 +390,36 @@ async function renderWorkbench(view) {
     if (!devId) return;
     MON.device = devId;
     MON.frames = 0; MON.cacheHits = 0;
-    const period = Math.max(250, Math.round(1000 / MON.fps));
-    const tick = async () => {
-      if (MON.busy || $("#w-dev").value !== MON.device) return;
-      MON.busy = true;
-      try { await grabFrame(MON.device, quality); } catch (e) { /* silent */ } finally { MON.busy = false; }
-    };
-    MON.timer = setInterval(tick, period);
+    MON.liveMode = true;
+    MON.timer = setInterval(tick, 1000 / MON.fps);
     tick();
   }
-  async function grabFrame(devId, q, alert) {
+  async function tick() {
+    if (MON.busy || $("#w-dev").value !== MON.device) return;
+    MON.busy = true;
+    try { await grabFrame(MON.device); } catch (e) { /* silent */ } finally { MON.busy = false; }
+  }
+  async function grabFrame(devId, alert) {
     const t0 = performance.now();
+    let url = `/api/devices/${devId}/live`;
+    if (!MON.liveMode) {
+      const q = quality;
+      url = `/api/devices/${devId}/screen?q=${q}&w=480`;
+    }
     try {
-      const resp = await fetch(`/api/devices/${devId}/screen?q=${q}&w=480`, { credentials: "same-origin" });
+      const resp = await fetch(url, { credentials: "same-origin" });
       if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
+        // 设备未推流 → 自动降级为截图轮询（约 2fps），并提示升级 App
+        if (MON.liveMode && data.error === "no-frame") {
+          MON.liveMode = false;
+          clearInterval(MON.timer);
+          MON.timer = setInterval(tick, 500);
+          $("#s-state").textContent = "截图模式（2fps）";
+          $("#s-extra").textContent = data.hint || "设备未开启实时流";
+          toast(data.hint || "设备未开启实时流，已降级为低帧率截图模式", true);
+          return;
+        }
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
@@ -421,8 +436,9 @@ async function renderWorkbench(view) {
       img.onload = () => {
         $("#s-res").textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
       };
-      $("#s-state").textContent = "监控中";
-      $("#s-extra").textContent = "";
+      $("#s-state").textContent = MON.liveMode
+        ? `实时流 ${MON.fps}fps` : "截图模式（2fps）";
+      if (MON.liveMode) $("#s-extra").textContent = "";
     } catch (e) {
       $("#s-state").textContent = "连接失败";
       $("#s-extra").textContent = e.message;

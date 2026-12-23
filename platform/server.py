@@ -491,6 +491,32 @@ async def api_device_screen(request: web.Request):
     resp.headers["X-Frame-Cache"] = "1" if from_cache else "0"
     return resp
 
+async def api_device_live(request: web.Request):
+    """实时视频帧代理：手机推流到中继，浏览器 30fps 轮询本端点。"""
+    user = require_user(request)
+    dev = _owned_device(user, int(request.match_info["row_id"]))
+    try:
+        async with request.app["client"].get(
+                f"{RELAY_URL}/frame/{dev['device_id']}",
+                headers={"X-Admin-Token": RELAY_TOKEN},
+                timeout=ClientTimeout(total=5)) as resp:
+            if resp.status == 404:
+                return web.json_response(
+                    {"ok": False,
+                     "error": "no-frame",
+                     "hint": "设备未推流：需手机升级 App v1.9.4+ 并在「操控」页开启实时视频流"},
+                    status=404)
+            if resp.status != 200:
+                return web.json_response({"ok": False, "error": f"relay {resp.status}"}, status=502)
+            raw = await resp.read()
+    except Exception as e:
+        return json_err(f"中继连接失败：{e}", 502)
+    out = web.Response(body=raw, content_type="image/jpeg")
+    out.headers["X-Frame-Ts"] = resp.headers.get("X-Frame-Ts", "0")
+    out.headers["X-Frame-W"] = resp.headers.get("X-Frame-W", "0")
+    out.headers["X-Frame-H"] = resp.headers.get("X-Frame-H", "0")
+    return out
+
 async def api_device_control(request: web.Request):
     """统一控制端点：body = {tool, args}，仅放行白名单工具。"""
     user = require_user(request)
@@ -662,6 +688,7 @@ def build_app() -> web.Application:
     app.router.add_delete("/api/devices/{row_id}", api_device_unbind)
     app.router.add_get("/api/devices/{row_id}/info", api_device_info)
     app.router.add_get("/api/devices/{row_id}/screen", api_device_screen)
+    app.router.add_get("/api/devices/{row_id}/live", api_device_live)
     app.router.add_post("/api/devices/{row_id}/control", api_device_control)
     # 任务
     app.router.add_get("/api/tasks", api_tasks)

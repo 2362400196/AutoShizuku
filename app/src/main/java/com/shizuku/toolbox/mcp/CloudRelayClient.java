@@ -254,6 +254,23 @@ public class CloudRelayClient {
         }
     }
 
+    /**
+     * 主动推送实时视频帧到中继（手机 → 服务器方向的主动消息）。
+     * 帧信封：{"type":"frame","ts":ms,"w":w,"h":h,"data":base64jpeg}
+     * 返回 false 表示连接不可用或发送队列已满（应降低帧率或停止推流）。
+     */
+    public boolean pushFrame(@Nullable String json) {
+        WebSocket s = socket;
+        if (s == null || !connected || json == null) {
+            return false;
+        }
+        try {
+            return s.send(json);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static String brief(Throwable t) {
         String m = t.getMessage();
         if (m == null || m.isEmpty()) {

@@ -1,11 +1,13 @@
 package com.shizuku.toolbox.ui;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -36,6 +38,8 @@ import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
+import com.shizuku.toolbox.service.McpServerService;
+import com.shizuku.toolbox.stream.StreamService;
 import com.shizuku.toolbox.util.Ui;
 
 import org.json.JSONArray;
@@ -60,6 +64,8 @@ public class AutomationFragment extends Fragment {
     private MaterialButton btnRecents;
     private MaterialButton btnTapCoord;
     private MaterialButton btnOverlay;
+    private MaterialButton btnStream;
+    private TextView tvStreamStatus;
     private MaterialSwitch switchAuto;
     private EditText etX;
     private EditText etY;
@@ -130,6 +136,8 @@ public class AutomationFragment extends Fragment {
         btnRecents = view.findViewById(R.id.btn_recents);
         btnTapCoord = view.findViewById(R.id.btn_tap_coord);
         btnOverlay = view.findViewById(R.id.btn_overlay);
+        btnStream = view.findViewById(R.id.btn_stream);
+        tvStreamStatus = view.findViewById(R.id.tv_stream_status);
         switchAuto = view.findViewById(R.id.switch_auto);
         etX = view.findViewById(R.id.et_x);
         etY = view.findViewById(R.id.et_y);
@@ -166,6 +174,7 @@ public class AutomationFragment extends Fragment {
         btnRecents.setOnClickListener(v -> injectKey(Automation.KEY_APP_SWITCH, "最近任务"));
         btnTapCoord.setOnClickListener(v -> tapFromInputs());
         btnOverlay.setOnClickListener(v -> onOverlayClick());
+        btnStream.setOnClickListener(v -> onStreamClick());
 
         ShizukuState.addListener(shizukuListener);
         shell.addListener(shellListener);
@@ -182,6 +191,7 @@ public class AutomationFragment extends Fragment {
         ShizukuState.refresh();
         updateStatus();
         refreshRecordings();
+        updateStreamButton();
         if (overlayPending) {
             overlayPending = false;
             if (Settings.canDrawOverlays(requireContext())) {
@@ -411,6 +421,66 @@ public class AutomationFragment extends Fragment {
             btnOverlay.setText("开启");
         } else {
             btnOverlay.setText("授权");
+        }
+    }
+
+    // ---------------------------------------------------------------- 实时视频流
+
+    private static final int REQ_SCREEN_CAPTURE = 3001;
+
+    private void onStreamClick() {
+        Context context = requireContext();
+        if (StreamService.isRunning()) {
+            StreamService.stop(context);
+            mainHandler.postDelayed(this::updateStreamButton, 300);
+            toast("实时流已停止");
+            return;
+        }
+        if (!McpServerService.isRelayConnected()) {
+            toast("云端中继未连接，实时流需要中继通道（MCP 页开启云端中继）");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2002);
+        }
+        try {
+            MediaProjectionManager pm = (MediaProjectionManager)
+                    context.getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            startActivityForResult(pm.createScreenCaptureIntent(), REQ_SCREEN_CAPTURE);
+        } catch (Throwable t) {
+            toast("无法发起投屏授权：" + t.getMessage());
+        }
+    }
+
+    @Override
+    public void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_SCREEN_CAPTURE || !isAdded()) {
+            return;
+        }
+        if (resultCode != android.app.Activity.RESULT_OK || data == null) {
+            toast("未授权屏幕捕捉，实时流未开启");
+            return;
+        }
+        StreamService.start(requireContext(), resultCode, data);
+        mainHandler.postDelayed(this::updateStreamButton, 400);
+        toast("实时流已开启，可在平台工作台看实时画面");
+    }
+
+    private void updateStreamButton() {
+        if (btnStream == null || !isAdded() || tvStreamStatus == null) {
+            return;
+        }
+        if (StreamService.isRunning()) {
+            btnStream.setText("停止");
+            tvStreamStatus.setText("推流中（已推 " + StreamService.getFrameCount() + " 帧）");
+        } else {
+            btnStream.setText("开启");
+            tvStreamStatus.setText(McpServerService.isRelayConnected()
+                    ? "平台实时监控专用：抓屏推流到云端，未开启"
+                    : "云端中继未连接，请先在「MCP」页开启云端中继");
         }
     }
 

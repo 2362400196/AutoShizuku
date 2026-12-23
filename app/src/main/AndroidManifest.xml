@@ -10,6 +10,7 @@
     <!-- 跨应用悬浮操控（悬浮球显示在其他应用上方） -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 内置 MCP 服务器（局域网访问） -->
@@ -48,6 +49,12 @@
         <service
             android:name=".service.McpServerService"
             android:exported="false" />
+
+        <!-- 实时视频流（MediaProjection 抓屏 → 云端中继推帧） -->
+        <service
+            android:name=".stream.StreamService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <!-- 无障碍服务：读取前台应用控件树（ui_dump / find_element）+ 系统级保活 -->
         <service

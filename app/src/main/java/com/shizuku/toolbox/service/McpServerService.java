@@ -74,6 +74,12 @@ public class McpServerService extends Service {
         return relayDetail;
     }
 
+    /** 实时视频流推帧入口（StreamService 调用）；MCP 服务未运行时返回 false。 */
+    public static boolean pushLiveFrame(String json) {
+        CloudRelayClient c = instance == null ? null : instance.relayClient;
+        return c != null && c.pushFrame(json);
+    }
+
     public static void start(Context context) {
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, McpServerService.class);

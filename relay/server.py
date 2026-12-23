@@ -76,6 +76,17 @@ async def ws_register(request: web.Request) -> web.WebSocketResponse:
                     data = json.loads(msg.data)
                 except (ValueError, TypeError):
                     continue
+                # 手机主动推送的实时视频帧：缓存最新一帧，不入请求/响应管道
+                if data.get("type") == "frame":
+                    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+                    meta["frame"] = {
+                        "b64": data.get("data", ""),
+                        "ts": float(data.get("ts") or time.time()),
+                        "w": int(data.get("w") or 0),
+                        "h": int(data.get("h") or 0),
+                        "at": time.time(),
+                    }
+                    continue
                 fut = pending.pop((device_id, data.get("reqId")), None)
                 if fut is not None and not fut.done():
                     fut.set_result(data)
@@ -217,6 +228,32 @@ async def admin_kick(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "kicked": device_id})
 
 
+FRAME_MAX_AGE = 5.0   # 超过该秒数的帧视为过期（推流已停止）
+
+
+async def device_frame(request: web.Request) -> web.Response:
+    """取设备最新实时帧（二进制 JPEG）；手机端 StreamService 推流时有效。"""
+    if not _check_admin(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    device_id = request.match_info["device_id"]
+    meta = device_meta.get(device_id) or {}
+    frame = meta.get("frame")
+    if not frame or time.time() - frame.get("at", 0) > FRAME_MAX_AGE or not frame.get("b64"):
+        return web.json_response(
+            {"error": "no frame", "hint": "设备未推流或推流已停止（需 App v1.9.4+ 并开启实时流）"},
+            status=404)
+    try:
+        import base64 as _b64
+        raw = _b64.b64decode(frame["b64"])
+    except Exception:
+        return web.json_response({"error": "bad frame"}, status=502)
+    resp = web.Response(body=raw, content_type="image/jpeg")
+    resp.headers["X-Frame-Ts"] = str(frame.get("ts", 0))
+    resp.headers["X-Frame-W"] = str(frame.get("w", 0))
+    resp.headers["X-Frame-H"] = str(frame.get("h", 0))
+    return resp
+
+
 ADMIN_PAGE = """<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -298,6 +335,7 @@ def build_app() -> web.Application:
     app.router.add_get("/admin", admin_page)
     app.router.add_get("/admin/api/devices", admin_api_devices)
     app.router.add_post("/admin/kick/{device_id}", admin_kick)
+    app.router.add_get("/frame/{device_id}", device_frame)
     app.router.add_route("*", "/{tail:.*}", forward)
     return app
 
