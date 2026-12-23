@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import rikka.shizuku.Shizuku;
 
@@ -324,52 +325,145 @@ public final class ShellManager {
      */
     public void exec(String command, int timeoutSec, Callback callback) {
         final int timeout = timeoutSec > 0 ? timeoutSec : DEFAULT_TIMEOUT_SEC;
-        executor.execute(() -> {
-            if (!ShizukuState.isReady()) {
-                postResult(callback, new ExecResult(-1,
-                        "Shizuku 未连接或未授权。请确认 Shizuku 正在运行，并在「概览」页完成授权。",
-                        false, false));
-                return;
-            }
-            if (useUserService()) {
-                IShellService s = service;
-                try {
-                    postResult(callback, ExecResult.parse(s.exec(command, timeout)));
-                    return;
-                } catch (Throwable t) {
-                    Log.w(TAG, "UserService exec failed", t);
-                    service = null;
-                    identity = null;
-                    synchronized (serviceLock) {
-                        serviceLock.notifyAll();
-                    }
-                    switchToRemote("UserService 调用失败：" + t.getMessage());
-                }
-            }
-            // 远程进程模式
+        executor.execute(() -> postResult(callback, execCore(command, timeout)));
+    }
+
+    /**
+     * 同步执行命令（禁止在主线程调用）。复用内部单线程执行器，等待结果返回。
+     * 供录制器等需要在自有工作线程上按顺序执行多条命令的场景使用。
+     */
+    public ExecResult execSync(String command, int timeoutSec) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            throw new IllegalStateException("execSync 不能在主线程调用");
+        }
+        final int timeout = timeoutSec > 0 ? timeoutSec : DEFAULT_TIMEOUT_SEC;
+        java.util.concurrent.Future<ExecResult> f = executor.submit(() -> execCore(command, timeout));
+        return f.get(timeout + 30L, TimeUnit.SECONDS);
+    }
+
+    /** 实际执行逻辑：选择通道、执行、收集输出。必须在后台线程调用。 */
+    private ExecResult execCore(String command, int timeout) {
+        if (!ShizukuState.isReady()) {
+            return new ExecResult(-1,
+                    "Shizuku 未连接或未授权。请确认 Shizuku 正在运行，并在「概览」页完成授权。",
+                    false, false);
+        }
+        if (useUserService()) {
+            IShellService s = service;
             try {
-                RemoteShell.Run r = RemoteShell.run(command, timeout, MAX_REMOTE_EXEC_BYTES);
-                String out = new String(r.stdout, StandardCharsets.UTF_8);
-                if (!r.stderr.isEmpty()) {
-                    if (!out.isEmpty() && !out.endsWith("\n")) {
-                        out += "\n";
-                    }
-                    out += r.stderr;
-                }
-                if (out.length() > MAX_OUTPUT_CHARS) {
-                    out = out.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长已截断）";
-                }
-                postResult(callback, new ExecResult(r.exitCode, out, r.timedOut,
-                        !r.timedOut && r.exitCode == 0));
+                return ExecResult.parse(s.exec(command, timeout));
             } catch (Throwable t) {
-                Log.w(TAG, "remote exec failed", t);
-                postResult(callback, new ExecResult(-1, "远程执行失败：" + t, false, false));
+                Log.w(TAG, "UserService exec failed", t);
+                service = null;
+                identity = null;
+                synchronized (serviceLock) {
+                    serviceLock.notifyAll();
+                }
+                switchToRemote("UserService 调用失败：" + t.getMessage());
             }
-        });
+        }
+        // 远程进程模式
+        try {
+            RemoteShell.Run r = RemoteShell.run(command, timeout, MAX_REMOTE_EXEC_BYTES);
+            String out = new String(r.stdout, StandardCharsets.UTF_8);
+            if (!r.stderr.isEmpty()) {
+                if (!out.isEmpty() && !out.endsWith("\n")) {
+                    out += "\n";
+                }
+                out += r.stderr;
+            }
+            if (out.length() > MAX_OUTPUT_CHARS) {
+                out = out.substring(0, MAX_OUTPUT_CHARS) + "\n…（输出过长已截断）";
+            }
+            return new ExecResult(r.exitCode, out, r.timedOut,
+                    !r.timedOut && r.exitCode == 0);
+        } catch (Throwable t) {
+            Log.w(TAG, "remote exec failed", t);
+            return new ExecResult(-1, "远程执行失败：" + t, false, false);
+        }
     }
 
     private void postResult(Callback callback, ExecResult result) {
         mainHandler.post(() -> callback.onResult(result));
+    }
+
+    /** 流式命令的逐行回调（getevent 等长驻命令） */
+    public interface StreamLineListener {
+        void onLine(String line);
+    }
+
+    /** 流式命令结束回调；error 非空表示异常退出 */
+    public interface StreamEndCallback {
+        void onEnd(String error);
+    }
+
+    /**
+     * 启动长驻流式命令（走 Shizuku 远程进程，不经 UserService），在专用线程逐行回调 stdout。
+     * 用返回的句柄调用 stop() 结束进程。句柄线程安全。
+     */
+    public StreamHandle execStream(String command, StreamLineListener lineListener,
+                                   StreamEndCallback endCallback) {
+        StreamHandle handle = new StreamHandle(command, lineListener, endCallback);
+        handle.start();
+        return handle;
+    }
+
+    /** 一次 execStream 的会话句柄 */
+    public final class StreamHandle {
+        private final String command;
+        private final StreamLineListener lineListener;
+        private final StreamEndCallback endCallback;
+        private volatile Process process;
+        private volatile boolean stoppedByUser;
+
+        private StreamHandle(String command, StreamLineListener lineListener,
+                             StreamEndCallback endCallback) {
+            this.command = command;
+            this.lineListener = lineListener;
+            this.endCallback = endCallback;
+        }
+
+        private void start() {
+            Thread worker = new Thread(() -> {
+                String error = null;
+                try {
+                    if (!ShizukuState.isReady()) {
+                        error = "Shizuku 未连接或未授权";
+                    } else {
+                        Process p = RemoteShell.spawn(command);
+                        process = p;
+                        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 8192)) {
+                            String line;
+                            while ((line = reader.readLine()) != null) {
+                                lineListener.onLine(line);
+                            }
+                        }
+                        p.waitFor();
+                    }
+                } catch (Throwable t) {
+                    if (!stoppedByUser) {
+                        error = "流式命令执行失败：" + t.getMessage();
+                    }
+                }
+                String finalError = error;
+                mainHandler.post(() -> endCallback.onEnd(finalError));
+            }, "shell-stream");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        /** 结束进程（用户主动停止） */
+        public void stop() {
+            stoppedByUser = true;
+            Process p = process;
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     /**

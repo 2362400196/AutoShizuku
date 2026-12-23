@@ -46,8 +46,20 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `find_element` | `text`（必填）、`regex`（默认 false，按正则匹配）、`limit`（默认 8，最多返回数） | **【需要无障碍服务】** 按文本 / content-desc 在控件树中查找元素并返回中心坐标，找到后可直接 tap 该坐标。走无障碍直读，无需等待界面空闲。 |
 | `ui_dump` | `raw`（默认 false） | 导出控件树；默认返回精简列表（坐标范围、文本、`resource-id`、`content-desc`、`clickable` 等），`raw=true` 返回原始 XML。开启无障碍服务后直读更快（可选）。 |
 | `device_info` | 无 | 屏幕分辨率、密度、当前前台窗口/应用。 |
+| `recording_list` | 无 | 列出已保存的触摸录制（悬浮球面板「录制」按钮产生），含名称、步骤数、创建时间。 |
+| `recording_play` | `name`（必填）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，结束截屏。适合复现用户手动演示的流程。 |
+| `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
+| `recording_delete` | `name` | 删除指定录制。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
+
+### 触摸录制（人手录制 → AI 回放）
+
+悬浮球面板点 **「录制」** 后正常操作手机，App 通过 `getevent` 被动监听触摸事件流（不拦截、不影响操作），把手势还原成 `tap / swipe / long_press / wait` 步骤序列；停止后在弹窗里命名保存。录制只捕获**真人手指触摸**，`input` 命令注入的事件不会进入录制。
+
+- 手机本地：「操控」页「录制回放」卡片可回放 / 删除
+- MCP 客户端：`recording_list` 查看 → `recording_play` 回放 → `recording_get` 导出 JSON 二次加工
+- 限制：最多 120 步；多指同时按下的手势无法还原（丢弃）；中文输入属输入法层面不在录制范围
 
 > **无障碍服务**：只有 `find_element` 需要开启无障碍服务（设置 → 无障碍 → 已下载的应用 → AutoShizuku）。`ui_dump` 在无障碍开启时直读更快、未开启时自动回退 `uiautomator`，其余工具均不依赖无障碍。
 

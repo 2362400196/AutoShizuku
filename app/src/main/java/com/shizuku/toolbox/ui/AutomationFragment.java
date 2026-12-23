@@ -1,8 +1,10 @@
 package com.shizuku.toolbox.ui;
 
 import android.Manifest;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -16,6 +18,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -31,8 +34,12 @@ import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.util.Ui;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * 「操控」页面：截屏预览 + 点按/滑动/按键，演示 UI 自动化。
@@ -56,6 +63,18 @@ public class AutomationFragment extends Fragment {
     private MaterialSwitch switchAuto;
     private EditText etX;
     private EditText etY;
+    private LinearLayout recordingsContainer;
+    private TextView tvRecordingsEmpty;
+
+    /** 悬浮球保存录制后收到广播 → 刷新录制列表（录制时页面可能一直在前台，onResume 不触发） */
+    private final BroadcastReceiver recordingSavedReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (recordingsContainer != null && isAdded()) {
+                refreshRecordings();
+            }
+        }
+    };
 
     private ShellManager shell;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -114,6 +133,8 @@ public class AutomationFragment extends Fragment {
         switchAuto = view.findViewById(R.id.switch_auto);
         etX = view.findViewById(R.id.et_x);
         etY = view.findViewById(R.id.et_y);
+        recordingsContainer = view.findViewById(R.id.recordings_container);
+        tvRecordingsEmpty = view.findViewById(R.id.tv_recordings_empty);
 
         shell = ShellManager.get(requireContext());
 
@@ -148,6 +169,9 @@ public class AutomationFragment extends Fragment {
 
         ShizukuState.addListener(shizukuListener);
         shell.addListener(shellListener);
+        ContextCompat.registerReceiver(requireContext(), recordingSavedReceiver,
+                new IntentFilter(AutomationOverlayService.ACTION_RECORDING_SAVED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
 
         updateStatus();
     }
@@ -157,6 +181,7 @@ public class AutomationFragment extends Fragment {
         super.onResume();
         ShizukuState.refresh();
         updateStatus();
+        refreshRecordings();
         if (overlayPending) {
             overlayPending = false;
             if (Settings.canDrawOverlays(requireContext())) {
@@ -173,6 +198,10 @@ public class AutomationFragment extends Fragment {
         ShizukuState.removeListener(shizukuListener);
         if (shell != null) {
             shell.removeListener(shellListener);
+        }
+        try {
+            requireContext().unregisterReceiver(recordingSavedReceiver);
+        } catch (Throwable ignored) {
         }
         mainHandler.removeCallbacksAndMessages(null);
         super.onDestroyView();
@@ -395,6 +424,145 @@ public class AutomationFragment extends Fragment {
             toast("Shizuku 服务未运行，请先启动 Shizuku");
         }
         return false;
+    }
+
+    // ---------------------------------------------------------------- 录制回放
+
+    private void refreshRecordings() {
+        if (recordingsContainer == null || !isAdded()) {
+            return;
+        }
+        recordingsContainer.removeAllViews();
+        JSONArray list = RecordingStore.list(requireContext());
+        int n = list.length();
+        tvRecordingsEmpty.setVisibility(n == 0 ? View.VISIBLE : View.GONE);
+        java.text.SimpleDateFormat fmt =
+                new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US);
+        for (int i = 0; i < n; i++) {
+            JSONObject item = list.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            final String name = item.optString("name", "?");
+            int steps = item.optInt("stepCount", 0);
+            String created = fmt.format(new java.util.Date(item.optLong("createdAt", 0)));
+
+            LinearLayout row = new LinearLayout(requireContext());
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp6(), 0, 0);
+
+            LinearLayout textCol = new LinearLayout(requireContext());
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            textCol.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            TextView tvName = new TextView(requireContext());
+            tvName.setText(name + "（" + steps + " 步）");
+            tvName.setTextColor(ContextCompat.getColor(requireContext(), R.color.onSurface));
+            tvName.setTextSize(13);
+            textCol.addView(tvName);
+            TextView tvMeta = new TextView(requireContext());
+            tvMeta.setText(created);
+            tvMeta.setTextColor(ContextCompat.getColor(requireContext(), R.color.onSurfaceVariant));
+            tvMeta.setTextSize(11);
+            textCol.addView(tvMeta);
+            row.addView(textCol);
+
+            MaterialButton play = new MaterialButton(requireContext());
+            play.setText("回放");
+            play.setTextSize(12);
+            play.setMinWidth(0);
+            play.setPadding(dp10(), 0, dp10(), 0);
+            play.setOnClickListener(v -> playRecording(name));
+            row.addView(play, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            MaterialButton del = new MaterialButton(requireContext(), null,
+                    com.google.android.material.R.attr.borderlessButtonStyle);
+            del.setText("删除");
+            del.setTextSize(12);
+            del.setTextColor(ContextCompat.getColor(requireContext(), R.color.onSurfaceVariant));
+            del.setOnClickListener(v -> {
+                RecordingStore.delete(requireContext(), name);
+                refreshRecordings();
+            });
+            row.addView(del, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
+
+            recordingsContainer.addView(row);
+        }
+    }
+
+    /** 在后台线程按顺序回放录制的手势步骤 */
+    private void playRecording(String name) {
+        if (!ensureReady()) {
+            return;
+        }
+        JSONObject doc = RecordingStore.load(requireContext(), name);
+        if (doc == null) {
+            toast("录制不存在");
+            return;
+        }
+        JSONArray steps = doc.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            toast("录制没有步骤");
+            return;
+        }
+        hideKeyboard();
+        setLog("回放「" + name + "」中…");
+        new Thread(() -> {
+            try {
+                for (int i = 0; i < steps.length(); i++) {
+                    JSONObject s = steps.optJSONObject(i);
+                    if (s == null) {
+                        continue;
+                    }
+                    String type = s.optString("type", "");
+                    switch (type) {
+                        case "tap":
+                            shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
+                            break;
+                        case "swipe": {
+                            int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
+                            shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
+                                    + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
+                            break;
+                        }
+                        case "long_press": {
+                            int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
+                            shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
+                                    + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
+                            break;
+                        }
+                        case "wait":
+                            Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            } catch (Throwable t) {
+                mainHandler.post(() -> toast("回放失败：" + t.getMessage()));
+                return;
+            }
+            mainHandler.post(() -> {
+                setLog("回放「" + name + "」完成 ✓");
+                toast("回放完成");
+                if (switchAuto.isChecked() && getView() != null) {
+                    requestRefresh();
+                }
+            });
+        }, "recording-play").start();
+    }
+
+    private int dp6() {
+        return Math.round(6 * getResources().getDisplayMetrics().density);
+    }
+
+    private int dp10() {
+        return Math.round(10 * getResources().getDisplayMetrics().density);
     }
 
     private void hideKeyboard() {

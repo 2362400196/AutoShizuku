@@ -23,6 +23,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.widget.ImageView;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.appcompat.view.ContextThemeWrapper;
@@ -31,9 +32,18 @@ import androidx.core.app.NotificationCompat;
 import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShellManager;
+import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.record.RecordingStore;
+import com.shizuku.toolbox.record.TouchRecorder;
 import com.shizuku.toolbox.ui.GesturePickerView;
 import com.shizuku.toolbox.ui.MainActivity;
 import com.shizuku.toolbox.ui.ScreenPreviewView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.List;
+import java.util.Locale;
 
 /**
  * 跨应用悬浮操控服务。
@@ -46,6 +56,8 @@ import com.shizuku.toolbox.ui.ScreenPreviewView;
 public class AutomationOverlayService extends Service {
 
     public static final String ACTION_STOP = "com.shizuku.toolbox.action.STOP_OVERLAY";
+    /** 保存录制成功后发出，自动化页收到后刷新录制列表 */
+    public static final String ACTION_RECORDING_SAVED = "com.shizuku.toolbox.action.RECORDING_SAVED";
     private static final String CHANNEL_ID = "automation_overlay";
     private static final int NOTIFICATION_ID = 2001;
     private static final String PREFS = "overlay_prefs";
@@ -109,6 +121,31 @@ public class AutomationOverlayService extends Service {
     private ScreenPreviewView previewImage;
     private boolean previewAdded;
     private boolean previewCapturing;
+
+    // 触摸录制
+    private TouchRecorder recorder;
+    private View recordView;
+    private TextView recordTimeText;
+    private boolean recordViewAdded;
+    private long recordStartAt;
+    private View recordDialogView;
+    private boolean recordDialogAdded;
+    private View playbackView;
+    private boolean playbackAdded;
+
+    private final Runnable recordTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!recordViewAdded) {
+                return;
+            }
+            long sec = (System.currentTimeMillis() - recordStartAt) / 1000;
+            String time = String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
+            int count = recorder == null ? 0 : recorder.getGestureCount();
+            recordTimeText.setText("● " + time + " · " + count + " 步 · 点此停止");
+            main.postDelayed(this, 500);
+        }
+    };
 
     public static boolean isRunning() {
         return running;
@@ -189,11 +226,434 @@ public class AutomationOverlayService extends Service {
     public void onDestroy() {
         running = false;
         main.removeCallbacksAndMessages(null);
+        stopRecording();
         hidePanel();
+        hidePlaybackDialog();
         finishPicker();
         closePreview();
+        dismissRecordDialog();
         removeBall();
         super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- 触摸录制
+
+    public static boolean isRecording() {
+        AutomationOverlayService s = instanceRef;
+        return s != null && s.recorder != null && s.recorder.isRunning();
+    }
+
+    private static AutomationOverlayService instanceRef;
+
+    /** 面板「录制」按钮：未录制则开始，录制中则停止并进入保存 */
+    private void toggleRecording() {
+        if (recorder != null && recorder.isRunning()) {
+            recorder.stop();
+            return;
+        }
+        if (!ShizukuState.isReady()) {
+            toast("录制需要 Shizuku：请先在「概览」页授权");
+            restoreBall();
+            return;
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        TouchRecorder r = new TouchRecorder(shell, dm.widthPixels, dm.heightPixels,
+                new TouchRecorder.Listener() {
+                    @Override
+                    public void onGestureCount(int count) {
+                        // 指示器由 tick 刷新
+                    }
+
+                    @Override
+                    public void onError(String message, int gestureCount) {
+                        stopRecordIndicator();
+                        recorder = null;
+                        toast(message + (gestureCount > 0
+                                ? "（已录到 " + gestureCount + " 步，未保存）" : ""));
+                        restoreBall();
+                    }
+
+                    @Override
+                    public void onFinished(List<JSONObject> steps) {
+                        stopRecordIndicator();
+                        recorder = null;
+                        if (steps == null || steps.isEmpty()) {
+                            toast("未录到任何手势");
+                            restoreBall();
+                            return;
+                        }
+                        toast("已录制 " + steps.size() + " 步");
+                        showRecordSaveDialog(steps);
+                    }
+                });
+        recorder = r;
+        instanceRef = this;
+        r.start();
+        showRecordIndicator();
+        toast("开始录制：正常操作手机，录完点顶部指示条停止");
+    }
+
+    private void showRecordIndicator() {
+        if (recordViewAdded) {
+            return;
+        }
+        android.widget.LinearLayout root = new android.widget.LinearLayout(themedContext);
+        root.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        root.setGravity(android.view.Gravity.CENTER);
+        root.setPadding(dp(14), dp(6), dp(14), dp(6));
+        root.setBackground(new android.graphics.drawable.GradientDrawable() {{
+            setColor(0xD8E53935);
+            setCornerRadius(dp(18));
+        }});
+
+        TextView tv = new TextView(themedContext);
+        tv.setTextColor(0xFFFFFFFF);
+        tv.setTextSize(12);
+        recordTimeText = tv;
+        root.addView(tv);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = dp(24);
+
+        root.setOnClickListener(v -> {
+            if (recorder != null && recorder.isRunning()) {
+                recorder.stop();
+            }
+        });
+        try {
+            wm.addView(root, lp);
+            recordView = root;
+            recordViewAdded = true;
+            recordStartAt = System.currentTimeMillis();
+            main.removeCallbacks(recordTick);
+            recordTick.run();
+        } catch (Throwable t) {
+            recordViewAdded = false;
+            toast("无法显示录制指示器");
+        }
+    }
+
+    private void stopRecordIndicator() {
+        main.removeCallbacks(recordTick);
+        if (recordViewAdded && recordView != null) {
+            try {
+                wm.removeView(recordView);
+            } catch (Throwable ignored) {
+            }
+        }
+        recordViewAdded = false;
+        recordView = null;
+        recordTimeText = null;
+    }
+
+    /** 录制结束后的命名保存浮窗（服务场景不能用 AlertDialog，自绘可聚焦窗口） */
+    private void showRecordSaveDialog(List<JSONObject> steps) {
+        if (!running || recordDialogAdded) {
+            return;
+        }
+        android.widget.LinearLayout root = new android.widget.LinearLayout(themedContext);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(14));
+        root.setBackground(new android.graphics.drawable.GradientDrawable() {{
+            setColor(0xFFF2F2F2);
+            setCornerRadius(dp(16));
+        }});
+
+        TextView title = new TextView(themedContext);
+        title.setText("保存录制（" + steps.size() + " 步）");
+        title.setTextColor(0xFF222222);
+        title.setTextSize(15);
+        root.addView(title);
+
+        android.widget.EditText et = new android.widget.EditText(themedContext);
+        et.setHint("输入名称，如：抖音刷视频");
+        et.setSingleLine(true);
+        et.setTextSize(14);
+        android.widget.LinearLayout.LayoutParams etLp =
+                new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        etLp.topMargin = dp(12);
+        root.addView(et, etLp);
+
+        android.widget.LinearLayout buttons = new android.widget.LinearLayout(themedContext);
+        buttons.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        buttons.setGravity(android.view.Gravity.END);
+        android.widget.LinearLayout.LayoutParams btnLp =
+                new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+
+        com.google.android.material.button.MaterialButton discard =
+                new com.google.android.material.button.MaterialButton(themedContext, null,
+                        com.google.android.material.R.attr.borderlessButtonStyle);
+        discard.setText("放弃");
+        discard.setTextColor(0xFF888888);
+        buttons.addView(discard, btnLp);
+
+        com.google.android.material.button.MaterialButton save =
+                new com.google.android.material.button.MaterialButton(themedContext);
+        save.setText("保存");
+        save.setPadding(dp(18), 0, dp(18), 0);
+        buttons.addView(save, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT) {{
+            leftMargin = dp(8);
+        }});
+
+        android.widget.LinearLayout.LayoutParams btnsLp =
+                new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        btnsLp.topMargin = dp(10);
+        root.addView(buttons, btnsLp);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                0, // 可聚焦：让 EditText 接收输入
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.CENTER;
+        root.setElevation(dp(8));
+
+        save.setOnClickListener(v -> {
+            String name = et.getText().toString().trim();
+            if (name.isEmpty()) {
+                name = "录制 " + new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                        .format(new java.util.Date());
+            }
+            boolean ok = RecordingStore.save(this, name, steps);
+            dismissRecordDialog();
+            toast(ok ? "已保存「" + name + "」" : "保存失败");
+            if (ok) {
+                android.content.Intent saved = new android.content.Intent(ACTION_RECORDING_SAVED);
+                saved.setPackage(getPackageName());
+                sendBroadcast(saved);
+            }
+            restoreBall();
+        });
+        discard.setOnClickListener(v -> {
+            dismissRecordDialog();
+            toast("已放弃本次录制");
+            restoreBall();
+        });
+
+        try {
+            wm.addView(root, lp);
+            recordDialogView = root;
+            recordDialogAdded = true;
+            et.requestFocus();
+        } catch (Throwable t) {
+            recordDialogAdded = false;
+            toast("无法打开保存窗口：" + t.getMessage());
+            restoreBall();
+        }
+    }
+
+    // ---------------------------------------------------------------- 回放
+
+    /** 面板「回放」按钮：列出已保存录制，点选回放 / 删除 */
+    private void showPlaybackDialog() {
+        if (playbackAdded) {
+            return;
+        }
+        JSONArray list = RecordingStore.list(this);
+        if (list.length() == 0) {
+            toast("还没有录制：点「录制」录一段手势");
+            restoreBall();
+            return;
+        }
+        android.widget.ScrollView scroll = new android.widget.ScrollView(themedContext);
+        android.widget.LinearLayout root = new android.widget.LinearLayout(themedContext);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = dp(16);
+        root.setPadding(pad, pad, pad, pad);
+        root.setBackground(new android.graphics.drawable.GradientDrawable() {{
+            setColor(0xF7FFFFFF);
+            setCornerRadius(dp(20));
+        }});
+
+        TextView title = new TextView(themedContext);
+        title.setText("回放录制（" + list.length() + "）");
+        title.setTextSize(15);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setTextColor(0xFF1C1B1F);
+        title.setPadding(0, 0, 0, dp(8));
+        root.addView(title);
+
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject item = list.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            final String name = item.optString("name", "?");
+            int steps = item.optInt("stepCount", 0);
+
+            android.widget.LinearLayout row = new android.widget.LinearLayout(themedContext);
+            row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(6), 0, dp(6));
+
+            TextView tv = new TextView(themedContext);
+            tv.setText(name + "（" + steps + " 步）");
+            tv.setTextSize(13);
+            tv.setTextColor(0xFF1C1B1F);
+            row.addView(tv, new android.widget.LinearLayout.LayoutParams(0,
+                    android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            com.google.android.material.button.MaterialButton play =
+                    new com.google.android.material.button.MaterialButton(themedContext, null,
+                            com.google.android.material.R.attr.borderlessButtonStyle);
+            play.setText("回放");
+            play.setTextColor(0xFF3B82F6);
+            play.setOnClickListener(v -> {
+                hidePlaybackDialog();
+                playRecordingFromOverlay(name);
+            });
+            row.addView(play);
+
+            com.google.android.material.button.MaterialButton del =
+                    new com.google.android.material.button.MaterialButton(themedContext, null,
+                            com.google.android.material.R.attr.borderlessButtonStyle);
+            del.setText("删除");
+            del.setTextColor(0xFF888888);
+            del.setOnClickListener(v -> {
+                RecordingStore.delete(AutomationOverlayService.this, name);
+                hidePlaybackDialog();
+                showPlaybackDialog();
+            });
+            row.addView(del);
+
+            root.addView(row);
+        }
+
+        com.google.android.material.button.MaterialButton close =
+                new com.google.android.material.button.MaterialButton(themedContext, null,
+                        com.google.android.material.R.attr.borderlessButtonStyle);
+        close.setText("关闭");
+        close.setOnClickListener(v -> {
+            hidePlaybackDialog();
+            restoreBall();
+        });
+        root.addView(close, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        scroll.addView(root);
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.CENTER;
+
+        try {
+            wm.addView(scroll, lp);
+            playbackView = scroll;
+            playbackAdded = true;
+        } catch (Throwable t) {
+            toast("无法打开回放列表：" + t.getMessage());
+            restoreBall();
+        }
+    }
+
+    private void hidePlaybackDialog() {
+        if (playbackAdded && playbackView != null) {
+            try {
+                wm.removeView(playbackView);
+            } catch (Throwable ignored) {
+            }
+        }
+        playbackAdded = false;
+        playbackView = null;
+    }
+
+    /** 在后台线程按顺序回放录制的手势步骤（悬浮球入口） */
+    private void playRecordingFromOverlay(String name) {
+        JSONObject doc = RecordingStore.load(this, name);
+        if (doc == null) {
+            toast("录制不存在");
+            restoreBall();
+            return;
+        }
+        JSONArray steps = doc.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            toast("录制没有步骤");
+            restoreBall();
+            return;
+        }
+        toast("回放「" + name + "」中…");
+        new Thread(() -> {
+            String err = null;
+            try {
+                for (int i = 0; i < steps.length(); i++) {
+                    JSONObject s = steps.optJSONObject(i);
+                    if (s == null) {
+                        continue;
+                    }
+                    String type = s.optString("type", "");
+                    switch (type) {
+                        case "tap":
+                            shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
+                            break;
+                        case "swipe": {
+                            int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
+                            shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
+                                    + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
+                            break;
+                        }
+                        case "long_press": {
+                            int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
+                            shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
+                                    + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
+                            break;
+                        }
+                        case "wait":
+                            Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            } catch (Throwable t) {
+                err = t.getMessage();
+            }
+            final String e = err;
+            main.post(() -> {
+                toast(e == null ? "回放完成 ✓" : "回放失败：" + e);
+                restoreBall();
+            });
+        }, "overlay-play").start();
+    }
+
+    private void dismissRecordDialog() {
+        if (recordDialogAdded && recordDialogView != null) {
+            try {
+                wm.removeView(recordDialogView);
+            } catch (Throwable ignored) {
+            }
+        }
+        recordDialogAdded = false;
+        recordDialogView = null;
+    }
+
+    /** 服务销毁时静默终止录制（不弹保存） */
+    private void stopRecording() {
+        TouchRecorder r = recorder;
+        recorder = null;
+        if (r != null && r.isRunning()) {
+            r.stop();
+        }
+        stopRecordIndicator();
+        dismissRecordDialog();
     }
 
     // ------------------------------------------------------------ 悬浮球位置持久化
@@ -404,25 +864,13 @@ public class AutomationOverlayService extends Service {
         lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         lp.y = dp(96);
 
-        panelView.findViewById(R.id.btn_ov_capture).setOnClickListener(v -> {
+        panelView.findViewById(R.id.btn_ov_record).setOnClickListener(v -> {
             hidePanel();
-            openPreview();
+            toggleRecording();
         });
-        panelView.findViewById(R.id.btn_ov_gesture).setOnClickListener(v -> {
+        panelView.findViewById(R.id.btn_ov_play).setOnClickListener(v -> {
             hidePanel();
-            enterPicker();
-        });
-        panelView.findViewById(R.id.btn_ov_back).setOnClickListener(v -> {
-            hidePanel();
-            injectKey(Automation.KEY_BACK, "返回");
-        });
-        panelView.findViewById(R.id.btn_ov_home).setOnClickListener(v -> {
-            hidePanel();
-            injectKey(Automation.KEY_HOME, "主页");
-        });
-        panelView.findViewById(R.id.btn_ov_recents).setOnClickListener(v -> {
-            hidePanel();
-            injectKey(Automation.KEY_APP_SWITCH, "最近任务");
+            showPlaybackDialog();
         });
         panelView.findViewById(R.id.btn_ov_exit).setOnClickListener(v -> {
             hidePanel();

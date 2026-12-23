@@ -11,6 +11,7 @@ import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.BuildConfig;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.UiTreeService;
 
 import org.json.JSONArray;
@@ -25,6 +26,7 @@ import org.xml.sax.InputSource;
 import java.io.ByteArrayOutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -229,6 +231,45 @@ public final class McpCore {
             + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"}"
             + "    }"
             + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"recording_list\","
+            + "  \"description\": \"列出手机上已保存的触摸录制（由悬浮球面板「录制」按钮产生），含名称、步骤数与创建时间。\","
+            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
+            + "},"
+            + "{"
+            + "  \"name\": \"recording_play\","
+            + "  \"description\": \"回放一个已保存的触摸录制：按录制顺序执行其中的 tap / swipe / long_press / wait 动作，结束时（默认）截屏返回。适合复现用户手动演示过的操作流程。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"name\": {\"type\": \"string\", \"description\": \"录制名称（recording_list 返回的 name）\"},"
+            + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"}"
+            + "    },"
+            + "    \"required\": [\"name\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"recording_get\","
+            + "  \"description\": \"读取一个触摸录制的完整步骤 JSON（actions 工具格式），可用于在 steps 基础上修改后再用 actions 执行。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"name\": {\"type\": \"string\", \"description\": \"录制名称\"}"
+            + "    },"
+            + "    \"required\": [\"name\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"recording_delete\","
+            + "  \"description\": \"删除一个已保存的触摸录制。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"name\": {\"type\": \"string\", \"description\": \"录制名称\"}"
+            + "    },"
+            + "    \"required\": [\"name\"]"
+            + "  }"
             + "}"
             + "]";
 
@@ -348,6 +389,18 @@ public final class McpCore {
                         break;
                     case "open_app":
                         content = toolOpenApp(args);
+                        break;
+                    case "recording_list":
+                        content = toolRecordingList();
+                        break;
+                    case "recording_play":
+                        content = toolRecordingPlay(args);
+                        break;
+                    case "recording_get":
+                        content = toolRecordingGet(args);
+                        break;
+                    case "recording_delete":
+                        content = toolRecordingDelete(args);
                         break;
                     default:
                         throw new ToolFailure("未知工具：" + name);
@@ -899,7 +952,92 @@ public final class McpCore {
         return content;
     }
 
-    // ------------------------------------------------------------ shell / 截屏同步封装
+    // ------------------------------------------------------------ 触摸录制（悬浮球面板录制，回放复用 actions 执行器）
+
+    private JSONArray toolRecordingList() {
+        JSONArray list = RecordingStore.list(appContext);
+        StringBuilder sb = new StringBuilder();
+        int n = list.length();
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        sb.append("共 ").append(n).append(" 个录制：\n");
+        for (int i = 0; i < n; i++) {
+            JSONObject item = list.optJSONObject(i);
+            if (item == null) {
+                continue;
+            }
+            sb.append("· ").append(item.optString("name", "?"))
+                    .append("（").append(item.optInt("stepCount", 0)).append(" 步，")
+                    .append(fmt.format(new java.util.Date(item.optLong("createdAt", 0))))
+                    .append("）");
+            if (i < n - 1) {
+                sb.append("\n");
+            }
+        }
+        if (n == 0) {
+            sb.setLength(0);
+            sb.append("还没有录制。在手机上打开悬浮球面板，点「录制」即可录制一段触摸操作。");
+        }
+        return textContent(sb.toString());
+    }
+
+    private JSONArray toolRecordingPlay(JSONObject args) throws Exception {
+        requireReady();
+        String name = args.optString("name", "").trim();
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException("缺少参数 name（recording_list 中的名称）");
+        }
+        JSONObject doc = RecordingStore.load(appContext, name);
+        if (doc == null) {
+            throw new ToolFailure("找不到录制「" + name + "」，先用 recording_list 查看已有录制");
+        }
+        JSONArray steps = doc.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            throw new ToolFailure("录制「" + name + "」没有步骤");
+        }
+        JSONObject playArgs = new JSONObject();
+        playArgs.put("steps", steps);
+        playArgs.put("screenshot", args.optBoolean("screenshot", true));
+        if (args.has("maxWidth")) {
+            playArgs.put("maxWidth", args.optInt("maxWidth", 0));
+        }
+        JSONArray content = toolActions(playArgs);
+        for (int i = 0; i < content.length(); i++) {
+            JSONObject item = content.optJSONObject(i);
+            if (item != null && "text".equals(item.optString("type"))) {
+                content.put(i, textObject("回放「" + name + "」\n" + item.optString("text", "")));
+                break;
+            }
+        }
+        return content;
+    }
+
+    private JSONArray toolRecordingGet(JSONObject args) throws ToolFailure {
+        String name = args.optString("name", "").trim();
+        if (name.isEmpty()) {
+            throw new ToolFailure("缺少参数 name");
+        }
+        JSONObject doc = RecordingStore.load(appContext, name);
+        if (doc == null) {
+            throw new ToolFailure("找不到录制「" + name + "」");
+        }
+        JSONArray steps = doc.optJSONArray("steps");
+        StringBuilder sb = new StringBuilder("录制「").append(name).append("」共 ")
+                .append(steps == null ? 0 : steps.length()).append(" 步，steps 内容：\n");
+        sb.append(steps == null ? "[]" : steps.toString());
+        return textContent(sb.toString());
+    }
+
+    private JSONArray toolRecordingDelete(JSONObject args) throws ToolFailure {
+        String name = args.optString("name", "").trim();
+        if (name.isEmpty()) {
+            throw new ToolFailure("缺少参数 name");
+        }
+        boolean ok = RecordingStore.delete(appContext, name);
+        if (!ok) {
+            throw new ToolFailure("删除失败：找不到录制「" + name + "」");
+        }
+        return textContent("已删除录制「" + name + "」");
+    }
 
     private ShellManager shell() {
         return ShellManager.get(appContext);

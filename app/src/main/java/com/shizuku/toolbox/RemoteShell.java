@@ -48,6 +48,19 @@ final class RemoteShell {
     }
 
     /**
+     * 启动一个长驻子进程（如 getevent），由调用方自行读取输出流并在结束后 destroy。
+     * 与 {@link #run} 不同，这里不做任何读取与等待。
+     */
+    static Process spawn(String command) throws Exception {
+        Process p = newProcess(new String[]{SHELL, "-c", command}, null, null);
+        try {
+            p.getOutputStream().close();
+        } catch (Throwable ignored) {
+        }
+        return p;
+    }
+
+    /**
      * 以 shell 身份执行 `sh -c command`，收集标准输出（原始字节）、标准错误与退出码。
      *
      * @param maxOutBytes 最多保留的标准输出字节数，超出部分继续读取但不保存（避免管道写满阻塞）
