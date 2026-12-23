@@ -26,6 +26,9 @@ import java.util.regex.Pattern;
  * - 按下期间位移 >= 阈值 → swipe（起点→终点，时长 = 按压时长）
  * - 静止且时长 >= 450ms → long_press
  * - 其余 → tap
+ * 手势导航的「返回」不会产生 BACK 按键事件，而是屏幕左右边缘的横滑：
+ * 识别为边缘横滑（起点距左右边缘 <= 60px、横向主导、快速）→ 直接记录为 back 键步骤，
+ * 回放用 keyevent BACK，比原样回放滑动更稳定。
  * 多指同时按下时无法用单指动作还原，该批手势丢弃。
  *
  * 中文文本输入不在录制范围（文本在输入法/剪贴板层面，getevent 无法还原），v1 只录手势。
@@ -39,6 +42,11 @@ public final class TouchRecorder {
     private static final int WAIT_MIN_GAP_MS = 600;  // 手势间隔超过该值插入 wait
     private static final int WAIT_MAX_MS = 8000;
     private static final int MAX_STEPS = 120;
+
+    // 手势导航返回识别：起点距左右边缘不超过该像素、横向快速滑动
+    private static final int BACK_EDGE_ZONE_PX = 60;
+    private static final int BACK_MIN_DIST_PX = 100;
+    private static final int BACK_MAX_MS = 800;
 
     /** 录制回调；所有方法都在主线程触发 */
     public interface Listener {
@@ -387,6 +395,11 @@ public final class TouchRecorder {
         }
 
         int dist = Math.max(Math.abs(lastX - downX), Math.abs(lastY - downY));
+        // 手势导航返回：边缘横滑 → back 键步骤（回放走 keyevent，最可靠）
+        if (isBackGesture(downX, downY, lastX, lastY, durationMs)) {
+            addKeyStep("back");
+            return;
+        }
         JSONObject step = new JSONObject();
         try {
             if (dist >= MOVE_TAP_PX) {
@@ -412,6 +425,20 @@ public final class TouchRecorder {
         steps.add(step);
         gestureCount++;
         notifyCount();
+    }
+
+    /** 是否为手势导航的返回横滑（屏幕坐标） */
+    private boolean isBackGesture(int downX, int downY, int lastX, int lastY, int durationMs) {
+        if (durationMs > BACK_MAX_MS) {
+            return false;
+        }
+        int adx = Math.abs(lastX - downX);
+        int ady = Math.abs(lastY - downY);
+        // 横向主导且位移足够大，排除列表竖向滚动等普通滑动
+        if (adx < BACK_MIN_DIST_PX || adx < 3 * ady) {
+            return false;
+        }
+        return downX <= BACK_EDGE_ZONE_PX || downX >= screenW - 1 - BACK_EDGE_ZONE_PX;
     }
 
     /** 按键步骤（返回/主页/最近任务/音量等） */
