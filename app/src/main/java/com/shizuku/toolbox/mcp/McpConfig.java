@@ -1,0 +1,125 @@
+package com.shizuku.toolbox.mcp;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * MCP 服务配置：端口、访问令牌与局域网地址探测。
+ */
+public final class McpConfig {
+
+    private static final String PREFS = "mcp_config";
+    private static final String KEY_PORT = "port";
+    private static final String KEY_TOKEN = "token";
+
+    public static final int DEFAULT_PORT = 8765;
+    public static final int MIN_PORT = 1024;
+    public static final int MAX_PORT = 65535;
+
+    private McpConfig() {
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static int getPort(Context context) {
+        int port = prefs(context).getInt(KEY_PORT, DEFAULT_PORT);
+        if (port < MIN_PORT || port > MAX_PORT) {
+            return DEFAULT_PORT;
+        }
+        return port;
+    }
+
+    public static void setPort(Context context, int port) {
+        prefs(context).edit().putInt(KEY_PORT, port).apply();
+    }
+
+    /** 访问令牌；首次读取时自动生成并保存。返回空字符串表示不校验令牌。 */
+    public static String getToken(Context context) {
+        SharedPreferences p = prefs(context);
+        String token = p.getString(KEY_TOKEN, null);
+        if (token == null) {
+            token = generateToken();
+            p.edit().putString(KEY_TOKEN, token).apply();
+        }
+        return token;
+    }
+
+    public static void setToken(Context context, String token) {
+        prefs(context).edit().putString(KEY_TOKEN, token == null ? "" : token.trim()).apply();
+    }
+
+    public static String generateToken() {
+        byte[] bytes = new byte[8];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 本机可用的局域网 IPv4 地址，Wi-Fi / 热点 / 以太网优先，其余接口排后。
+     */
+    public static List<String> localIps() {
+        List<String> preferred = new ArrayList<>();
+        List<String> others = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            if (nis != null) {
+                for (NetworkInterface ni : Collections.list(nis)) {
+                    if (!ni.isUp() || ni.isLoopback()) {
+                        continue;
+                    }
+                    String name = ni.getName() == null ? "" : ni.getName().toLowerCase(Locale.US);
+                    boolean lan = name.startsWith("wlan") || name.startsWith("eth")
+                            || name.startsWith("ap") || name.startsWith("swlan")
+                            || name.startsWith("softap") || name.startsWith("p2p");
+                    for (InetAddress addr : Collections.list(ni.getInetAddresses())) {
+                        if (!(addr instanceof Inet4Address)
+                                || addr.isLoopbackAddress() || addr.isLinkLocalAddress()) {
+                            continue;
+                        }
+                        String ip = addr.getHostAddress();
+                        if (ip == null || ip.startsWith("127.") || ip.isEmpty()) {
+                            continue;
+                        }
+                        if (lan) {
+                            if (!preferred.contains(ip)) {
+                                preferred.add(ip);
+                            }
+                        } else if (!others.contains(ip)) {
+                            others.add(ip);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        List<String> result = new ArrayList<>(preferred);
+        for (String ip : others) {
+            if (!result.contains(ip)) {
+                result.add(ip);
+            }
+        }
+        return result;
+    }
+
+    public static String primaryIp() {
+        List<String> ips = localIps();
+        return ips.isEmpty() ? null : ips.get(0);
+    }
+}

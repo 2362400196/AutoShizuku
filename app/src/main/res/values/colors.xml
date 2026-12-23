@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#0F766E</color>
+    <color name="onPrimary">#FFFFFF</color>
+    <color name="primaryContainer">#CCFBF1</color>
+    <color name="onPrimaryContainer">#04433D</color>
+    <color name="secondary">#475569</color>
+    <color name="onSecondary">#FFFFFF</color>
+    <color name="secondaryContainer">#E2E8F0</color>
+    <color name="onSecondaryContainer">#1E293B</color>
+    <color name="tertiary">#6D28D9</color>
+    <color name="onTertiary">#FFFFFF</color>
+    <color name="tertiaryContainer">#EDE9FE</color>
+    <color name="onTertiaryContainer">#3B0A75</color>
+
+    <color name="background">#F4F8F7</color>
+    <color name="onBackground">#10201E</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="onSurface">#10201E</color>
+    <color name="surfaceVariant">#EDF5F3</color>
+    <color name="onSurfaceVariant">#4B635F</color>
+    <color name="surfaceContainerLowest">#FFFFFF</color>
+    <color name="surfaceContainerLow">#F9FCFB</color>
+    <color name="surfaceContainer">#F1F7F5</color>
+    <color name="surfaceContainerHigh">#EBF3F1</color>
+    <color name="surfaceContainerHighest">#E4EFEC</color>
+    <color name="surfaceBright">#FFFFFF</color>
+    <color name="surfaceDim">#E8F0EE</color>
+    <color name="outline">#8BA6A1</color>
+    <color name="outlineVariant">#D5E3E0</color>
+    <color name="error">#DC2626</color>
+    <color name="onError">#FFFFFF</color>
+
+    <color name="success">#16A34A</color>
+    <color name="warning">#D97706</color>
+    <color name="inputBackground">#F2F7F6</color>
+
+    <color name="terminalBg">#0D1117</color>
+    <color name="terminalText">#D7E3E0</color>
+    <color name="terminalPrompt">#58A6FF</color>
+    <color name="terminalAccent">#3FB950</color>
+</resources>

@@ -1,0 +1,257 @@
+package com.shizuku.toolbox.service;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.PixelFormat;
+import android.os.Build;
+import android.os.IBinder;
+import android.provider.Settings;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.Toast;
+
+import androidx.core.app.NotificationCompat;
+
+import com.shizuku.toolbox.R;
+import com.shizuku.toolbox.mcp.McpConfig;
+import com.shizuku.toolbox.mcp.McpServer;
+import com.shizuku.toolbox.ui.MainActivity;
+
+/**
+ * 让内置 MCP Server 在后台常驻的前台服务。
+ * 通知栏显示连接地址，并提供一键停止入口。
+ */
+public class McpServerService extends Service {
+
+    private static final String TAG = "McpServerService";
+    public static final String ACTION_STOP = "com.shizuku.toolbox.action.STOP_MCP";
+    private static final String CHANNEL_ID = "mcp_server";
+    private static final int NOTIFICATION_ID = 2002;
+
+    private static volatile boolean running;
+    private static volatile boolean keepAliveActive;
+    private static volatile String lastError;
+
+    private McpServer server;
+    private String url;
+    private View keepAliveView;
+    private WindowManager keepAliveWm;
+
+    public static boolean isRunning() {
+        return running;
+    }
+
+    /** 保活悬浮窗是否生效（部分系统如 HyperOS 的 Greezer 会冻结后台应用，有可见悬浮窗则可避免） */
+    public static boolean isKeepAliveActive() {
+        return keepAliveActive;
+    }
+
+    public static String getLastError() {
+        return lastError;
+    }
+
+    public static void start(Context context) {
+        Context app = context.getApplicationContext();
+        Intent intent = new Intent(app, McpServerService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            app.startForegroundService(intent);
+        } else {
+            app.startService(intent);
+        }
+    }
+
+    public static void stop(Context context) {
+        Context app = context.getApplicationContext();
+        app.stopService(new Intent(app, McpServerService.class));
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createNotificationChannel();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        startForegroundSafely("正在启动 MCP 服务…", "初始化本地 MCP 服务器");
+        lastError = null;
+        if (!startServer()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        return START_STICKY;
+    }
+
+    private boolean startServer() {
+        stopServer();
+        int port = McpConfig.getPort(this);
+        String token = McpConfig.getToken(this);
+        String ip = McpConfig.primaryIp();
+        String host = ip == null ? "127.0.0.1" : ip;
+        url = "http://" + host + ":" + port + "/mcp";
+        McpServer s = new McpServer(this, port, token);
+        try {
+            s.start();
+            server = s;
+            running = true;
+            addKeepAliveOverlay();
+            startForegroundSafely("MCP 服务运行中", url);
+            Log.i(TAG, "MCP server started: " + url);
+            return true;
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
+            lastError = msg;
+            running = false;
+            Log.w(TAG, "MCP server start failed", t);
+            Toast.makeText(this, "MCP 服务启动失败：" + msg, Toast.LENGTH_LONG).show();
+            return false;
+        }
+    }
+
+    private void stopServer() {
+        running = false;
+        removeKeepAliveOverlay();
+        McpServer s = server;
+        server = null;
+        if (s != null) {
+            try {
+                s.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * 添加一个 2x2 像素、近乎全透明的悬浮窗作为"保活窗"。
+     * HyperOS / MTK 的 Greezer 等系统冻结机制会跳过拥有可见悬浮窗（WindowOverlay）的进程，
+     * 否则应用切到后台（如正在操控抖音）时 MCP 服务会被冻结而无法响应请求。
+     * 需要「显示在其他应用上层」权限；未授权时不做任何事。
+     */
+    private void addKeepAliveOverlay() {
+        if (keepAliveView != null) {
+            return;
+        }
+        try {
+            if (!Settings.canDrawOverlays(this)) {
+                keepAliveActive = false;
+                Log.i(TAG, "no overlay permission, keep-alive window skipped");
+                return;
+            }
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) {
+                return;
+            }
+            View v = new View(this);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    2, 2,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = 0;
+            lp.y = 0;
+            lp.alpha = 0.01f;
+            v.setAlpha(0.01f);
+            wm.addView(v, lp);
+            keepAliveView = v;
+            keepAliveWm = wm;
+            keepAliveActive = true;
+            Log.i(TAG, "keep-alive overlay added");
+        } catch (Throwable t) {
+            keepAliveActive = false;
+            Log.w(TAG, "add keep-alive overlay failed", t);
+        }
+    }
+
+    private void removeKeepAliveOverlay() {
+        keepAliveActive = false;
+        View v = keepAliveView;
+        WindowManager wm = keepAliveWm;
+        keepAliveView = null;
+        keepAliveWm = null;
+        if (v != null && wm != null) {
+            try {
+                wm.removeView(v);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        stopServer();
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    // ------------------------------------------------------------ 通知
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "MCP 服务",
+                    NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("内置 MCP 服务器运行提示");
+            channel.setShowBadge(false);
+            nm.createNotificationChannel(channel);
+        }
+    }
+
+    private void startForegroundSafely(String title, String text) {
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(title, text));
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground failed", t);
+        }
+    }
+
+    private Notification buildNotification(String title, String text) {
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(this, 0, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stop = new Intent(this, McpServerService.class).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stop,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_mcp)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOngoing(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                .setContentIntent(openPi)
+                .addAction(0, "停止服务", stopPi)
+                .build();
+    }
+}

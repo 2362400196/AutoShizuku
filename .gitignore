@@ -1,0 +1,21 @@
+# Gradle / Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+
+# Local machine config
+local.properties
+
+# Workspace notes
+.workbuddy/
+
+# Misc
+*.log
+.DS_Store

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoShizuku</string>
+    <string name="shizuku_package">moe.shizuku.privileged.api</string>
+    <string name="shizuku_permission_request_code">10001</string>
+    <string name="a11y_service_label">AutoShizuku · 界面读取</string>
+    <string name="a11y_service_desc">用于 MCP 服务的界面控件读取（ui_dump / find_element）。开启后可在任意应用上按文字定位控件坐标，同时为 MCP 服务提供系统级保活。</string>
+</resources>
