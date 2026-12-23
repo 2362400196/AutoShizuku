@@ -271,6 +271,38 @@ public class CloudRelayClient {
         }
     }
 
+    /**
+     * 二进制推流帧（省 33% 带宽，替代 base64 JSON）：
+     * [0x01][ts 8B 大端][w 2B][h 2B][JPEG 数据]
+     * 返回 false 表示连接不可用或发送队列积压超限（应丢帧/降档）。
+     */
+    public boolean pushFrameBytes(@Nullable byte[] jpeg, int w, int h, long ts) {
+        WebSocket s = socket;
+        if (s == null || !connected || jpeg == null || jpeg.length == 0) {
+            return false;
+        }
+        // 拥塞保护：发送队列积压 > 256KB 直接拒绝入队（帧由调用方丢弃）
+        if (s instanceof okhttp3.internal.ws.RealWebSocket
+                && ((okhttp3.internal.ws.RealWebSocket) s).queueSize() > 262144) {
+            return false;
+        }
+        byte[] out = new byte[13 + jpeg.length];
+        out[0] = 0x01;
+        for (int i = 0; i < 8; i++) {
+            out[1 + i] = (byte) (ts >>> (56 - 8 * i));
+        }
+        out[9] = (byte) (w >> 8);
+        out[10] = (byte) w;
+        out[11] = (byte) (h >> 8);
+        out[12] = (byte) h;
+        System.arraycopy(jpeg, 0, out, 13, jpeg.length);
+        try {
+            return s.send(okio.ByteString.of(out));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static String brief(Throwable t) {
         String m = t.getMessage();
         if (m == null || m.isEmpty()) {

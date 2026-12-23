@@ -71,6 +71,19 @@ async def ws_register(request: web.Request) -> web.WebSocketResponse:
 
     try:
         async for msg in ws:
+            if msg.type == WSMsgType.BINARY:
+                # 二进制推流帧（v1.9.5+）：[0x01][ts 8B][w 2B][h 2B][JPEG]，缓存最新一帧
+                b = msg.data
+                if len(b) > 13 and b[0] == 1:
+                    meta = device_meta.setdefault(device_id, {"firstSeen": time.time(), "count": 0})
+                    meta["frame"] = {
+                        "raw": b[13:],
+                        "ts": int.from_bytes(b[1:9], "big"),
+                        "w": int.from_bytes(b[9:11], "big"),
+                        "h": int.from_bytes(b[11:13], "big"),
+                        "at": time.time(),
+                    }
+                continue
             if msg.type == WSMsgType.TEXT:
                 try:
                     data = json.loads(msg.data)
@@ -238,14 +251,18 @@ async def device_frame(request: web.Request) -> web.Response:
     device_id = request.match_info["device_id"]
     meta = device_meta.get(device_id) or {}
     frame = meta.get("frame")
-    if not frame or time.time() - frame.get("at", 0) > FRAME_MAX_AGE or not frame.get("b64"):
+    if not frame or time.time() - frame.get("at", 0) > FRAME_MAX_AGE:
         return web.json_response(
             {"error": "no frame", "hint": "设备未推流或推流已停止（需 App v1.9.4+ 并开启实时流）"},
             status=404)
-    try:
-        import base64 as _b64
-        raw = _b64.b64decode(frame["b64"])
-    except Exception:
+    raw = frame.get("raw")
+    if not raw and frame.get("b64"):
+        try:
+            import base64 as _b64
+            raw = _b64.b64decode(frame["b64"])
+        except Exception:
+            return web.json_response({"error": "bad frame"}, status=502)
+    if not raw:
         return web.json_response({"error": "bad frame"}, status=502)
     resp = web.Response(body=raw, content_type="image/jpeg")
     resp.headers["X-Frame-Ts"] = str(frame.get("ts", 0))

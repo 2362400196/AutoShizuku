@@ -80,6 +80,12 @@ public class McpServerService extends Service {
         return c != null && c.pushFrame(json);
     }
 
+    /** 二进制推流帧入口（v1.9.5+，省 33% 带宽）；MCP 服务未运行时返回 false。 */
+    public static boolean pushLiveFrameBytes(byte[] jpeg, int w, int h, long ts) {
+        CloudRelayClient c = instance == null ? null : instance.relayClient;
+        return c != null && c.pushFrameBytes(jpeg, w, h, ts);
+    }
+
     public static void start(Context context) {
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, McpServerService.class);

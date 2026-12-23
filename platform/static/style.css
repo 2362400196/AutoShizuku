@@ -169,6 +169,10 @@ input, select, textarea { font-family: inherit; font-size: 13px; }
 .mirror-wrap { position: relative; background: #111; border-radius: 14px; min-height: 560px;
   display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .mirror-wrap img { width: 100%; height: 560px; object-fit: contain; display: block; user-select: none;
+  cursor: crosshair; }
+.coord-badge { position: absolute; z-index: 6; pointer-events: none; display: none;
+  background: rgba(17,17,17,.82); color: #fff; font-size: 11px; font-family: ui-monospace, Consolas, monospace;
+  padding: 3px 8px; border-radius: 6px; white-space: nowrap; }
   -webkit-user-drag: none; }
 .mirror-empty { color: #555; font-size: 13px; text-align: center; line-height: 2; }
 .side-keys { position: absolute; left: 12px; top: 50%; transform: translateY(-50%);

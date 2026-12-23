@@ -54,10 +54,24 @@ public class StreamService extends Service {
     public static final String EXTRA_RESULT_CODE = "resultCode";
     public static final String EXTRA_RESULT_DATA = "resultData";
 
-    /** 推流宽度（等比缩放），30fps 下的带宽/耗电折中 */
+    /** 推流目标（等比缩放，短边），30fps 下的带宽/耗电折中 */
     private static final int STREAM_WIDTH = 720;
     private static final int JPEG_QUALITY = 60;
     private static final long FRAME_INTERVAL_MS = 33;   // 目标 ~30fps
+
+    /** 自适应码流档位 [短边, JPEG 质量]：拥塞降档、畅通 10s 回升一档（借鉴 clashofclans 打鱼脚本） */
+    private static final int[][] LEVELS = {{1440, 70}, {1200, 62}, {960, 55}, {800, 48}, {640, 40}};
+    private static final long ADAPT_PERIOD_MS = 2000;
+    private static final long CALM_UP_MS = 10000;
+
+    private int level = 1;          // 初始中档，按链路自动升降
+    private int shortSide = 1200;
+    private int jpegQuality = 62;
+    private int dpi;
+    private int sentOk;             // 本窗口成功入队帧数
+    private int dropCnt;            // 本窗口拥塞丢帧数
+    private long calmMs;            // 连续畅通时长
+    private long lastAdaptAt;
 
     private static volatile boolean running;
 
@@ -195,6 +209,8 @@ public class StreamService extends Service {
                 });
             }
         }, captureHandler);
+
+        captureHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
     }
 
     /** 按「短边 = STREAM_WIDTH」缩放创建抓屏链路（在 captureHandler 线程执行） */
@@ -218,13 +234,14 @@ public class StreamService extends Service {
         }
         curSrcW = srcW;
         curSrcH = srcH;
+        this.dpi = dpi;
         int sw, sh;
         if (srcW <= srcH) {
-            sw = STREAM_WIDTH;
-            sh = Math.round((float) srcH * STREAM_WIDTH / srcW);
+            sw = shortSide;
+            sh = Math.round((float) srcH * shortSide / srcW);
         } else {
-            sh = STREAM_WIDTH;
-            sw = Math.round((float) srcW * STREAM_WIDTH / srcH);
+            sh = shortSide;
+            sw = Math.round((float) srcW * shortSide / srcH);
         }
         imageReader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(reader -> {
@@ -283,18 +300,17 @@ public class StreamService extends Service {
             bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out);
+            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out);
             bitmap.recycle();
 
-            JSONObject frame = new JSONObject()
-                    .put("type", "frame")
-                    .put("ts", System.currentTimeMillis())
-                    .put("w", width)
-                    .put("h", height)
-                    .put("data", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP));
-            framesPushed.incrementAndGet();
-            if (!McpServerService.pushLiveFrame(frame.toString())) {
-                // MCP 服务未运行或连接断开：帧发不出去，等重连（保持推流状态即可）
+            // 二进制帧推送到中继；拥塞（发送队列超限）返回 false → 丢帧计数
+            boolean ok = McpServerService.pushLiveFrameBytes(
+                    out.toByteArray(), width, height, System.currentTimeMillis());
+            if (ok) {
+                sentOk++;
+                framesPushed.incrementAndGet();
+            } else {
+                dropCnt++;
             }
         } catch (Throwable t) {
             Log.v(TAG, "push frame failed", t);
@@ -303,6 +319,45 @@ public class StreamService extends Service {
                 image.close();
             }
         }
+    }
+
+    /** 自适应码流评估（captureHandler 线程，每 2s）：拥塞降档、畅通 10s 升一档 */
+    private void adaptTick() {
+        if (!running || captureHandler == null) {
+            return;
+        }
+        int sent = sentOk;
+        int drop = dropCnt;
+        sentOk = 0;
+        dropCnt = 0;
+        boolean congested = drop > 0 || sent == 0;
+        if (congested && level < LEVELS.length - 1) {
+            applyLevel(level + 1);
+            calmMs = 0;
+        } else if (!congested) {
+            calmMs += ADAPT_PERIOD_MS;
+            if (calmMs >= CALM_UP_MS && level > 0) {
+                applyLevel(level - 1);
+                calmMs = 0;
+            }
+        }
+        captureHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
+    }
+
+    /** 应用档位：短边/质量更新，分辨率变化需重建抓屏链路 */
+    private void applyLevel(int idx) {
+        idx = Math.max(0, Math.min(LEVELS.length - 1, idx));
+        if (idx == level) {
+            return;
+        }
+        level = idx;
+        shortSide = LEVELS[level][0];
+        jpegQuality = LEVELS[level][1];
+        if (curSrcW > 0 && curSrcH > 0) {
+            rebuildStream(curSrcW, curSrcH, dpi);
+        }
+        Log.i(TAG, "adaptive level " + (level + 1) + "/" + LEVELS.length
+                + " shortSide=" + shortSide + " q=" + jpegQuality);
     }
 
     private void mainSafe(Runnable r) {

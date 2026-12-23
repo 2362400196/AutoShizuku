@@ -353,6 +353,22 @@ async function renderWorkbench(view) {
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
 
   const img = $("#mirror-img");
+
+  // 十字准星 + 实时坐标跟随（映射为手机屏幕物理坐标）
+  const wrap = $(".mirror-wrap");
+  const coord = document.createElement("div");
+  coord.className = "coord-badge";
+  wrap.appendChild(coord);
+  img.addEventListener("mousemove", e => {
+    const p = imgToScreen(e.clientX, e.clientY, img);
+    if (!p) { coord.style.display = "none"; return; }
+    const wr = wrap.getBoundingClientRect();
+    coord.style.display = "block";
+    coord.style.left = Math.min(e.clientX - wr.left + 14, wr.width - 90) + "px";
+    coord.style.top = Math.min(e.clientY - wr.top + 14, wr.height - 30) + "px";
+    coord.textContent = `(${p.x}, ${p.y})`;
+  });
+  img.addEventListener("mouseleave", () => { coord.style.display = "none"; });
   const wrap = $("#mirror");
   // 点击 = tap；拖动 = swipe
   let drag = null;
