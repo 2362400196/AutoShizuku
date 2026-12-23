@@ -52,6 +52,11 @@ public class McpFragment extends Fragment {
     private View dotA11y;
     private TextView tvA11y;
     private MaterialButton btnA11y;
+    private TextView tvRelayStatus;
+    private EditText etRelayUrl;
+    private EditText etRelayToken;
+    private EditText etRelayDeviceId;
+    private MaterialButton btnRelaySave;
     private MaterialButton btnToggle;
     private MaterialButton btnCopyToken;
     private MaterialButton btnSave;
@@ -86,8 +91,14 @@ public class McpFragment extends Fragment {
         dotA11y = view.findViewById(R.id.dot_a11y);
         tvA11y = view.findViewById(R.id.tv_a11y_status);
         btnA11y = view.findViewById(R.id.btn_a11y_open);
+        tvRelayStatus = view.findViewById(R.id.tv_relay_status);
+        etRelayUrl = view.findViewById(R.id.et_relay_url);
+        etRelayToken = view.findViewById(R.id.et_relay_token);
+        etRelayDeviceId = view.findViewById(R.id.et_relay_device_id);
+        btnRelaySave = view.findViewById(R.id.btn_relay_save);
 
         btnA11y.setOnClickListener(v -> openAccessibilitySettings());
+        btnRelaySave.setOnClickListener(v -> onRelaySaveClick());
 
         btnToggle.setOnClickListener(v -> onToggleClick());
         btnSave.setOnClickListener(v -> onSaveClick());
@@ -246,6 +257,59 @@ public class McpFragment extends Fragment {
         }
 
         updateA11yStatus();
+        updateRelayUi();
+    }
+
+    /** 云端中继：加载配置 + 显示连接状态 */
+    private void updateRelayUi() {
+        if (getView() == null || !isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        if (!etRelayUrl.hasFocus()) {
+            etRelayUrl.setText(McpConfig.getRelayUrl(ctx));
+        }
+        if (!etRelayToken.hasFocus()) {
+            etRelayToken.setText(McpConfig.getRelayToken(ctx));
+        }
+        if (!etRelayDeviceId.hasFocus()) {
+            etRelayDeviceId.setText(McpConfig.getDeviceId(ctx));
+        }
+        String detail = McpServerService.getRelayDetail();
+        if (McpServerService.isRunning() && McpConfig.isRelayEnabled(ctx)) {
+            boolean connected = McpServerService.isRelayConnected();
+            tvRelayStatus.setText("状态：" + (connected ? "已连接 ✓" : detail));
+            tvRelayStatus.setTextColor(ContextCompat.getColor(ctx,
+                    connected ? R.color.success : R.color.warning));
+        } else {
+            tvRelayStatus.setText("状态：未启用（先启动 MCP 服务再开启中继）");
+            tvRelayStatus.setTextColor(ContextCompat.getColor(ctx, R.color.onSurfaceVariant));
+        }
+    }
+
+    private void onRelaySaveClick() {
+        Context ctx = requireContext();
+        String url = etRelayUrl.getText().toString().trim();
+        String token = etRelayToken.getText().toString().trim();
+        String deviceId = etRelayDeviceId.getText().toString().trim();
+        if (!url.isEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+            url = "http://" + url;
+        }
+        McpConfig.setRelayUrl(ctx, url);
+        McpConfig.setRelayToken(ctx, token);
+        McpConfig.setDeviceId(ctx, deviceId);
+        boolean relayEnabled = !url.isEmpty();
+        McpConfig.setRelayEnabled(ctx, relayEnabled);
+        if (McpServerService.isRunning()) {
+            McpServerService.start(ctx);   // 触发服务重启，按新配置连接中继
+            toast(relayEnabled ? "已保存，正在连接中继…" : "已停用中继");
+        } else {
+            toast(relayEnabled
+                    ? "已保存，启动 MCP 服务后即会连接中继"
+                    : "已保存（中继未启用：服务器地址为空）");
+        }
+        hideKeyboard();
+        mainHandler.postDelayed(this::updateRelayUi, 1200);
     }
 
     /** 无障碍服务状态：find_element 依赖它；未开启时提供一键跳转系统设置 */

@@ -335,6 +335,118 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
+        <!-- 云端中继 -->
+        <com.google.android.material.card.MaterialCardView
+            style="@style/Widget.Shizuku.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="18dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="云端中继"
+                    android:textColor="@color/onSurface"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="把本机 MCP 服务通过你的服务器暴露到公网：手机主动出站连接服务器（无需公网 IP / 端口映射），任何地方的 MCP 客户端访问 http://服务器:8765/mcp 即可操控本机。客户端仍需携带本机访问令牌。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/tv_relay_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="状态：未启用"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/et_relay_url"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="服务器地址（如 http://1.2.3.4:8765）"
+                    android:imeOptions="actionNext"
+                    android:inputType="textUri"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:singleLine="true"
+                    android:textColor="@color/onSurface"
+                    android:textColorHint="@color/onSurfaceVariant"
+                    android:textSize="13sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/et_relay_token"
+                        android:layout_width="0dp"
+                        android:layout_height="42dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_input"
+                        android:hint="中继密钥（服务器 RELAY_TOKEN）"
+                        android:imeOptions="actionNext"
+                        android:inputType="text"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:singleLine="true"
+                        android:textColor="@color/onSurface"
+                        android:textColorHint="@color/onSurfaceVariant"
+                        android:textSize="13sp" />
+
+                    <Space
+                        android:layout_width="8dp"
+                        android:layout_height="1dp" />
+
+                    <EditText
+                        android:id="@+id/et_relay_device_id"
+                        android:layout_width="0dp"
+                        android:layout_height="42dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_input"
+                        android:hint="设备 ID（默认 default）"
+                        android:imeOptions="actionDone"
+                        android:inputType="text"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
+                        android:singleLine="true"
+                        android:textColor="@color/onSurface"
+                        android:textColorHint="@color/onSurfaceVariant"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_relay_save"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="10dp"
+                    android:text="保存并连接中继"
+                    android:textSize="13sp"
+                    app:cornerRadius="14dp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
         <!-- 客户端配置 -->
         <com.google.android.material.card.MaterialCardView
             style="@style/Widget.Shizuku.Card"

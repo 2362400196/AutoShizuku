@@ -104,6 +104,28 @@ adb forward tcp:8765 tcp:8765
 
 然后客户端连接 `http://127.0.0.1:8765/mcp`（令牌不变）。这种方式只在本机电脑可用，适合 Cursor、Claude Desktop 等运行在同一台电脑上的客户端。
 
+### 5.1 云端中继：通过你的服务器公网访问
+
+手机在路由器后面没有公网 IP 时，可以让 AutoShizuku **主动出站**连接你自己的服务器（VPS），服务器把公网请求转发回手机。手机不需要端口映射，换 Wi-Fi / 流量都能自动重连。
+
+```
+MCP 客户端（任何地方） ──HTTP──▶ 服务器(公网) ──WebSocket──▶ 手机 AutoShizuku
+```
+
+**服务器端**（Docker 一分钟部署，代码在本仓库 `relay/` 目录）：
+
+```bash
+docker build -t autoshizuku-relay relay/
+docker run -d --name autoshizuku-relay --restart unless-stopped \
+  -p 8765:8765 -e RELAY_TOKEN='你的中继密钥' autoshizuku-relay
+```
+
+**手机端**：MCP 页 → 「云端中继」卡片 → 填服务器地址（如 `http://1.2.3.4:8765`）和中继密钥 → 「保存并连接中继」。启动 MCP 服务后自动连接，卡片会显示连接状态。
+
+**客户端**：把 URL 换成 `http://服务器IP:8765/mcp`，**令牌仍然用手机上显示的访问令牌**（服务器只做转发，鉴权在手机端完成）。多台手机可各配不同「设备 ID」，用 `http://服务器IP:8765/d/<设备ID>/mcp` 分别访问。
+
+安全提示：公网暴露意味着任何拿到令牌的人都能操控手机——务必使用长随机令牌；生产环境建议在服务器上加 HTTPS（nginx/caddy 反代 + 域名）。
+
 ## 6. 手动验证（curl）
 
 ```bash

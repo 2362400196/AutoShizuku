@@ -17,9 +17,11 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Toast;
 
+import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 
 import com.shizuku.toolbox.R;
+import com.shizuku.toolbox.mcp.CloudRelayClient;
 import com.shizuku.toolbox.mcp.McpConfig;
 import com.shizuku.toolbox.mcp.McpServer;
 import com.shizuku.toolbox.ui.MainActivity;
@@ -38,11 +40,17 @@ public class McpServerService extends Service {
     private static volatile boolean running;
     private static volatile boolean keepAliveActive;
     private static volatile String lastError;
+    @Nullable
+    private static McpServerService instance;
 
     private McpServer server;
     private String url;
     private View keepAliveView;
     private WindowManager keepAliveWm;
+
+    @Nullable
+    private CloudRelayClient relayClient;
+    private static volatile String relayDetail = "未启用";
 
     public static boolean isRunning() {
         return running;
@@ -55,6 +63,15 @@ public class McpServerService extends Service {
 
     public static String getLastError() {
         return lastError;
+    }
+
+    public static boolean isRelayConnected() {
+        CloudRelayClient c = instance == null ? null : instance.relayClient;
+        return c != null && c.isConnected();
+    }
+
+    public static String getRelayDetail() {
+        return relayDetail;
     }
 
     public static void start(Context context) {
@@ -75,6 +92,7 @@ public class McpServerService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         createNotificationChannel();
     }
 
@@ -107,6 +125,7 @@ public class McpServerService extends Service {
             running = true;
             addKeepAliveOverlay();
             startForegroundSafely("MCP 服务运行中", url);
+            startRelayIfEnabled();
             Log.i(TAG, "MCP server started: " + url);
             return true;
         } catch (Throwable t) {
@@ -121,6 +140,7 @@ public class McpServerService extends Service {
 
     private void stopServer() {
         running = false;
+        stopRelay();
         removeKeepAliveOverlay();
         McpServer s = server;
         server = null;
@@ -176,8 +196,39 @@ public class McpServerService extends Service {
         }
     }
 
-    private void removeKeepAliveOverlay() {
-        keepAliveActive = false;
+    // ------------------------------------------------------------ 云端中继
+
+    private void startRelayIfEnabled() {
+        stopRelay();
+        if (!McpConfig.isRelayEnabled(this)) {
+            relayDetail = "未启用";
+            return;
+        }
+        String urlCfg = McpConfig.getRelayUrl(this);
+        if (urlCfg.isEmpty()) {
+            relayDetail = "未配置服务器地址";
+            return;
+        }
+        CloudRelayClient client = new CloudRelayClient(this);
+        client.setListener((state, detail) -> relayDetail = detail == null ? "" : detail);
+        relayClient = client;
+        client.start();
+        relayDetail = "连接中…";
+        Log.i(TAG, "cloud relay started: " + urlCfg);
+    }
+
+    private void stopRelay() {
+        CloudRelayClient c = relayClient;
+        relayClient = null;
+        if (c != null) {
+            try {
+                c.stop();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void removeKeepAliveOverlay() {        keepAliveActive = false;
         View v = keepAliveView;
         WindowManager wm = keepAliveWm;
         keepAliveView = null;
@@ -192,6 +243,7 @@ public class McpServerService extends Service {
 
     @Override
     public void onDestroy() {
+        instance = null;
         stopServer();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

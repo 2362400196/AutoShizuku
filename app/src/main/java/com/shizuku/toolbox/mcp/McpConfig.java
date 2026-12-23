@@ -22,6 +22,12 @@ public final class McpConfig {
     private static final String KEY_PORT = "port";
     private static final String KEY_TOKEN = "token";
 
+    // 云端中继
+    private static final String KEY_RELAY_ENABLED = "relay_enabled";
+    private static final String KEY_RELAY_URL = "relay_url";
+    private static final String KEY_RELAY_TOKEN = "relay_token";
+    private static final String KEY_DEVICE_ID = "relay_device_id";
+
     public static final int DEFAULT_PORT = 8765;
     public static final int MIN_PORT = 1024;
     public static final int MAX_PORT = 65535;
@@ -69,6 +75,45 @@ public final class McpConfig {
             sb.append(String.format(Locale.US, "%02x", b & 0xff));
         }
         return sb.toString();
+    }
+
+    // ------------------------------------------------------------ 云端中继
+
+    /** 云端中继是否启用 */
+    public static boolean isRelayEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_RELAY_ENABLED, false);
+    }
+
+    public static void setRelayEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply();
+    }
+
+    /** 中继服务器地址，如 http://64.90.1.52:8765 */
+    public static String getRelayUrl(Context context) {
+        return prefs(context).getString(KEY_RELAY_URL, "");
+    }
+
+    public static void setRelayUrl(Context context, String url) {
+        prefs(context).edit().putString(KEY_RELAY_URL, url == null ? "" : url.trim()).apply();
+    }
+
+    /** 中继注册密钥（与服务器 RELAY_TOKEN 一致） */
+    public static String getRelayToken(Context context) {
+        return prefs(context).getString(KEY_RELAY_TOKEN, "");
+    }
+
+    public static void setRelayToken(Context context, String token) {
+        prefs(context).edit().putString(KEY_RELAY_TOKEN, token == null ? "" : token.trim()).apply();
+    }
+
+    /** 本机在中继上的设备 ID（默认 default；多台手机可各自配置不同 ID） */
+    public static String getDeviceId(Context context) {
+        return prefs(context).getString(KEY_DEVICE_ID, "default");
+    }
+
+    public static void setDeviceId(Context context, String id) {
+        String v = id == null ? "" : id.trim();
+        prefs(context).edit().putString(KEY_DEVICE_ID, v.isEmpty() ? "default" : v).apply();
     }
 
     /**
