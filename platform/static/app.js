@@ -1,0 +1,624 @@
+/* AutoShizuku 平台前端逻辑 */
+"use strict";
+
+// ---------------------------------------------------------------- 基础
+
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+let ME = null;
+
+function toast(msg, err) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.toggle("err", !!err);
+  t.classList.remove("hidden");
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => t.classList.add("hidden"), 2600);
+}
+
+async function api(path, opts = {}) {
+  const conf = { headers: {}, credentials: "same-origin", ...opts };
+  if (conf.body && typeof conf.body === "object") {
+    conf.headers["Content-Type"] = "application/json";
+    conf.body = JSON.stringify(conf.body);
+  }
+  const resp = await fetch(path, conf);
+  let data = {};
+  try { data = await resp.json(); } catch (e) { /* empty */ }
+  if (resp.status === 401 && !path.startsWith("/api/login") && !path.startsWith("/api/me")) {
+    location.hash = "#/login";
+    throw new Error(data.error || "未登录");
+  }
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function fmtTs(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function soon(name) {
+  toast(`「${name}」即将上线，敬请期待`);
+}
+
+// ---------------------------------------------------------------- 登录
+
+let loginMode = "login";
+
+function renderLogin() {
+  $("#app-root").classList.add("hidden");
+  const root = $("#login-root");
+  root.classList.remove("hidden");
+  const isReg = loginMode === "register";
+  root.innerHTML = `
+    <div class="login-card">
+      <div class="login-logo">A</div>
+      <h1>${isReg ? "创建账号" : "登录平台"}</h1>
+      <div class="sub">手机自动化平台 · 重服务端 · 设备经云端中继接入</div>
+      <div class="login-err hidden" id="login-err"></div>
+      <div class="field"><label>用户名</label>
+        <input id="f-username" placeholder="2-32 位，字母 / 数字 / _ - @" autocomplete="username"></div>
+      <div class="field"><label>密码</label>
+        <input id="f-password" type="password" placeholder="至少 6 位" autocomplete="current-password"></div>
+      <button class="btn-primary" id="btn-submit">${isReg ? "注 册" : "登 录"}</button>
+      <div class="login-switch">${
+        isReg ? "已有账号？<a id='sw'>去登录</a>" : "还没有账号？<a id='sw'>注册一个</a>"
+      }</div>
+    </div>`;
+  $("#sw").onclick = () => { loginMode = isReg ? "login" : "register"; renderLogin(); };
+  const submit = async () => {
+    const errEl = $("#login-err");
+    errEl.classList.add("hidden");
+    const btn = $("#btn-submit");
+    btn.disabled = true;
+    try {
+      const data = await api(isReg ? "/api/register" : "/api/login", {
+        method: "POST",
+        body: { username: $("#f-username").value, password: $("#f-password").value },
+      });
+      ME = { username: data.username };
+      enterApp();
+      location.hash = "#/home";
+      toast(data.message || "成功");
+    } catch (e) {
+      errEl.textContent = e.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $("#btn-submit").onclick = submit;
+  root.querySelectorAll("input").forEach(i => i.addEventListener("keydown", e => {
+    if (e.key === "Enter") submit();
+  }));
+}
+
+// ---------------------------------------------------------------- 框架
+
+const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务" };
+
+function enterApp() {
+  $("#login-root").classList.add("hidden");
+  $("#app-root").classList.remove("hidden");
+  $("#uname").textContent = ME.username;
+  $("#avatar").textContent = (ME.username || "A")[0].toUpperCase();
+}
+
+function route() {
+  const hash = location.hash || "#/home";
+  const name = hash.replace("#/", "") || "home";
+  if (!ME) return;
+  const view = $("#view");
+  stopMonitor();
+  if (name === "login" || !PAGE_NAMES[name] && !["home", "workbench", "devices", "tasks"].includes(name)) {
+    location.hash = "#/home";
+    return;
+  }
+  $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.route === name));
+  $("#crumb-page").textContent = PAGE_NAMES[name] || name;
+  if (name === "home") renderHome(view);
+  else if (name === "workbench") renderWorkbench(view);
+  else if (name === "devices") renderDevices(view);
+  else if (name === "tasks") renderTasks(view);
+}
+
+// ---------------------------------------------------------------- 首页
+
+function renderHome(view) {
+  view.innerHTML = `
+    <div class="page-title">平台首页</div>
+    <div class="page-sub">录制 · 编排 · 回放，三步完成任意应用的手机自动化</div>
+    <div class="hero">
+      <div class="eyebrow">MOBILE AUTOMATION PLATFORM</div>
+      <h2>把重复操作交给流程</h2>
+      <p>操作手机或用手机录制，所有编排流程、编排自动执行。平台不绑定任何一款 App ——
+         购物、账单、四步三方等任务定位，用自动化完成。你的手机经云端中继接入，
+         平台负责用户、设备、任务调度与远程控制，手机端保持零改动。</p>
+      <div class="chips">
+        <span class="chip">实时监控</span><span class="chip">远程控制</span>
+        <span class="chip">高点节点</span><span class="chip">系统链接</span>
+        <span class="chip">定时任务</span><span class="chip">云端中继</span>
+      </div>
+    </div>
+    <div class="steps">
+      <div class="step-card" data-go="devices">
+        <div class="step-num">01</div>
+        <h3>接入设备</h3>
+        <p>手机开启云端中继后，在设备管理里绑定设备 ID 与 MCP 令牌，验证通过即可接入平台，支持多台设备管理。</p>
+        <span class="step-go">前往 →</span>
+      </div>
+      <div class="step-card" data-go="workbench">
+        <div class="step-num">02</div>
+        <h3>实时监控与控制</h3>
+        <p>远程连接手机：实时画面监控，点击画面即可远程操控，支持点击、滑动、返回、主页、打开应用与录制回放。</p>
+        <span class="step-go">前往 →</span>
+      </div>
+      <div class="step-card" data-go="tasks">
+        <div class="step-num">03</div>
+        <h3>定时任务</h3>
+        <p>把录制好的流程编排成定时任务：按间隔或每天定点自动执行，运行历史全程留痕，失败即时可见。</p>
+        <span class="step-go">前往 →</span>
+      </div>
+    </div>
+    <div class="caps-label">CAPABILITIES</div>
+    <div class="caps">
+      <div class="cap"><h4>工作台</h4><p>实时监控、远程控制、帧率调节与录制回放入口，一切核心能力尽在其中。</p></div>
+      <div class="cap"><h4>设备管理</h4><p>多设备接入与在线状态一目了然，设备离线、令牌失效即时提示。</p></div>
+      <div class="cap"><h4>定时任务</h4><p>按间隔或每天定点自动执行录制流程与动作序列，运行历史全程留痕。</p></div>
+      <div class="cap"><h4>智能判断</h4><p>结合 MCP 工具链（界面读取 / 取点 / 无障碍）可对接外部 AI，实现流程中的智能决策。</p></div>
+      <div class="cap"><h4>云端中继</h4><p>手机出站连接云端，无需公网 IP；平台与多台设备任意位置互联。</p></div>
+      <div class="cap"><h4>识别服务</h4><p>无障碍服务与 uiautomator 双通道界面读取，可查元素、可截图，为上层 AI 提供能力。</p></div>
+    </div>`;
+  $$(".step-card", view).forEach(card => {
+    card.onclick = () => { location.hash = "#/" + card.dataset.go; };
+  });
+}
+
+// ---------------------------------------------------------------- 设备管理
+
+async function renderDevices(view) {
+  view.innerHTML = `<div class="page-title">设备管理</div>
+    <div class="page-sub">绑定经云端中继接入的设备，验证通过后即可在平台使用</div>
+    <div class="panel"><h3>已绑定设备</h3><div id="dev-list"><div class="empty-tip">加载中…</div></div></div>
+    <div class="panel"><h3>绑定新设备</h3>
+      <div class="form-grid">
+        <div class="field"><label>中继设备（手机需开启云端中继）</label>
+          <select id="b-relay"><option>加载中…</option></select></div>
+        <div class="field"><label>备注名称（可选）</label>
+          <input id="b-name" placeholder="例如：Redmi 主力机"></div>
+        <div class="field full"><label>该设备的 MCP 令牌（App「MCP」页客户端配置里查看）</label>
+          <input id="b-token" placeholder="例如 9cb33c…"></div>
+        <div class="full"><button class="btn orange" id="b-bind">验证并绑定</button></div>
+      </div>
+    </div>`;
+  const load = async () => {
+    const list = $("#dev-list");
+    try {
+      const [mine, relay] = await Promise.all([
+        api("/api/devices"),
+        api("/api/relay/devices").catch(() => ({ devices: [], relay: false })),
+      ]);
+      const onlineMap = {};
+      (relay.devices || []).forEach(d => onlineMap[d.id] = d.online);
+      if (!mine.devices.length) {
+        list.innerHTML = `<div class="empty-tip">还没有绑定设备，先用下面的表单绑定一台</div>`;
+      } else {
+        list.innerHTML = `<table class="list"><thead><tr>
+            <th>名称</th><th>设备 ID</th><th>状态</th><th>操作</th></tr></thead><tbody>${
+          mine.devices.map(d => `<tr>
+            <td><b>${esc(d.name || d.deviceId)}</b></td><td>${esc(d.deviceId)}</td>
+            <td><span class="dot ${d.online ? "on" : "off"}"></span>${d.online ? "在线" : "离线"}</td>
+            <td><button class="btn small" data-info="${d.id}">设备信息</button>
+                <button class="btn small danger" data-un="${d.id}">解绑</button></td>
+          </tr>`).join("")}</tbody></table>`;
+        $$("button[data-un]", list).forEach(b => b.onclick = async () => {
+          if (!confirm("确定解绑该设备？")) return;
+          await api(`/api/devices/${b.dataset.un}`, { method: "DELETE" });
+          toast("已解绑"); load();
+        });
+        $$("button[data-info]", list).forEach(b => b.onclick = async () => {
+          try {
+            const r = await api(`/api/devices/${b.dataset.info}/info`);
+            showModal("设备信息", `<pre style="white-space:pre-wrap;font-size:12px;color:#555">${esc(r.info)}</pre>`);
+          } catch (e) { toast(e.message, true); }
+        });
+      }
+      // 绑定下拉
+      const sel = $("#b-relay");
+      const rdevs = relay.devices || [];
+      if (!rdevs.length) {
+        sel.innerHTML = `<option value="">（中继无设备 / 中继不可达）</option>`;
+      } else {
+        sel.innerHTML = rdevs.map(d =>
+          `<option value="${esc(d.id)}">${esc(d.id)} · ${d.online ? "在线" : "离线"}</option>`).join("");
+      }
+    } catch (e) {
+      list.innerHTML = `<div class="empty-tip">${esc(e.message)}</div>`;
+    }
+  };
+  $("#b-bind").onclick = async () => {
+    try {
+      const r = await api("/api/devices", {
+        method: "POST",
+        body: { deviceId: $("#b-relay").value, token: $("#b-token").value.trim(), name: $("#b-name").value.trim() },
+      });
+      toast(r.message || "绑定成功");
+      $("#b-token").value = ""; $("#b-name").value = "";
+      load();
+    } catch (e) { toast(e.message, true); }
+  };
+  await load();
+}
+
+// ---------------------------------------------------------------- 工作台 / 实时监控
+
+const MON = { timer: null, busy: false, fps: 2, device: null, lastTs: 0, cacheHits: 0, frames: 0 };
+
+function stopMonitor() {
+  if (MON.timer) { clearInterval(MON.timer); MON.timer = null; }
+  MON.busy = false;
+}
+
+async function renderWorkbench(view) {
+  let devices = [];
+  try { devices = (await api("/api/devices")).devices; } catch (e) { /* ignore */ }
+  const online = devices.filter(d => d.online);
+  view.innerHTML = `
+    <div class="wb-tabs">
+      <div class="wb-tab active"><div class="t">实时监控</div><div class="d">远程连接 · 实时操作</div></div>
+      <div class="wb-tab" id="tab-tasks"><div class="t">脚本编排</div><div class="d">定时任务 · 运行历史</div></div>
+      <div class="wb-tab" data-soon="取点工具"><div class="t">取点工具</div><div class="d">App 内点选 · 坐标工具</div></div>
+    </div>
+    <div class="wb-head">
+      <div>
+        <div class="page-title">实时监控</div>
+        <div class="page-sub">远程连接手机，实时操作画面：你的指令会生效（点击画面 = 点击手机）</div>
+      </div>
+      <div class="wb-actions">
+        <button class="btn orange" id="btn-mon">▶ 开始监控</button>
+        <button class="btn" id="btn-shot">截一帧</button>
+      </div>
+    </div>
+    <div class="ctrl-row">
+      <span class="lbl">设备</span>
+      <select id="w-dev">${devices.length ? devices.map(d =>
+        `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`
+      ).join("") : "<option value=''>（尚未绑定设备）</option>"}</select>
+      <button class="btn small" id="w-refresh">刷新</button>
+      <span class="lbl">帧率</span>
+      <span class="seg" id="w-fps">
+        ${[1, 2, 5, 10].map(f => `<button data-f="${f}" class="${f === MON.fps ? "active" : ""}">${f}</button>`).join("")}
+      </span>
+      <span class="lbl">画质</span>
+      <span class="seg" id="w-quality">
+        <button data-q="40" class="active">流畅</button><button data-q="60">标准</button><button data-q="85">高清</button>
+      </span>
+      <span class="lbl">远程控制</span>
+      <label class="switch"><input type="checkbox" id="w-ctrl" checked><span class="track"></span></label>
+    </div>
+    <div class="mirror-wrap" id="mirror">
+      <div class="side-keys" id="side-keys" style="display:none">
+        <button class="key-btn" data-key="back" title="返回">←</button>
+        <button class="key-btn" data-key="home" title="主页">⌂</button>
+        <button class="key-btn" data-key="recents" title="最近任务">☰</button>
+        <button class="key-btn" data-key="volume_up" title="音量加">＋</button>
+        <button class="key-btn" data-key="volume_down" title="音量减">－</button>
+      </div>
+      <div class="mirror-empty" id="mirror-empty">开始监控后，这里会显示手机实时画面<br>点击画面即可远程操作</div>
+      <img id="mirror-img" style="display:none">
+    </div>
+    <div class="mirror-status">
+      <span>状态 <b id="s-state">未连接</b></span>
+      <span>延迟 <b id="s-latency">—</b></span>
+      <span>分辨率 <b id="s-res">—</b></span>
+      <span>帧 <b id="s-frames">0</b></span>
+      <span id="s-extra"></span>
+    </div>`;
+
+  $("#tab-tasks").onclick = () => { location.hash = "#/tasks"; };
+  $$("[data-soon]", view).forEach(el => el.onclick = () => soon(el.dataset.soon));
+  $$("#w-fps button").forEach(b => b.onclick = () => {
+    MON.fps = +b.dataset.f;
+    $$("#w-fps button").forEach(x => x.classList.toggle("active", x === b));
+    if (MON.timer) { stopMonitor(); startMonitor(); }
+  });
+  let quality = 60;
+  $$("#w-quality button").forEach(b => b.onclick = () => {
+    quality = +b.dataset.q;
+    $$("#w-quality button").forEach(x => x.classList.toggle("active", x === b));
+  });
+  $("#w-refresh").onclick = () => renderWorkbench(view);
+  $("#btn-mon").onclick = () => {
+    const devId = $("#w-dev").value;
+    if (!devId) { toast("请先绑定设备", true); return; }
+    if (MON.timer) { stopMonitor(); setMonUi(false); } else { startMonitor(); setMonUi(true); }
+  };
+  $("#btn-shot").onclick = async () => {
+    const devId = $("#w-dev").value;
+    if (!devId) { toast("请先绑定设备", true); return; }
+    await grabFrame(devId, quality, true);
+  };
+  $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
+
+  const img = $("#mirror-img");
+  const wrap = $("#mirror");
+  // 点击 = tap；拖动 = swipe
+  let drag = null;
+  img.addEventListener("pointerdown", e => {
+    if (!$("#w-ctrl").checked) return;
+    drag = { x: e.clientX, y: e.clientY, t: Date.now() };
+  });
+  img.addEventListener("pointerup", async e => {
+    if (!drag || !$("#w-ctrl").checked) { drag = null; return; }
+    const pressMs = Date.now() - drag.t;
+    const p1 = imgToScreen(drag.x, drag.y, img);
+    const p2 = imgToScreen(e.clientX, e.clientY, img);
+    drag = null;
+    if (!p1) return;
+    const devId = $("#w-dev").value;
+    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    try {
+      if (dist < 15 && pressMs < 600) {
+        await control(devId, "tap", { x: p1.x, y: p1.y });
+        toast(`已点击 (${p1.x}, ${p1.y})`);
+      } else if (dist >= 15) {
+        await control(devId, "swipe", { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: 400 });
+        toast(`已滑动 (${p1.x},${p1.y}) → (${p2.x},${p2.y})`);
+      }
+      grabFrame(devId, quality);
+    } catch (err) { toast(err.message, true); }
+  });
+
+  function setMonUi(on) {
+    $("#btn-mon").textContent = on ? "■ 停止监控" : "▶ 开始监控";
+    $("#s-state").textContent = on ? "监控中" : "未连接";
+    $("#side-keys").style.display = on ? "flex" : "none";
+  }
+  function startMonitor() {
+    const devId = $("#w-dev").value;
+    if (!devId) return;
+    MON.device = devId;
+    MON.frames = 0; MON.cacheHits = 0;
+    const period = Math.max(250, Math.round(1000 / MON.fps));
+    const tick = async () => {
+      if (MON.busy || $("#w-dev").value !== MON.device) return;
+      MON.busy = true;
+      try { await grabFrame(MON.device, quality); } catch (e) { /* silent */ } finally { MON.busy = false; }
+    };
+    MON.timer = setInterval(tick, period);
+    tick();
+  }
+  async function grabFrame(devId, q, alert) {
+    const t0 = performance.now();
+    try {
+      const resp = await fetch(`/api/devices/${devId}/screen?q=${q}&w=480`, { credentials: "same-origin" });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const latency = Math.round(performance.now() - t0);
+      $("#s-latency").textContent = latency + " ms";
+      if (resp.headers.get("X-Frame-Cache") === "1") MON.cacheHits++;
+      MON.frames++;
+      $("#s-frames").textContent = `${MON.frames}（缓存 ${MON.cacheHits}）`;
+      const old = img.src;
+      img.src = URL.createObjectURL(blob);
+      img.style.display = "block";
+      $("#mirror-empty").style.display = "none";
+      if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+      img.onload = () => {
+        $("#s-res").textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
+      };
+      $("#s-state").textContent = "监控中";
+      $("#s-extra").textContent = "";
+    } catch (e) {
+      $("#s-state").textContent = "连接失败";
+      $("#s-extra").textContent = e.message;
+      if (alert) toast(e.message, true);
+    }
+  }
+  function imgToScreen(cx, cy, el) {
+    const r = el.getBoundingClientRect();
+    if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
+    const x = Math.round((cx - r.left) / r.width * el.naturalWidth);
+    const y = Math.round((cy - r.top) / r.height * el.naturalHeight);
+    return { x, y };
+  }
+}
+
+async function control(devRowId, tool, args) {
+  const r = await api(`/api/devices/${devRowId}/control`, { method: "POST", body: { tool, args } });
+  if (r.image) { /* 部分工具回传截图，暂不展示 */ }
+  return r;
+}
+
+async function sendKey(devRowId, key) {
+  if (!devRowId) { toast("请先绑定设备", true); return; }
+  try {
+    await control(devRowId, "key", { key });
+    toast(`已发送 ${key}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- 定时任务
+
+async function renderTasks(view) {
+  view.innerHTML = `
+    <div class="page-title">定时任务</div>
+    <div class="page-sub">把录制回放或动作序列编排成定时任务，平台自动执行并留痕</div>
+    <div class="panel"><h3>新建任务</h3>
+      <div class="form-grid">
+        <div class="field"><label>任务名称</label><input id="t-name" placeholder="例如：每日签到"></div>
+        <div class="field"><label>执行设备</label><select id="t-dev"><option>加载中…</option></select></div>
+        <div class="field"><label>任务类型</label>
+          <select id="t-kind">
+            <option value="recording">录制回放（执行手机上已保存的录制）</option>
+            <option value="actions">动作序列（JSON 步骤）</option>
+          </select></div>
+        <div class="field"><label>调度</label>
+          <div style="display:flex;gap:8px">
+            <select id="t-sch-type" style="flex:1">
+              <option value="every">每隔 N 分钟</option>
+              <option value="daily">每天定点</option>
+            </select>
+            <input id="t-sch-val" style="flex:1" placeholder="间隔分钟 / 08:30">
+          </div></div>
+        <div class="field full"><label id="t-payload-label">录制名称（手机「录制回放」里保存的名字）</label>
+          <input id="t-payload" placeholder="例如 1111"></div>
+      </div>
+      <button class="btn orange" id="t-create">创建任务</button>
+    </div>
+    <div class="panel"><h3>任务列表</h3><div id="task-list"><div class="empty-tip">加载中…</div></div></div>`;
+
+  const payloadLabel = () => {
+    $("#t-payload-label").textContent = $("#t-kind").value === "recording"
+      ? "录制名称（手机「录制回放」里保存的名字）"
+      : "动作序列 JSON（例如 [{\"type\":\"key\",\"key\":\"back\"}]）";
+    $("#t-payload").placeholder = $("#t-kind").value === "recording" ? "例如 1111"
+      : '[{"type":"tap","x":540,"y":1200},{"type":"wait","ms":1000}]';
+  };
+  $("#t-kind").onchange = payloadLabel;
+  payloadLabel();
+
+  const loadDevices = async () => {
+    try {
+      const devices = (await api("/api/devices")).devices;
+      $("#t-dev").innerHTML = devices.length
+        ? devices.map(d => `<option value="${d.id}">${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("")
+        : "<option value=''>（尚未绑定设备）</option>";
+    } catch (e) { /* ignore */ }
+  };
+
+  const load = async () => {
+    const box = $("#task-list");
+    try {
+      const tasks = (await api("/api/tasks")).tasks;
+      if (!tasks.length) { box.innerHTML = `<div class="empty-tip">还没有任务，先在上面创建一个</div>`; return; }
+      box.innerHTML = `<table class="list"><thead><tr>
+        <th>任务</th><th>设备</th><th>类型</th><th>调度</th><th>上次 / 下次</th><th>状态</th><th>操作</th>
+      </tr></thead><tbody>${tasks.map(t => {
+        const sch = t.schedule.startsWith("every:")
+          ? `每隔 ${t.schedule.slice(6)} 分钟`
+          : `每天 ${t.schedule.slice(6)}`;
+        return `<tr>
+          <td><b>${esc(t.name)}</b></td>
+          <td>${esc(t.deviceName || t.deviceId)}</td>
+          <td>${t.kind === "recording" ? "录制回放" : "动作序列"}</td>
+          <td>${sch}</td>
+          <td>${fmtTs(t.lastRun)}<br><span style="color:var(--muted);font-size:11px">下次 ${fmtTs(t.nextRun)}</span></td>
+          <td><label class="switch"><input type="checkbox" data-en="${t.id}" ${t.enabled ? "checked" : ""}><span class="track"></span></label></td>
+          <td>
+            <button class="btn small orange" data-run="${t.id}">立即运行</button>
+            <button class="btn small" data-his="${t.id}">运行记录</button>
+            <button class="btn small danger" data-del="${t.id}">删除</button>
+          </td>
+        </tr>`;
+      }).join("")}</tbody></table>`;
+      $$("input[data-en]", box).forEach(el => el.onchange = async () => {
+        await api(`/api/tasks/${el.dataset.en}`, { method: "PATCH", body: { enabled: el.checked } });
+        toast(el.checked ? "任务已启用" : "任务已停用");
+        load();
+      });
+      $$("button[data-del]", box).forEach(b => b.onclick = async () => {
+        if (!confirm("确定删除该任务？")) return;
+        await api(`/api/tasks/${b.dataset.del}`, { method: "DELETE" });
+        toast("已删除"); load();
+      });
+      $$("button[data-run]", box).forEach(b => b.onclick = async () => {
+        b.disabled = true; b.textContent = "执行中…";
+        try {
+          const r = await api(`/api/tasks/${b.dataset.run}/run`, { method: "POST" });
+          toast(r.success ? "执行成功" : `执行失败：${r.detail?.slice(0, 80)}`, !r.success);
+        } catch (e) { toast(e.message, true); }
+        b.disabled = false; b.textContent = "立即运行";
+        load();
+      });
+      $$("button[data-his]", box).forEach(b => b.onclick = async () => {
+        const r = await api(`/api/tasks/${b.dataset.his}/runs`);
+        showModal("运行记录（最近 30 次）", r.runs.length ? `<table class="list">
+          <thead><tr><th>开始</th><th>结束</th><th>状态</th><th>详情</th></tr></thead><tbody>${
+          r.runs.map(run => `<tr>
+            <td>${fmtTs(run.started)}</td><td>${fmtTs(run.finished)}</td>
+            <td><span class="badge ${run.status === "ok" ? "ok" : run.status === "failed" ? "fail" : "gray"}">${run.status}</span></td>
+            <td style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(run.detail || "")}">${esc(run.detail || "—")}</td>
+          </tr>`).join("")}</tbody></table>` : `<div class="empty-tip">还没有运行记录</div>`);
+      });
+    } catch (e) {
+      box.innerHTML = `<div class="empty-tip">${esc(e.message)}</div>`;
+    }
+  };
+
+  $("#t-create").onclick = async () => {
+    const type = $("#t-sch-type").value;
+    const val = $("#t-sch-val").value.trim();
+    const schedule = type === "every" ? `every:${parseInt(val, 10)}` : `daily:${val}`;
+    let payload = $("#t-payload").value.trim();
+    if ($("#t-kind").value === "actions") {
+      try { payload = JSON.stringify(JSON.parse(payload)); } catch (e) { toast("动作序列不是合法 JSON", true); return; }
+    }
+    try {
+      const r = await api("/api/tasks", {
+        method: "POST",
+        body: { name: $("#t-name").value.trim(), kind: $("#t-kind").value,
+                schedule, deviceId: +$("#t-dev").value, payload },
+      });
+      toast(r.message || "创建成功");
+      $("#t-name").value = ""; $("#t-payload").value = "";
+      load();
+    } catch (e) { toast(e.message, true); }
+  };
+
+  await loadDevices();
+  await load();
+}
+
+// ---------------------------------------------------------------- 弹窗
+
+function showModal(title, html) {
+  $("#modal-box").innerHTML = `<h3>${esc(title)}</h3>${html}
+    <div style="text-align:right;margin-top:16px"><button class="btn" id="m-close">关闭</button></div>`;
+  $("#modal").classList.remove("hidden");
+  $("#m-close").onclick = closeModal;
+  $("#modal").onclick = e => { if (e.target === $("#modal")) closeModal(); };
+}
+function closeModal() { $("#modal").classList.add("hidden"); }
+
+// ---------------------------------------------------------------- 启动
+
+window.addEventListener("hashchange", route);
+$$(".nav-item").forEach(el => {
+  el.onclick = () => {
+    if (el.dataset.soon) { soon(el.dataset.soon); return; }
+    location.hash = "#/" + el.dataset.route;
+  };
+});
+$("#btn-logout").onclick = async () => {
+  await api("/api/logout", { method: "POST" });
+  ME = null;
+  location.hash = "#/login";
+  renderLogin();
+};
+
+(async function boot() {
+  if (location.hash.startsWith("#/login")) { renderLogin(); return; }
+  try {
+    const me = await api("/api/me");
+    ME = me;
+    enterApp();
+    route();
+  } catch (e) {
+    renderLogin();
+  }
+})();
