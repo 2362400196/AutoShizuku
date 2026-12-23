@@ -347,6 +347,7 @@ async function renderWorkbench(view) {
   $("#btn-shot").onclick = async () => {
     const devId = $("#w-dev").value;
     if (!devId) { toast("请先绑定设备", true); return; }
+    if (MON.streamOn) { toast("实时流已开启，画面即为实时帧"); return; }
     await grabFrame(devId, true);
   };
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
@@ -389,74 +390,108 @@ async function renderWorkbench(view) {
     const devId = $("#w-dev").value;
     if (!devId) return;
     MON.device = devId;
-    MON.frames = 0; MON.cacheHits = 0;
+    MON.frames = 0; MON.lastSig = ""; MON.probe = 0;
+    MON.liveMode = true; MON.streamOn = false;
+    // 统计采样（fps/分辨率）每秒一次
+    MON.stats = setInterval(sampleStats, 1000);
+    // 先探测一次设备是否在推流，在推流则直接挂 MJPEG 常驻流（无逐帧往返）
+    fetch(`/api/devices/${devId}/live`, { credentials: "same-origin" })
+      .then(r => {
+        if (r.ok && MON.device === devId) {
+          startStream(devId);
+        } else {
+          degrade(devId, "设备未开启实时流，开启后 5 秒内自动恢复");
+        }
+      })
+      .catch(() => degrade(devId, "连接失败"));
+  }
+  function startStream(devId) {
+    MON.streamOn = true;
     MON.liveMode = true;
-    MON.timer = setInterval(tick, 1000 / MON.fps);
-    tick();
+    img.onerror = () => { if (MON.streamOn && MON.device === devId) degrade(devId, "实时流断开"); };
+    img.style.display = "block";
+    $("#mirror-empty").style.display = "none";
+    img.src = `/api/devices/${devId}/stream?t=${Date.now()}`;
+    $("#s-extra").textContent = "";
+    $("#s-latency").textContent = "流式";
   }
+  function degrade(devId, hint) {
+    MON.streamOn = false;
+    MON.liveMode = false;
+    img.onerror = null;
+    img.removeAttribute("src");
+    clearInterval(MON.timer);
+    MON.timer = setInterval(tick, 500);
+    $("#s-state").textContent = "截图模式（2fps）";
+    $("#s-extra").textContent = hint || "设备未开启实时流";
+  }
+  function stopMonitor() {
+    clearInterval(MON.timer); clearInterval(MON.stats);
+    MON.timer = null; MON.stats = null;
+    if (MON.streamOn) { MON.streamOn = false; img.onerror = null; img.removeAttribute("src"); }
+    MON.device = null;
+  }
+  // 降级轮询模式：每 10 次（约 5 秒）探测实时流是否恢复
   async function tick() {
-    if (MON.busy || $("#w-dev").value !== MON.device) return;
+    if (MON.busy || MON.streamOn || !MON.device || $("#w-dev").value !== MON.device) return;
     MON.busy = true;
-    // 降级模式下每 10 次（约 5 秒）尝试探测一次实时流，设备开启推流后自动恢复
-    if (!MON.liveMode && (++MON.probe % 10 === 0)) {
-      MON.busy = false;
-      MON.liveMode = true;
-      try { await grabFrame(MON.device); } catch (e) { /* silent */ }
-      if (MON.liveMode) {
-        clearInterval(MON.timer);
-        MON.timer = setInterval(tick, 1000 / MON.fps);
-        $("#s-extra").textContent = "";
-        toast("检测到实时流，已恢复 " + MON.fps + "fps 实时模式");
-      }
-      return;
+    if (++MON.probe % 10 === 0) {
+      try {
+        const r = await fetch(`/api/devices/${MON.device}/live`, { credentials: "same-origin" });
+        if (r.ok) {
+          MON.busy = false;
+          clearInterval(MON.timer);
+          MON.timer = null;
+          startStream(MON.device);
+          toast("检测到实时流，已恢复实时模式");
+          return;
+        }
+      } catch (e) { /* silent */ }
     }
-    try { await grabFrame(MON.device); } catch (e) { /* silent */ } finally { MON.busy = false; }
+    try { await grabFrame(MON.device); } catch (e) { /* silent */ }
+    finally { MON.busy = false; }
   }
+  // 单帧抓取：仅降级模式使用；流模式下由 MJPEG 自动更新
   async function grabFrame(devId, alert) {
+    if (MON.streamOn) return;
     const t0 = performance.now();
-    let url = `/api/devices/${devId}/live`;
-    if (!MON.liveMode) {
-      const q = quality;
-      url = `/api/devices/${devId}/screen?q=${q}&w=720`;
-    }
+    const url = `/api/devices/${devId}/screen?q=${quality}&w=720`;
     try {
       const resp = await fetch(url, { credentials: "same-origin" });
       if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
-        // 设备未推流 → 自动降级为截图轮询（约 2fps），并提示升级 App
-        if (MON.liveMode && data.error === "no-frame") {
-          MON.liveMode = false;
-          clearInterval(MON.timer);
-          MON.timer = setInterval(tick, 500);
-          $("#s-state").textContent = "截图模式（2fps）";
-          $("#s-extra").textContent = data.hint || "设备未开启实时流";
-          toast(data.hint || "设备未开启实时流，已降级为低帧率截图模式", true);
-          return;
-        }
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
-      const latency = Math.round(performance.now() - t0);
-      $("#s-latency").textContent = latency + " ms";
-      if (resp.headers.get("X-Frame-Cache") === "1") MON.cacheHits++;
+      $("#s-latency").textContent = Math.round(performance.now() - t0) + " ms";
       MON.frames++;
-      $("#s-frames").textContent = `${MON.frames}（缓存 ${MON.cacheHits}）`;
       const old = img.src;
       img.src = URL.createObjectURL(blob);
       img.style.display = "block";
       $("#mirror-empty").style.display = "none";
       if (old.startsWith("blob:")) URL.revokeObjectURL(old);
-      img.onload = () => {
-        $("#s-res").textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
-      };
-      $("#s-state").textContent = MON.liveMode
-        ? `实时流 ${MON.fps}fps` : "截图模式（2fps）";
-      if (MON.liveMode) $("#s-extra").textContent = "";
     } catch (e) {
       $("#s-state").textContent = "连接失败";
       $("#s-extra").textContent = e.message;
       if (alert) toast(e.message, true);
     }
+  }
+  // 统计采样：16x16 签名比对估算帧率
+  const sigCanvas = document.createElement("canvas");
+  sigCanvas.width = 16; sigCanvas.height = 16;
+  const sigCtx = sigCanvas.getContext("2d");
+  function sampleStats() {
+    if (!MON.device) return;
+    try {
+      if (img.naturalWidth > 0) {
+        sigCtx.drawImage(img, 0, 0, 16, 16);
+        const sig = sigCanvas.toDataURL();
+        if (sig !== MON.lastSig) { MON.frames++; MON.lastSig = sig; }
+        $("#s-res").textContent = `${img.naturalWidth} × ${img.naturalHeight}`;
+      }
+    } catch (e) { /* 图片未就绪 */ }
+    $("#s-frames").textContent = MON.frames;
+    $("#s-state").textContent = MON.streamOn ? "实时流（MJPEG）" : "截图模式（2fps）";
   }
   function imgToScreen(cx, cy, el) {
     const r = el.getBoundingClientRect();

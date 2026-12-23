@@ -517,6 +517,42 @@ async def api_device_live(request: web.Request):
     out.headers["X-Frame-H"] = resp.headers.get("X-Frame-H", "0")
     return out
 
+async def api_device_stream(request: web.Request):
+    """MJPEG 常驻流：一条连接内连续推帧，消除浏览器逐帧请求的往返延迟。"""
+    user = require_user(request)
+    dev = _owned_device(user, int(request.match_info["row_id"]))
+    resp = web.StreamResponse()
+    resp.content_type = "multipart/x-mixed-replace; boundary=frame"
+    await resp.prepare(request)
+    last_ts = 0
+    client = request.app["client"]
+    try:
+        while True:
+            try:
+                async with client.get(
+                        f"{RELAY_URL}/frame/{dev['device_id']}",
+                        headers={"X-Admin-Token": RELAY_TOKEN},
+                        timeout=ClientTimeout(total=5)) as r:
+                    if r.status != 200:
+                        # 未推流/离线：节流等待，保持连接等手机恢复
+                        await asyncio.sleep(1.0)
+                        continue
+                    ts = r.headers.get("X-Frame-Ts", "0")
+                    raw = await r.read()
+            except Exception:
+                await asyncio.sleep(1.0)
+                continue
+            if ts != last_ts and raw:
+                last_ts = ts
+                await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                 b"Content-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw + b"\r\n")
+            else:
+                await asyncio.sleep(0.01)
+    except (ConnectionResetError, asyncio.CancelledError, RuntimeError):
+        pass  # 浏览器断开/停止监控
+    return resp
+
+
 async def api_device_control(request: web.Request):
     """统一控制端点：body = {tool, args}，仅放行白名单工具。"""
     user = require_user(request)
@@ -689,6 +725,7 @@ def build_app() -> web.Application:
     app.router.add_get("/api/devices/{row_id}/info", api_device_info)
     app.router.add_get("/api/devices/{row_id}/screen", api_device_screen)
     app.router.add_get("/api/devices/{row_id}/live", api_device_live)
+    app.router.add_get("/api/devices/{row_id}/stream", api_device_stream)
     app.router.add_post("/api/devices/{row_id}/control", api_device_control)
     # 任务
     app.router.add_get("/api/tasks", api_tasks)

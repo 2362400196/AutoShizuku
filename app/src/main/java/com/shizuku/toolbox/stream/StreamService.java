@@ -22,7 +22,7 @@ import android.os.SystemClock;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
-import android.view.WindowManager;
+import android.view.Display;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -66,8 +66,8 @@ public class StreamService extends Service {
     private ImageReader imageReader;
     private HandlerThread captureThread;
     private Handler captureHandler;
-    private int screenW;
-    private int streamH;
+    private int curSrcW;
+    private int curSrcH;
     private long lastPushAt;
     private static final java.util.concurrent.atomic.AtomicLong framesPushed =
             new java.util.concurrent.atomic.AtomicLong();
@@ -146,18 +146,87 @@ public class StreamService extends Service {
     }
 
     private void startCapturing() {
-        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        DisplayMetrics dm = new DisplayMetrics();
-        wm.getDefaultDisplay().getRealMetrics(dm);
-        screenW = dm.widthPixels;
-        streamH = Math.round(screenW <= 0 ? dm.heightPixels
-                : (float) dm.heightPixels * STREAM_WIDTH / screenW);
-
         captureThread = new HandlerThread("live-stream");
         captureThread.start();
         captureHandler = new Handler(captureThread.getLooper());
 
-        imageReader = ImageReader.newInstance(STREAM_WIDTH, streamH, PixelFormat.RGBA_8888, 2);
+        DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        // 监听旋转/分辨率变化：重建虚拟屏，使镜像画面始终铺满真实屏幕方向
+        dpm.registerDisplayListener(new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) { }
+
+            @Override
+            public void onDisplayRemoved(int displayId) { }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY || projection == null) {
+                    return;
+                }
+                Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d == null) {
+                    return;
+                }
+                android.graphics.Point p = new android.graphics.Point();
+                d.getRealSize(p);
+                if (p.x > 0 && p.y > 0 && (p.x != curSrcW || p.y != curSrcH)) {
+                    DisplayMetrics dmx = new DisplayMetrics();
+                    d.getRealMetrics(dmx);
+                    rebuildStream(p.x, p.y, dmx.densityDpi);
+                }
+            }
+        }, captureHandler);
+
+        Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+        android.graphics.Point p = new android.graphics.Point();
+        d.getRealSize(p);
+        DisplayMetrics dm = new DisplayMetrics();
+        d.getRealMetrics(dm);
+        rebuildStream(p.x, p.y, dm.densityDpi);
+
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                // 用户从系统通知/状态栏停止投屏
+                mainSafe(() -> {
+                    releaseAll();
+                    stopSelf();
+                });
+            }
+        }, captureHandler);
+    }
+
+    /** 按「短边 = STREAM_WIDTH」缩放创建抓屏链路（在 captureHandler 线程执行） */
+    private void rebuildStream(int srcW, int srcH, int dpi) {
+        if (projection == null) {
+            return;
+        }
+        try {
+            if (virtualDisplay != null) {
+                virtualDisplay.release();
+                virtualDisplay = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (imageReader != null) {
+                imageReader.close();
+                imageReader = null;
+            }
+        } catch (Throwable ignored) {
+        }
+        curSrcW = srcW;
+        curSrcH = srcH;
+        int sw, sh;
+        if (srcW <= srcH) {
+            sw = STREAM_WIDTH;
+            sh = Math.round((float) srcH * STREAM_WIDTH / srcW);
+        } else {
+            sh = STREAM_WIDTH;
+            sw = Math.round((float) srcW * STREAM_WIDTH / srcH);
+        }
+        imageReader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2);
         imageReader.setOnImageAvailableListener(reader -> {
             // 帧率节流：跳过间隔内的帧，避免 ImageReader 堆积
             long now = SystemClock.uptimeMillis();
@@ -177,21 +246,10 @@ public class StreamService extends Service {
         }, captureHandler);
 
         virtualDisplay = projection.createVirtualDisplay("autoshizuku-live",
-                STREAM_WIDTH, streamH, dm.densityDpi,
+                sw, sh, dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.getSurface(), null, captureHandler);
-
-        projection.registerCallback(new MediaProjection.Callback() {
-            @Override
-            public void onStop() {
-                // 用户从系统通知/状态栏停止投屏
-                mainSafe(() -> {
-                    releaseAll();
-                    stopSelf();
-                });
-            }
-        }, captureHandler);
-        Log.i(TAG, "live stream started " + STREAM_WIDTH + "x" + streamH);
+        Log.i(TAG, "live stream surface " + sw + "x" + sh + " (screen " + srcW + "x" + srcH + ")");
     }
 
     /** 抓取一帧并推送到中继（在 captureHandler 线程执行） */
