@@ -1119,7 +1119,7 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         if t == "screenshot":
             shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
                                          quality=90, max_width=1080)
-            sdir = os.path.join(DATA_DIR, "screenshots", str(dev.get("user_id")), str(dev.get("device_id")))
+            sdir = os.path.join(DATA_DIR, "screenshots", str(dev["user_id"]), str(dev["device_id"]))
             os.makedirs(sdir, exist_ok=True)
             fname = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg"
             fpath = os.path.join(sdir, fname)
