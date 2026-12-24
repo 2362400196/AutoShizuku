@@ -261,27 +261,27 @@ async function renderPoints(view) {
 
   $("#p-add-point").onclick = async () => {
     if (!PTS.img.src) { toast("请先获取截图", true); return; }
-    const name = prompt("输入点位名称（如：发布按钮、确认）");
+    const name = (await uiPrompt("输入点位名称（如：发布按钮、确认）"));
     if (!name || !name.trim()) return;
     const n = name.trim();
     if (PTS.points[n] !== undefined) {
-      if (!confirm(`点位「${n}」已存在，覆盖重取？`)) return;
+      if (!(await uiConfirm(`点位「${n}」已存在，覆盖重取？`))) return;
       PTS.pending = { kind: "repick", name: n };
     } else PTS.pending = { kind: "point", name: n };
     setPtsHint(`取点中：「${n}」— 点击截图上的目标位置`);
   };
   $("#p-add-area").onclick = async () => {
     if (!PTS.img.src) { toast("请先获取截图", true); return; }
-    const name = prompt("输入区域名称（如：评论区、资源栏）");
+    const name = (await uiPrompt("输入区域名称（如：评论区、资源栏）"));
     if (!name || !name.trim()) return;
     const n = name.trim();
-    if (PTS.areas[n] !== undefined && !confirm(`区域「${n}」已存在，覆盖重取？`)) return;
+    if (PTS.areas[n] !== undefined && !(await uiConfirm(`区域「${n}」已存在，覆盖重取？`))) return;
     PTS.pending = { kind: "area", name: n };
     PTS.clicks = [];
     setPtsHint(`框选中：「${n}」— 第 1 次点击左上角，第 2 次点击右下角`);
   };
   $("#p-add-folder").onclick = async () => {
-    const name = prompt("输入分组名称（如：首页按钮、我的页面）");
+    const name = (await uiPrompt("输入分组名称（如：首页按钮、我的页面）"));
     if (!name || !name.trim()) return;
     const n = name.trim();
     if (!PTS.folders.includes(n)) PTS.folders.push(n);
@@ -460,13 +460,13 @@ function renderPtsList() {
     setPtsHint(`重取「${b.dataset.repick}」— 点击截图上的新位置`);
   });
   $$("#p-list [data-del]").forEach(b => b.onclick = async () => {
-    if (!confirm(`删除点位「${b.dataset.del}」？引用它的流程节点将读不到它`)) return;
+    if (!(await uiConfirm(`删除点位「${b.dataset.del}」？引用它的流程节点将读不到它`))) return;
     delete PTS.points[b.dataset.del];
     await savePtsData(); renderPtsList(); drawPtsOverlay();
   });
   $$("#p-list [data-delfolder]").forEach(b => b.onclick = async () => {
     const f = b.dataset.delfolder;
-    if (!confirm(`删除分组「${f}」？（组内点位自动归入未分类）`)) return;
+    if (!(await uiConfirm(`删除分组「${f}」？（组内点位自动归入未分类）`))) return;
     PTS.folders = PTS.folders.filter(x => x !== f);
     for (const p of Object.values(PTS.points)) if (p.folder === f) delete p.folder;
     await savePtsData(); reloadPtsData().then(() => { renderPtsList(); drawPtsOverlay(); });
@@ -477,7 +477,7 @@ function renderPtsList() {
     setPtsHint(`重取区域「${b.dataset.rearea}」— 两次点击框选`);
   });
   $$("#p-areas [data-delarea]").forEach(b => b.onclick = async () => {
-    if (!confirm(`删除区域「${b.dataset.delarea}」？`)) return;
+    if (!(await uiConfirm(`删除区域「${b.dataset.delarea}」？`))) return;
     delete PTS.areas[b.dataset.delarea];
     await savePtsData(); renderPtsList(); drawPtsOverlay();
   });
@@ -559,7 +559,7 @@ async function renderFlows(view) {
     <div id="fl-modal-mask" class="modal-mask hidden"><div class="modal fl-modal" id="fl-modal"></div></div>`;
 
   $("#fl-new").onclick = async () => {
-    const name = prompt("流程名称：");
+    const name = (await uiPrompt("流程名称："));
     if (!name || !name.trim()) return;
     try {
       const r = await api("/api/flows", { method: "POST",
@@ -595,7 +595,7 @@ async function loadFlowList() {
     openFlowById(+el.dataset.id);
   });
   $$("#fl-items [data-del]").forEach(b => b.onclick = async () => {
-    if (!confirm("删除该流程？")) return;
+    if (!(await uiConfirm("删除该流程？"))) return;
     await api(`/api/flows/${b.dataset.del}`, { method: "DELETE" });
     if (FL.curId === +b.dataset.del) { FL.curId = null; FL.nodes = []; FL.edges = []; renderEditorEmpty(); }
     await loadFlowList();
@@ -1098,7 +1098,7 @@ function applyAiOps(ops) {
 async function saveSelectionAsTool() {
   const selected = FL.nodes.filter(n => FL.sel.has(n.id) && n.nodeType !== "start");
   if (!selected.length) { toast("先按住 Shift 点选要保存的节点（开始节点除外）", true); return; }
-  const name = prompt("给这个工具起个名字（供画布随时调用）：");
+  const name = (await uiPrompt("给这个工具起个名字（供画布随时调用）："));
   if (!name || !name.trim()) return;
   const idSet = new Set(selected.map(n => n.id));
   const innerEdges = FL.edges.filter(e => idSet.has(e.source) && idSet.has(e.target));
@@ -1215,13 +1215,13 @@ async function openToolLibrary() {
     if (t) { insertToolFragment(t.fragment, t.name); closeFlModal(); }
   });
   $$("#tpl-list [data-rename]").forEach(b => b.onclick = async () => {
-    const nn = prompt("新名称：", b.dataset.rename);
+    const nn = (await uiPrompt("新名称：", b.dataset.rename));
     if (!nn || !nn.trim()) return;
     const r = await api("/api/tools/rename", { method: "POST", body: { name: b.dataset.rename, newName: nn.trim() } });
     toast("已重命名"); openToolLibrary();
   });
   $$("#tpl-list [data-tpldel]").forEach(b => b.onclick = async () => {
-    if (!confirm(`删除工具「${b.dataset.tpldel}」？`)) return;
+    if (!(await uiConfirm(`删除工具「${b.dataset.tpldel}」？`))) return;
     await api(`/api/tools/${encodeURIComponent(b.dataset.tpldel)}`, { method: "DELETE" });
     toast("已删除"); openToolLibrary();
   });
@@ -1236,7 +1236,7 @@ async function openToolLibrary() {
     } catch (e) { toast(e.message, true); }
   });
   $$("#rec-list [data-recdel2]").forEach(b => b.onclick = async () => {
-    if (!confirm(`删除录制「${b.dataset.recdel2}」？`)) return;
+    if (!(await uiConfirm(`删除录制「${b.dataset.recdel2}」？`))) return;
     if (!devObj) return;
     await api(`/api/records/${encodeURIComponent(devObj.deviceId)}/${encodeURIComponent(b.dataset.recdel2)}`, { method: "DELETE" });
     toast("已删除"); openToolLibrary();
@@ -1945,7 +1945,7 @@ async function openTplManager(onPick) {
       if (onPick) { onPick(b.dataset.pick); closeFlModal(); }
     });
     $$("[data-tpldel]", box).forEach(b => b.onclick = async () => {
-      if (!confirm(`删除模板「${b.dataset.tpldel}」？引用它的找图/等画面节点将读不到它`)) return;
+      if (!(await uiConfirm(`删除模板「${b.dataset.tpldel}」？引用它的找图/等画面节点将读不到它`))) return;
       try {
         await api(`/api/templates/${encodeURIComponent(b.dataset.tpldel)}?device=${encodeURIComponent(devId)}`, { method: "DELETE" });
         if (FL._refData) delete FL._refData.tpls[b.dataset.tpldel];
@@ -1967,12 +1967,15 @@ function openFlModal(title, html, footHtml) {
     <div class="fl-modal-body">${html}</div>
     ${footHtml ? `<div class="fl-modal-foot">${footHtml}</div>` : ""}`;
   mask.classList.remove("hidden");
+  beautifySelects(box);
   mask.onclick = e => { if (e.target === mask) closeFlModal(); };
   $("#fl-modal-x").onclick = closeFlModal;
 }
 function closeFlModal() {
   const mask = $("#fl-modal-mask");
-  if (mask) mask.classList.add("hidden");
+  if (!mask || mask.classList.contains("hidden")) return;
+  mask.classList.add("modal-closing");
+  setTimeout(() => { mask.classList.add("hidden"); mask.classList.remove("modal-closing"); }, 160);
 }
 
 // ---------------------------------------------------------------- 启动钩子

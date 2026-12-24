@@ -12,9 +12,13 @@ function toast(msg, err) {
   const t = $("#toast");
   t.textContent = msg;
   t.classList.toggle("err", !!err);
-  t.classList.remove("hidden");
+  t.classList.remove("hidden", "toast-out");
+  void t.offsetWidth;                       // 重启动画
   clearTimeout(t._tm);
-  t._tm = setTimeout(() => t.classList.add("hidden"), 2600);
+  t._tm = setTimeout(() => {
+    t.classList.add("toast-out");
+    t._tm2 = setTimeout(() => t.classList.add("hidden"), 180);
+  }, 2600);
 }
 
 async function api(path, opts = {}) {
@@ -227,7 +231,7 @@ async function renderDevices(view) {
                 <button class="btn small danger" data-un="${d.id}">解绑</button></td>
           </tr>`).join("")}</tbody></table>`;
         $$("button[data-un]", list).forEach(b => b.onclick = async () => {
-          if (!confirm("确定解绑该设备？")) return;
+          if (!(await uiConfirm("确定解绑该设备？"))) return;
           await api(`/api/devices/${b.dataset.un}`, { method: "DELETE" });
           toast("已解绑"); load();
         });
@@ -1075,7 +1079,7 @@ function openRecPanel(devRowId) {
       } catch (e) { toast(e.message, true); }
     });
     $$("#rec-saved [data-recdel]").forEach(b => b.onclick = async () => {
-      if (!confirm(`删除录制「${b.dataset.recdel}」？`)) return;
+      if (!(await uiConfirm(`删除录制「${b.dataset.recdel}」？`))) return;
       await api(`/api/records/${encodeURIComponent(devStr)}/${encodeURIComponent(b.dataset.recdel)}`, { method: "DELETE" });
       toast("已删除"); renderSaved();
     });
@@ -1096,7 +1100,7 @@ function openRecPanel(devRowId) {
     const btn = $("#btn-rec"); if (btn) btn.textContent = REC.on ? "■ 录制中（0 步）" : "● 开始录制";
   };
   $("#rec-save").onclick = async () => {
-    const name = prompt("给这个录制起个名字：", `录制${new Date().getMonth() + 1}${new Date().getDate()}-${REC.steps.length}步`);
+    const name = (await uiPrompt("给这个录制起个名字：", `录制${new Date().getMonth() + 1}${new Date().getDate()}-${REC.steps.length}步`));
     if (!name || !name.trim()) return;
     if (!devStr) { toast("未识别设备，无法保存", true); return; }
     try {
@@ -1200,7 +1204,7 @@ async function renderTasks(view) {
         load();
       });
       $$("button[data-del]", box).forEach(b => b.onclick = async () => {
-        if (!confirm("确定删除该任务？")) return;
+        if (!(await uiConfirm("确定删除该任务？"))) return;
         await api(`/api/tasks/${b.dataset.del}`, { method: "DELETE" });
         toast("已删除"); load();
       });
@@ -1326,7 +1330,7 @@ async function renderSettings(view) {
   };
 
   $("#llm-clear").onclick = async () => {
-    if (!confirm("确定清除已保存的 API Key？清除后回退到服务端默认配置。")) return;
+    if (!(await uiConfirm("确定清除已保存的 API Key？清除后回退到服务端默认配置。"))) return;
     try {
       await api("/api/settings/llm", { method: "POST", body: { clearKey: true } });
       toast("密钥已清除");
@@ -1413,7 +1417,11 @@ function showModal(title, html) {
   $("#m-close").onclick = closeModal;
   $("#modal").onclick = e => { if (e.target === $("#modal")) closeModal(); };
 }
-function closeModal() { $("#modal").classList.add("hidden"); }
+function closeModal() {
+  const m = $("#modal");
+  m.classList.add("modal-closing");
+  setTimeout(() => { m.classList.add("hidden"); m.classList.remove("modal-closing"); }, 160);
+}
 
 // ---------------------------------------------------------------- 启动
 
