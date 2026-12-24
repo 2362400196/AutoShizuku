@@ -15,11 +15,12 @@ const TYPE_META = {
   text:       { label: "文字识别",   color: "#d9534f" },
   ai:         { label: "AI图片理解", color: "#13a8a8" },
   ai_region:  { label: "大模型理解", color: "#4a90d9" },
+  ai_number:  { label: "数字判断",   color: "#1f7fb8" },
   loop:       { label: "循环",       color: "#c2185b" },
   key:        { label: "按键",       color: "#7c5cd6" },
   open_app:   { label: "打开应用",   color: "#3aa76d" },
 };
-const DECISION_TYPES = ["text", "ai", "ai_region"];
+const DECISION_TYPES = ["text", "ai", "ai_region", "ai_number"];
 
 /** 节点出口手柄配置：id / 标签 / 颜色 / 纵向位置比例 */
 function nodeHandles(t) {
@@ -78,6 +79,10 @@ function nodeSummary(d) {
     const exp = String(d.expected || "").trim();
     return `理解·区域「${d.area || "未选"}」·${p ? p.slice(0, 14) : "未填提示词"}${exp ? `·期望「${exp.slice(0, 8)}」` : ""}`;
   }
+  if (d.nodeType === "ai_number") {
+    const opw = { gte: "≥", lte: "≤", eq: "=" }[d.op] || "≥";
+    return `数字判断·区域「${d.area || "未选"}」${opw}${d.target ?? "?"}`;
+  }
   if (d.nodeType === "loop") return `循环 ${d.times || 3} 次（循环体末尾连回本节点）`;
   return "";
 }
@@ -95,6 +100,7 @@ function defaultParams(type) {
   if (type === "text") return { keyword: "", retryTimes: 15, intervalMs: 2000 };
   if (type === "ai") return { prompt: "", retryTimes: 1, intervalMs: 2000 };
   if (type === "ai_region") return { area: "", prompt: "", expected: "", retryTimes: 1, intervalMs: 2000 };
+  if (type === "ai_number") return { area: "", prompt: "", op: "gte", target: 0, retryTimes: 1, intervalMs: 2000 };
   if (type === "loop") return { times: 3 };
   return {};
 }
@@ -573,7 +579,7 @@ function renderFlowListActive() {
 }
 
 // ---- 工具条 ----
-const ADD_MENU = ["start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot", "flow", "text", "ai", "ai_region", "loop", "key", "open_app"];
+const ADD_MENU = ["start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot", "flow", "text", "ai", "ai_region", "ai_number", "loop", "key", "open_app"];
 
 function renderToolbar() {
   const tb = $("#fl-toolbar");
@@ -634,6 +640,8 @@ function validateFlow() {
     if (n.nodeType === "ai" && !String(n.prompt || "").trim()) return `节点「${label}」未填写 AI 提示词`;
     if (n.nodeType === "ai_region" && !String(n.area || "").trim()) return `节点「${label}」未选择识别区域（先到取点工具框选）`;
     if (n.nodeType === "ai_region" && !String(n.prompt || "").trim()) return `节点「${label}」未填写提示词`;
+    if (n.nodeType === "ai_number" && !String(n.area || "").trim()) return `节点「${label}」未选择识别区域（先到取点工具框选）`;
+    if (n.nodeType === "ai_number" && !(+n.target > 0) && n.op !== "lte") return `节点「${label}」目标数值无效`;
     if (n.nodeType === "loop" && (!(+n.times > 0))) return `节点「${label}」循环次数无效`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
     if (n.nodeType === "input_text" && !String(n.text || "").trim()) return `节点「${label}」未填写要输入的文字`;
@@ -1003,12 +1011,17 @@ async function openToolLibrary() {
         <div class="tpl-actions"><button class="btn tiny orange" data-builtin="ai_region">插入画布</button></div>
       </div>
       <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">🔢 数字判断</span>
+          <span class="tpl-meta">截区域让大模型读数字并与目标比较（≥/≤/=），不满足走「否」——搜资源刷金币专用</span></div>
+        <div class="tpl-actions"><button class="btn tiny orange" data-builtin="ai_number">插入画布</button></div>
+      </div>
+      <div class="tpl-item">
         <div class="tpl-info"><span class="tpl-name">🔤 文字识别</span>
           <span class="tpl-meta">等待屏幕出现指定文字（无障碍服务，出现 → 是）</span></div>
         <div class="tpl-actions"><button class="btn tiny orange" data-builtin="text">插入画布</button></div>
       </div>
     </div>
-    <div class="tpl-tip">大模型理解执行时用「设置」页里当前账号配置的大模型；未选区域或未填提示词会在节点里补填。</div>
+    <div class="tpl-tip">大模型理解/数字判断执行时用「设置」页里当前账号配置的大模型；未选区域或未填提示词会在节点里补填。</div>
     <div style="margin:14px 0 6px"><b>工具</b></div>
     <div class="tpl-list" id="tpl-list">${tools.length ? tools.map(t => `
       <div class="tpl-item" data-name="${esc(t.name)}">
@@ -1039,13 +1052,19 @@ async function openToolLibrary() {
   // 内置工具：一键插入预置节点片段
   $$("#builtin-list [data-builtin]").forEach(b => b.onclick = () => {
     const kind = b.dataset.builtin;
-    const frag = kind === "ai_region"
-      ? { version: 2, nodes: [{ id: "t1", type: "ai_region", area: "", prompt: "", expected: "",
-                                retryTimes: 1, intervalMs: 2000, position: { x: 0, y: 0 } }], edges: [] }
-      : { version: 2, nodes: [{ id: "t1", type: "text", keyword: "", retryTimes: 15, intervalMs: 2000,
-                                position: { x: 0, y: 0 } }], edges: [] };
-    insertToolFragment(frag, kind === "ai_region" ? "大模型理解" : "文字识别");
-    closeFlModal();
+    const fragMap = {
+      ai_region: { nodes: [{ id: "t1", type: "ai_region", area: "", prompt: "", expected: "",
+                             retryTimes: 1, intervalMs: 2000, position: { x: 0, y: 0 } }], edges: [] },
+      ai_number: { nodes: [{ id: "t1", type: "ai_number", area: "", prompt: "", op: "gte", target: 500000,
+                             retryTimes: 1, intervalMs: 2000, position: { x: 0, y: 0 } }], edges: [] },
+      text: { nodes: [{ id: "t1", type: "text", keyword: "", retryTimes: 15, intervalMs: 2000,
+                        position: { x: 0, y: 0 } }], edges: [] },
+    };
+    const names = { ai_region: "大模型理解", ai_number: "数字判断", text: "文字识别" };
+    if (fragMap[kind]) {
+      insertToolFragment({ version: 2, ...fragMap[kind] }, names[kind]);
+      closeFlModal();
+    }
   });
   $$("#tpl-list [data-insert]").forEach(b => b.onclick = () => {
     const t = tools.find(x => x.name === b.dataset.insert);
@@ -1426,6 +1445,25 @@ function nodeFieldsHtml(n) {
       <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
       <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
     </div>`;
+  if (n.nodeType === "ai_number") return `
+    <div class="field"><label>识别区域（截取这块画面让大模型读数字）</label>
+      <select id="ne-f-area" data-ne="area">${areaOpts(n.area)}</select></div>
+    <div class="field"><label>补充提示词（可选，默认「请识别图中显示的数字」；例如「金币栏显示的资源数量是多少」）</label>
+      <textarea id="ne-f-prompt" rows="2" maxlength="120" placeholder="默认：请识别图中显示的数字">${esc(n.prompt || "")}</textarea></div>
+    <div class="field-row">
+      <div class="field"><label>比较方式</label>
+        <select id="ne-f-op">
+          <option value="gte" ${(n.op || "gte") === "gte" ? "selected" : ""}>≥ 不少于（够多才继续）</option>
+          <option value="lte" ${n.op === "lte" ? "selected" : ""}>≤ 不超过</option>
+          <option value="eq" ${n.op === "eq" ? "selected" : ""}>= 等于</option>
+        </select></div>
+      <div class="field"><label>目标数值</label><input id="ne-f-target" type="number" step="1" value="${n.target ?? 0}"></div>
+    </div>
+    <div class="field-row">
+      <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
+      <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
+    </div>
+    <div class="field-tip">典型用法（部落冲突搜资源）：「否」出口连回搜索对手的节点，「是」出口连进攻步骤。模型回答「50万」会自动换算成 500000 再比较；识别不到数字按不满足处理。</div>`;
   if (n.nodeType === "loop") return `
     <div class="field"><label>循环次数（循环体执行几遍后走「完成」出口）</label>
       <input id="ne-f-times" type="number" min="1" max="9999" value="${n.times ?? 3}"></div>
@@ -1478,6 +1516,13 @@ function readNodeFields(n) {
     n.area = g("area")?.value || "";
     n.prompt = g("prompt").value.trim();
     n.expected = g("expected").value.trim();
+    n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
+    n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
+  } else if (n.nodeType === "ai_number") {
+    n.area = g("area")?.value || "";
+    n.prompt = g("prompt").value.trim();
+    n.op = g("op").value;
+    n.target = +g("target").value || 0;
     n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
     n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
   } else if (n.nodeType === "loop") {

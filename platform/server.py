@@ -914,6 +914,22 @@ def _crop_jpeg(jpeg_bytes: bytes, x: float, y: float, w: float, h: float) -> byt
     except Exception:
         return jpeg_bytes
 
+
+def _parse_number(text) -> "int | None":
+    """从大模型回答里解析数字，支持「50万」「1.2亿」「1,234,567」等写法。失败返回 None。"""
+    import re
+    t = str(text).replace(",", "").replace("，", "").replace(" ", "").strip()
+    m = re.search(r"(\d+(?:\.\d+)?)亿", t)
+    if m:
+        return int(float(m.group(1)) * 100000000)
+    m = re.search(r"(\d+(?:\.\d+)?)万", t)
+    if m:
+        return int(float(m.group(1)) * 10000)
+    m = re.search(r"\d+(?:\.\d+)?", t)
+    if m:
+        return int(float(m.group()))
+    return None
+
 async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
                            mime: str = "image/jpeg", cfg: dict = None,
                            require_yes_no: bool = True) -> tuple:
@@ -1210,6 +1226,54 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
                 log.append(f"大模型理解 区域「{area_name}」第 {i + 1} 次：{answer[:80]}"
                            + (f" → {'命中' if yes else '未命中'}期望「{expected}」" if expected
                               else (" → 是" if yes else " → 否")))
+                if yes:
+                    break
+                if i < retry - 1:
+                    await asyncio.sleep(interval)
+            return ("next", "yes" if yes else "no")
+        if t == "ai_number":
+            # 大模型数字判断：截取区域 → 让模型读数字 → 与目标值比较（≥/≤/=）。
+            # 部落冲突搜资源这类场景：金币 ≥ 50万 才开打，否则继续搜对手。
+            area_name = str(n.get("area") or "").strip()
+            if not area_name:
+                return ("error", "数字判断节点未选择区域（先到取点工具框选）")
+            if area_name not in areas_map:
+                return ("error", f"数字判断节点引用的区域「{area_name}」不存在（当前设备区域库）")
+            a = areas_map[area_name]
+            ax, ay, aw, ah = _norm(a, "x"), _norm(a, "y"), _norm(a, "w"), _norm(a, "h")
+            if aw <= 0 or ah <= 0:
+                return ("error", f"区域「{area_name}」尺寸无效")
+            try:
+                target = float(n.get("target"))
+            except (TypeError, ValueError):
+                return ("error", "数字判断节点目标数值无效")
+            op = str(n.get("op") or "gte")
+            if op not in ("gte", "lte", "eq"):
+                op = "gte"
+            _opfn = {"gte": lambda v: v >= target, "lte": lambda v: v <= target, "eq": lambda v: v == target}[op]
+            op_word = {"gte": "≥", "lte": "≤", "eq": "="}[op]
+            user_prompt = str(n.get("prompt") or "").strip() or "请识别图中显示的数字"
+            retry = max(1, min(50, int(n.get("retryTimes") or 1)))
+            interval = max(500, min(60000, int(n.get("intervalMs") or 2000))) / 1000
+            yes = False
+            for i in range(retry):
+                try:
+                    shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                                 quality=85, max_width=1080)
+                except Exception as e:
+                    return ("error", f"数字判断取截图失败：{e}")
+                import base64 as _b64
+                crop = _crop_jpeg(shot["bytes"], ax, ay, aw, ah)
+                ok, answer = await llm_vision_judge(
+                    session, user_prompt + "\n\n请只回答图中的数字本身，不要输出任何其他文字。",
+                    _b64.b64encode(crop).decode(), cfg=llm_cfg, require_yes_no=False)
+                if not ok:
+                    return ("error", f"数字判断失败：{answer}")
+                num = _parse_number(answer)
+                yes = num is not None and _opfn(num)
+                log.append(f"数字判断 区域「{area_name}」第 {i + 1} 次：模型读数 {num if num is not None else '未识别（' + answer[:40] + '）'}"
+                           f" → 目标 {op_word}{int(target) if target == int(target) else target}"
+                           f" → {'满足' if yes else '不满足'}")
                 if yes:
                     break
                 if i < retry - 1:
