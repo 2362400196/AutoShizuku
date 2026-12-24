@@ -13,7 +13,7 @@ import com.shizuku.toolbox.R;
 public class MainActivity extends AppCompatActivity {
 
     private static final String TAG_OVERVIEW = "overview";
-    private static final String TAG_APPS = "apps";
+    private static final String TAG_PLUGINS = "plugins";
     private static final String TAG_AUTOMATION = "automation";
     private static final String TAG_TERMINAL = "terminal";
     private static final String TAG_MCP = "mcp";
@@ -39,7 +39,7 @@ public class MainActivity extends AppCompatActivity {
     private void showFragment(int itemId) {
         String tag;
         if (itemId == R.id.nav_apps) {
-            tag = TAG_APPS;
+            tag = TAG_PLUGINS;
         } else if (itemId == R.id.nav_automation) {
             tag = TAG_AUTOMATION;
         } else if (itemId == R.id.nav_terminal) {
@@ -53,8 +53,8 @@ public class MainActivity extends AppCompatActivity {
         FragmentManager fm = getSupportFragmentManager();
         Fragment target = fm.findFragmentByTag(tag);
         if (target == null) {
-            if (TAG_APPS.equals(tag)) {
-                target = new AppsFragment();
+            if (TAG_PLUGINS.equals(tag)) {
+                target = new PluginsFragment();
             } else if (TAG_AUTOMATION.equals(tag)) {
                 target = new AutomationFragment();
             } else if (TAG_TERMINAL.equals(tag)) {

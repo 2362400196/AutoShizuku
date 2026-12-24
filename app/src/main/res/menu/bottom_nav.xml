@@ -7,7 +7,7 @@
     <item
         android:id="@+id/nav_apps"
         android:icon="@drawable/ic_apps"
-        android:title="应用" />
+        android:title="插件" />
     <item
         android:id="@+id/nav_automation"
         android:icon="@drawable/ic_touch"

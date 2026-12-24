@@ -216,21 +216,18 @@ public class TerminalFragment extends Fragment {
             return;
         }
         boolean ready = ShizukuState.isReady();
-        if (shell.isConnected()) {
+        if (ready) {
             String identity = shell.getIdentityText();
-            tvStatus.setText("UserService 已连接" + (identity == null ? "" : " · " + identity));
+            String base = "远程进程模式（首选通道）";
+            if (shell.isConnected()) {
+                tvStatus.setText(base + " · 备用 UserService 已连接"
+                        + (identity == null ? "" : " · " + identity));
+            } else if (shell.isBinding()) {
+                tvStatus.setText(base + " · 备用 UserService 连接中…");
+            } else {
+                tvStatus.setText(base);
+            }
             Ui.setDot(dotStatus, ContextCompat.getColor(requireContext(), R.color.success));
-            btnSend.setEnabled(true);
-        } else if (shell.isRemoteMode() && ready) {
-            String identity = shell.getRemoteIdentityText();
-            tvStatus.setText("远程进程模式（UserService 不可用）" + (identity == null ? "" : " · " + identity));
-            Ui.setDot(dotStatus, ContextCompat.getColor(requireContext(), R.color.success));
-            btnSend.setEnabled(true);
-        } else if (ready) {
-            tvStatus.setText(shell.isBinding()
-                    ? "正在连接 UserService…"
-                    : "执行命令时自动选择执行通道");
-            Ui.setDot(dotStatus, ContextCompat.getColor(requireContext(), R.color.warning));
             btnSend.setEnabled(true);
         } else {
             boolean alive = ShizukuState.isBinderAlive();

@@ -90,6 +90,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- 插件页下载 APK 后调起系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- Shizuku 必需：用于接收 Shizuku 服务的 Binder -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

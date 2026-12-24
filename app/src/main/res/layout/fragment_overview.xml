@@ -217,7 +217,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="UserService 演示"
+                    android:text="无障碍服务"
                     android:textColor="@color/onSurface"
                     android:textSize="16sp"
                     android:textStyle="bold" />
@@ -227,7 +227,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="通过 Shizuku 在独立进程中以 shell 或 root 身份运行 Java 代码。本应用的应用管理与终端都基于它。"
+                    android:text="无障碍直读控件树供 find_element / ui_dump 使用，并为 MCP 服务与悬浮球提供系统级保活。"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 
@@ -237,7 +237,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:fontFamily="monospace"
-                    android:text="UserService：未连接"
+                    android:text="无障碍：未开启"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 
@@ -246,7 +246,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="连接并读取服务身份" />
+                    android:text="去开启无障碍" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

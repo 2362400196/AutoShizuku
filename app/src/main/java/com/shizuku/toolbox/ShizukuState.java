@@ -17,7 +17,7 @@ import rikka.shizuku.Shizuku;
  * 对 Shizuku API 的轻量封装：
  * - 监听 Binder 的获取 / 死亡与权限申请结果
  * - 提供线程安全的状态查询（不会因为 Binder 不存在而抛异常）
- * - 在条件满足时自动触发 UserService 绑定
+ * - 在条件满足时后台预连接备用 UserService（远程进程为首选执行通道）
  */
 public final class ShizukuState {
 

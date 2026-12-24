@@ -25,26 +25,23 @@ import rikka.shizuku.Shizuku;
 
 /**
  * 以 Shizuku 提供的 shell / root 身份执行命令与截屏，支持两种执行通道：
- * 1. UserService（首选）：Shizuku 在独立进程中托管 {@link ShellUserService}；
- * 2. 远程进程（回退）：当 UserService 启动失败时（如 Android 17 + Shizuku 13.6 的兼容问题），
- *    改用 Shizuku 主服务的 newProcess 直接启动子进程（见 {@link RemoteShell}）。
- * 首次使用会尝试 UserService，超时未连上则自动切换到远程进程并保持该模式。
+ * 1. 远程进程（首选）：通过 Shizuku 主服务的 newProcess 直接启动子进程（见 {@link RemoteShell}），
+ *    无需托管 UserService，冷启动即用、无进程托管兼容性问题；
+ * 2. UserService（备用）：Shizuku 在独立进程中托管 {@link ShellUserService}，
+ *    Shizuku 授权后即在后台预连接（进程常驻、模型/身份就绪），当远程进程通道
+ *    异常时（如 newProcess 不可用）自动接管本次调用。
  * 所有回调都会在主线程触发。
  */
 public final class ShellManager {
 
     private static final String TAG = "ShellManager";
 
-    /** 首次尝试 UserService 的等待时间；超过后判定不可用并切换远程进程模式 */
-    private static final long USER_SERVICE_WAIT_MS = 3500;
+    /** 远程进程通道失败后，等待备用 UserService 连接的最长时间 */
+    private static final long BACKUP_WAIT_MS = 2000;
     private static final int DEFAULT_TIMEOUT_SEC = 20;
     private static final int MAX_OUTPUT_CHARS = 120_000;
     private static final int MAX_REMOTE_EXEC_BYTES = 1024 * 1024;
     private static final int MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
-
-    private static final int MODE_UNKNOWN = 0;
-    private static final int MODE_USER_SERVICE = 1;
-    private static final int MODE_REMOTE = 2;
 
     public interface Callback {
         void onResult(ExecResult result);
@@ -101,14 +98,11 @@ public final class ShellManager {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
     private final Object serviceLock = new Object();
-    private final Object modeLock = new Object();
     private final Shizuku.UserServiceArgs serviceArgs;
 
     private volatile IShellService service;
     private volatile boolean bindRequested;
     private volatile String identity;
-    private volatile int mode = MODE_UNKNOWN;
-    private volatile String remoteIdentity;
 
     public static ShellManager get(Context context) {
         if (instance == null) {
@@ -137,10 +131,8 @@ public final class ShellManager {
         public void onServiceConnected(ComponentName name, IBinder binder) {
             if (binder != null && binder.pingBinder()) {
                 service = IShellService.Stub.asInterface(binder);
-                identity = null;
-                mode = MODE_USER_SERVICE;
                 Log.i(TAG, "UserService connected: " + name);
-                ShizukuState.log("UserService 已连接");
+                ShizukuState.log("备用通道 UserService 已连接");
                 synchronized (serviceLock) {
                     serviceLock.notifyAll();
                 }
@@ -158,7 +150,7 @@ public final class ShellManager {
             identity = null;
             bindRequested = false;
             Log.i(TAG, "UserService disconnected: " + name);
-            ShizukuState.log("UserService 已断开");
+            ShizukuState.log("备用通道 UserService 已断开");
             synchronized (serviceLock) {
                 serviceLock.notifyAll();
             }
@@ -173,8 +165,7 @@ public final class ShellManager {
         }
         executor.execute(() -> {
             try {
-                String id = s.getIdentity();
-                identity = id;
+                identity = s.getIdentity();
                 notifyState();
             } catch (Throwable t) {
                 Log.w(TAG, "getIdentity failed", t);
@@ -182,11 +173,8 @@ public final class ShellManager {
         });
     }
 
-    /** 请求绑定 UserService（幂等，失败不会抛出异常）。已切换到远程进程模式时不再重复请求。 */
+    /** 后台预连接备用 UserService（幂等，失败不会抛出异常）。 */
     public void bind() {
-        if (mode == MODE_REMOTE) {
-            return;
-        }
         if (service != null || bindRequested) {
             return;
         }
@@ -197,31 +185,14 @@ public final class ShellManager {
             bindRequested = true;
             Shizuku.bindUserService(serviceArgs, connection);
             Log.i(TAG, "bindUserService requested");
-            ShizukuState.log("请求绑定 UserService");
+            ShizukuState.log("后台预连接备用 UserService");
             notifyState();
         } catch (Throwable t) {
             bindRequested = false;
             Log.w(TAG, "bindUserService failed", t);
-            ShizukuState.log("绑定 UserService 失败：" + t.getMessage());
+            ShizukuState.log("预连接 UserService 失败：" + t.getMessage());
             notifyState();
         }
-    }
-
-    /** 在兼容模式下手动重试 UserService */
-    public void retryUserService() {
-        synchronized (modeLock) {
-            if (mode != MODE_REMOTE) {
-                return;
-            }
-            mode = MODE_UNKNOWN;
-            remoteIdentity = null;
-        }
-        service = null;
-        identity = null;
-        bindRequested = false;
-        ShizukuState.log("重试 UserService");
-        notifyState();
-        bind();
     }
 
     /** Binder 断开时重置状态，以便下次重新连接 */
@@ -229,37 +200,24 @@ public final class ShellManager {
         service = null;
         identity = null;
         bindRequested = false;
-        synchronized (modeLock) {
-            mode = MODE_UNKNOWN;
-            remoteIdentity = null;
-        }
         synchronized (serviceLock) {
             serviceLock.notifyAll();
         }
         notifyState();
     }
 
-    /** UserService 是否已连接 */
+    /** 备用 UserService 是否已连接 */
     public boolean isConnected() {
         return service != null;
     }
 
     public boolean isBinding() {
-        return bindRequested && service == null && mode != MODE_REMOTE;
+        return bindRequested && service == null;
     }
 
-    /** 是否处于远程进程兼容模式（UserService 不可用） */
-    public boolean isRemoteMode() {
-        return mode == MODE_REMOTE;
-    }
-
-    /** UserService 连接后的身份描述；远程模式下为远程进程身份描述 */
+    /** 备用 UserService 连接后的身份描述 */
     public String getIdentityText() {
-        return identity != null ? identity : remoteIdentity;
-    }
-
-    public String getRemoteIdentityText() {
-        return remoteIdentity;
+        return identity;
     }
 
     public void addListener(StateListener listener) {
@@ -279,45 +237,25 @@ public final class ShellManager {
     }
 
     /**
-     * 决定本次调用走哪个通道：UserService 可用则返回 true；
-     * 若首次连接超时或调用失败，则切换到远程进程模式并返回 false。
-     * 仅在后台线程调用。
+     * 远程进程备用通道：远程进程执行抛异常（通道级失败）时，等备用 UserService 接管。
+     * 仅在后台线程调用；返回 null 表示备用通道也不可用。
      */
-    private boolean useUserService() {
-        if (service != null) {
-            return true;
+    private ExecResult tryUserServiceExec(String command, int timeout, Throwable cause) {
+        if (!ShizukuState.isReady()) {
+            return null;
         }
-        if (mode == MODE_REMOTE) {
-            return false;
-        }
+        ShizukuState.log("远程进程执行异常（" + cause.getMessage() + "），尝试备用 UserService");
         bind();
-        IShellService s = awaitService(USER_SERVICE_WAIT_MS);
-        if (s != null) {
-            return true;
+        IShellService s = awaitService(BACKUP_WAIT_MS);
+        if (s == null) {
+            return null;
         }
-        switchToRemote("UserService 未能在 " + USER_SERVICE_WAIT_MS + "ms 内启动");
-        return false;
-    }
-
-    private void switchToRemote(String reason) {
-        synchronized (modeLock) {
-            if (mode == MODE_REMOTE) {
-                return;
-            }
-            mode = MODE_REMOTE;
-            bindRequested = false;
-            int uid = ShizukuState.getUid();
-            String who = uid == 0 ? "root" : (uid == 2000 ? "shell" : "uid=" + uid);
-            String se = ShizukuState.getSELinuxContext();
-            remoteIdentity = "远程进程 · uid=" + uid + "（" + who + "）"
-                    + (se == null ? "" : " · " + se);
+        try {
+            return ExecResult.parse(s.exec(command, timeout));
+        } catch (Throwable t2) {
+            Log.w(TAG, "UserService backup exec failed", t2);
+            return null;
         }
-        Log.w(TAG, "fallback to remote process: " + reason);
-        ShizukuState.log("UserService 不可用（" + reason + "），已切换为远程进程模式");
-        synchronized (serviceLock) {
-            serviceLock.notifyAll();
-        }
-        notifyState();
     }
 
     /**
@@ -341,28 +279,16 @@ public final class ShellManager {
         return f.get(timeout + 30L, TimeUnit.SECONDS);
     }
 
-    /** 实际执行逻辑：选择通道、执行、收集输出。必须在后台线程调用。 */
+    /**
+     * 实际执行逻辑：首选远程进程通道；命令本身的非零退出码属于正常结果，不做通道切换；
+     * 仅当远程通道本身异常时才尝试备用 UserService。必须在后台线程调用。
+     */
     private ExecResult execCore(String command, int timeout) {
         if (!ShizukuState.isReady()) {
             return new ExecResult(-1,
                     "Shizuku 未连接或未授权。请确认 Shizuku 正在运行，并在「概览」页完成授权。",
                     false, false);
         }
-        if (useUserService()) {
-            IShellService s = service;
-            try {
-                return ExecResult.parse(s.exec(command, timeout));
-            } catch (Throwable t) {
-                Log.w(TAG, "UserService exec failed", t);
-                service = null;
-                identity = null;
-                synchronized (serviceLock) {
-                    serviceLock.notifyAll();
-                }
-                switchToRemote("UserService 调用失败：" + t.getMessage());
-            }
-        }
-        // 远程进程模式
         try {
             RemoteShell.Run r = RemoteShell.run(command, timeout, MAX_REMOTE_EXEC_BYTES);
             String out = new String(r.stdout, StandardCharsets.UTF_8);
@@ -379,6 +305,10 @@ public final class ShellManager {
                     !r.timedOut && r.exitCode == 0);
         } catch (Throwable t) {
             Log.w(TAG, "remote exec failed", t);
+            ExecResult backup = tryUserServiceExec(command, timeout, t);
+            if (backup != null) {
+                return backup;
+            }
             return new ExecResult(-1, "远程执行失败：" + t, false, false);
         }
     }
@@ -398,7 +328,7 @@ public final class ShellManager {
     }
 
     /**
-     * 启动长驻流式命令（走 Shizuku 远程进程，不经 UserService），在专用线程逐行回调 stdout。
+     * 启动长驻流式命令（走 Shizuku 远程进程），在专用线程逐行回调 stdout。
      * 用返回的句柄调用 stop() 结束进程。句柄线程安全。
      */
     public StreamHandle execStream(String command, StreamLineListener lineListener,
@@ -467,8 +397,10 @@ public final class ShellManager {
     }
 
     /**
-     * 执行 screencap -p 并解码为 Bitmap。
-     * 截屏数据经管道传回，不落盘，也不需要存储权限。
+     * 执行 screencap 并解码为 Bitmap。
+     * 首选远程进程 raw 模式（screencap 不做 PNG 编码，实测约 0.18s，而 screencap -p 约 1.66s），
+     * raw 数据在应用端转换为 Bitmap；远程通道异常时备用 UserService 截屏接管；
+     * 格式不符时最后回退 PNG。
      */
     public void screenshot(ScreenshotCallback callback) {
         executor.execute(() -> {
@@ -477,46 +409,7 @@ public final class ShellManager {
                         "Shizuku 未连接或未授权。请确认 Shizuku 正在运行，并在「概览」页完成授权。");
                 return;
             }
-            if (useUserService()) {
-                IShellService s = service;
-                ParcelFileDescriptor pfd = null;
-                try {
-                    pfd = s.screenshot();
-                    if (pfd == null) {
-                        postScreenshot(callback, null, "截屏服务未返回数据");
-                        return;
-                    }
-                    byte[] data;
-                    try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
-                        pfd = null; // 由 AutoCloseInputStream 负责关闭
-                        ByteArrayOutputStream bos = new ByteArrayOutputStream(2 * 1024 * 1024);
-                        byte[] buf = new byte[32 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) != -1) {
-                            bos.write(buf, 0, n);
-                        }
-                        data = bos.toByteArray();
-                    }
-                    postDecodedScreenshot(callback, data, "");
-                    return;
-                } catch (Throwable t) {
-                    if (pfd != null) {
-                        try {
-                            pfd.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    Log.w(TAG, "UserService screenshot failed", t);
-                    service = null;
-                    identity = null;
-                    synchronized (serviceLock) {
-                        serviceLock.notifyAll();
-                    }
-                    switchToRemote("UserService 截屏失败：" + t.getMessage());
-                }
-            }
-            // 远程进程模式：优先 raw 截屏（screencap 不做 PNG 编码，实测约 0.18s，而 screencap -p 约 1.66s），
-            // raw 数据在应用端转换为 Bitmap；格式不符时回退 PNG。
+            // ① 首选：远程进程 raw 截屏
             try {
                 RemoteShell.Run r = RemoteShell.run("screencap", 15, MAX_SCREENSHOT_BYTES);
                 Bitmap rawBitmap = decodeRawScreenshot(r.stdout);
@@ -525,11 +418,47 @@ public final class ShellManager {
                     return;
                 }
                 if (r.stderr != null && !r.stderr.trim().isEmpty()) {
-                    Log.w(TAG, "raw screenshot failed, fallback to png: " + r.stderr.trim());
+                    Log.w(TAG, "raw screenshot failed, fallback: " + r.stderr.trim());
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "remote raw screenshot failed, fallback to png", t);
+                Log.w(TAG, "remote raw screenshot failed", t);
+                // ② 备用：UserService 截屏（进程返回 PFD，不落盘）
+                if (ShizukuState.isReady()) {
+                    ShizukuState.log("远程进程截屏异常（" + t.getMessage() + "），尝试备用 UserService");
+                    bind();
+                    IShellService s = awaitService(BACKUP_WAIT_MS);
+                    if (s != null) {
+                        ParcelFileDescriptor pfd = null;
+                        try {
+                            pfd = s.screenshot();
+                            if (pfd != null) {
+                                byte[] data;
+                                try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(pfd)) {
+                                    pfd = null; // 由 AutoCloseInputStream 负责关闭
+                                    ByteArrayOutputStream bos = new ByteArrayOutputStream(2 * 1024 * 1024);
+                                    byte[] buf = new byte[32 * 1024];
+                                    int n;
+                                    while ((n = in.read(buf)) != -1) {
+                                        bos.write(buf, 0, n);
+                                    }
+                                    data = bos.toByteArray();
+                                }
+                                postDecodedScreenshot(callback, data, "");
+                                return;
+                            }
+                        } catch (Throwable t2) {
+                            if (pfd != null) {
+                                try {
+                                    pfd.close();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            Log.w(TAG, "UserService backup screenshot failed", t2);
+                        }
+                    }
+                }
             }
+            // ③ 最后回退：远程进程 PNG
             try {
                 RemoteShell.Run r = RemoteShell.run("screencap -p", 15, MAX_SCREENSHOT_BYTES);
                 postDecodedScreenshot(callback, r.stdout, r.stderr);
@@ -611,7 +540,7 @@ public final class ShellManager {
         }
         long deadline = System.currentTimeMillis() + timeoutMs;
         synchronized (serviceLock) {
-            while (service == null && mode != MODE_REMOTE) {
+            while (service == null) {
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
                     break;

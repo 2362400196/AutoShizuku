@@ -1,7 +1,7 @@
 package com.shizuku.toolbox;
 
 /**
- * 基于 UserService 的输入注入封装。
+ * 基于 ShellManager（远程进程首选 / UserService 备用）的输入注入封装。
  * 实际执行的是 Android 的 input 命令（shell 身份天然拥有 INJECT_EVENTS 权限）。
  */
 public final class Automation {

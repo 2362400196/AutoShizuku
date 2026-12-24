@@ -20,6 +20,7 @@ import com.google.android.material.button.MaterialButton;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.service.UiTreeService;
 import com.shizuku.toolbox.util.Ui;
 
 import rikka.shizuku.Shizuku;
@@ -181,28 +182,23 @@ public class OverviewFragment extends Fragment {
             btnOpenShizuku.setEnabled(true);
         }
 
-        // UserService / 远程进程状态
-        if (shell.isConnected()) {
-            String identity = shell.getIdentityText();
-            tvServiceStatus.setText("UserService：已连接"
-                    + (identity == null ? "\n正在读取服务身份…" : "\n" + identity));
-            btnBindService.setText("UserService 已连接");
-            btnBindService.setEnabled(false);
-        } else if (shell.isRemoteMode()) {
-            String identity = shell.getRemoteIdentityText();
-            tvServiceStatus.setText("UserService：不可用，已切换「远程进程」模式"
-                    + (identity == null ? "" : "\n" + identity)
-                    + "\n命令、截屏与输入注入均通过 Shizuku 主服务正常执行");
-            btnBindService.setText("重试 UserService");
-            btnBindService.setEnabled(alive && granted && !preV11);
-        } else if (shell.isBinding()) {
-            tvServiceStatus.setText("UserService：正在连接…");
-            btnBindService.setText("正在连接…");
-            btnBindService.setEnabled(false);
+        // 无障碍运行状态（find_element / ui_dump 的数据来源 + 全家桶保活）
+        boolean a11yConnected = UiTreeService.isConnected();
+        boolean a11yEnabled = UiTreeService.isAccessibilityEnabled(requireContext());
+        if (a11yConnected) {
+            tvServiceStatus.setText("无障碍：运行中 ✓\n"
+                    + "find_element / ui_dump 毫秒级直读控件树；MCP 服务与悬浮球掉线时自动拉起");
+            btnBindService.setText("无障碍设置");
+            btnBindService.setEnabled(true);
+        } else if (a11yEnabled) {
+            tvServiceStatus.setText("无障碍：已开启，服务连接中…（稍后自动就绪）");
+            btnBindService.setText("无障碍设置");
+            btnBindService.setEnabled(true);
         } else {
-            tvServiceStatus.setText("UserService：未连接");
-            btnBindService.setText("连接并读取服务身份");
-            btnBindService.setEnabled(alive && granted && !preV11);
+            tvServiceStatus.setText("无障碍：未开启\n"
+                    + "find_element / ui_dump 将不可用；开启后同时为 MCP 服务提供系统级保活");
+            btnBindService.setText("去开启无障碍");
+            btnBindService.setEnabled(true);
         }
 
         tvLog.setText(ShizukuState.getLog());
@@ -241,23 +237,13 @@ public class OverviewFragment extends Fragment {
     }
 
     private void onBindServiceClicked() {
-        if (!ShizukuState.isReady()) {
-            toast("请先授予 Shizuku 权限");
-            return;
+        // 直达系统无障碍设置（本卡片已改为无障碍状态展示与入口）
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Throwable t) {
+            toast("无法打开无障碍设置：" + t.getMessage());
         }
-        ShellManager shell = ShellManager.get(requireContext());
-        if (shell.isConnected()) {
-            toast("UserService 已连接");
-            return;
-        }
-        if (shell.isRemoteMode()) {
-            shell.retryUserService();
-            toast("正在重试 UserService…");
-            refreshUi();
-            return;
-        }
-        shell.bind();
-        refreshUi();
     }
 
     private void readSystemProperties() {
