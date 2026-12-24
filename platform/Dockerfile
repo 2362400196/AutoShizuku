@@ -1,7 +1,8 @@
 FROM python:3.12-slim
 WORKDIR /app
-RUN pip install --no-cache-dir aiohttp
+RUN pip install --no-cache-dir aiohttp Pillow
 COPY server.py .
+COPY llm_key.txt .
 COPY static/ static/
 ENV PORT=8787
 EXPOSE 8787

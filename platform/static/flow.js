@@ -4,16 +4,17 @@
 // ---------------------------------------------------------------- 元数据
 
 const TYPE_META = {
-  start:    { label: "开始",       color: "#8a8f98" },
-  tap:      { label: "点击",       color: "#c9571f" },
-  swipe:    { label: "滑动",       color: "#e0912f" },
-  delay:    { label: "延时",       color: "#8a8f98" },
-  text:     { label: "文字识别",   color: "#d9534f" },
-  ai:       { label: "AI图片理解", color: "#13a8a8" },
-  key:      { label: "按键",       color: "#7c5cd6" },
-  open_app: { label: "打开应用",   color: "#3aa76d" },
+  start:      { label: "开始",       color: "#8a8f98" },
+  tap:        { label: "点击",       color: "#c9571f" },
+  swipe:      { label: "滑动",       color: "#e0912f" },
+  delay:      { label: "延时",       color: "#8a8f98" },
+  text:       { label: "文字识别",   color: "#d9534f" },
+  ai:         { label: "AI图片理解", color: "#13a8a8" },
+  ai_region:  { label: "大模型理解", color: "#4a90d9" },
+  key:        { label: "按键",       color: "#7c5cd6" },
+  open_app:   { label: "打开应用",   color: "#3aa76d" },
 };
-const DECISION_TYPES = ["text", "ai"];
+const DECISION_TYPES = ["text", "ai", "ai_region"];
 const KEY_LABELS = { back: "返回", home: "主页", recents: "最近任务", volume_up: "音量+", volume_down: "音量-" };
 const NODE_W = 196;
 
@@ -43,6 +44,11 @@ function nodeSummary(d) {
     const p = String(d.prompt || "").trim();
     return `AI判断·${p ? p.slice(0, 16) : "未填提示词"} · 最多 ${d.retryTimes || 1} 次`;
   }
+  if (d.nodeType === "ai_region") {
+    const p = String(d.prompt || "").trim();
+    const exp = String(d.expected || "").trim();
+    return `理解·区域「${d.area || "未选"}」·${p ? p.slice(0, 14) : "未填提示词"}${exp ? `·期望「${exp.slice(0, 8)}」` : ""}`;
+  }
   return "";
 }
 
@@ -54,6 +60,7 @@ function defaultParams(type) {
   if (type === "open_app") return { app: "" };
   if (type === "text") return { keyword: "", retryTimes: 15, intervalMs: 2000 };
   if (type === "ai") return { prompt: "", retryTimes: 1, intervalMs: 2000 };
+  if (type === "ai_region") return { area: "", prompt: "", expected: "", retryTimes: 1, intervalMs: 2000 };
   return {};
 }
 
@@ -531,7 +538,7 @@ function renderFlowListActive() {
 }
 
 // ---- 工具条 ----
-const ADD_MENU = ["start", "tap", "swipe", "delay", "text", "ai", "key", "open_app"];
+const ADD_MENU = ["start", "tap", "swipe", "delay", "text", "ai", "ai_region", "key", "open_app"];
 
 function renderToolbar() {
   const tb = $("#fl-toolbar");
@@ -590,6 +597,8 @@ function validateFlow() {
     const label = (n.name && String(n.name).trim()) || typeLabel(n.nodeType);
     if (n.nodeType === "text" && !String(n.keyword || "").trim()) return `节点「${label}」未填写等待文字`;
     if (n.nodeType === "ai" && !String(n.prompt || "").trim()) return `节点「${label}」未填写 AI 提示词`;
+    if (n.nodeType === "ai_region" && !String(n.area || "").trim()) return `节点「${label}」未选择识别区域（先到取点工具框选）`;
+    if (n.nodeType === "ai_region" && !String(n.prompt || "").trim()) return `节点「${label}」未填写提示词`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
   }
   return null;
@@ -946,7 +955,21 @@ async function openToolLibrary() {
     try { records = (await api(`/api/records?device=${encodeURIComponent(devObj.deviceId)}`)).records || []; } catch (e) { /* ignore */ }
   }
   openFlModal("工具库", `
-    <div style="margin-bottom:6px"><b>工具</b></div>
+    <div style="margin-bottom:6px"><b>内置工具</b><span class="tpl-meta" style="margin-left:8px">一键插入，插入后双击节点编辑参数</span></div>
+    <div class="tpl-list" id="builtin-list">
+      <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">🤖 大模型理解</span>
+          <span class="tpl-meta">截取区域画面发给大模型识别（区域在取点工具框选）</span></div>
+        <div class="tpl-actions"><button class="btn tiny orange" data-builtin="ai_region">插入画布</button></div>
+      </div>
+      <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">🔤 文字识别</span>
+          <span class="tpl-meta">等待屏幕出现指定文字（无障碍服务，出现 → 是）</span></div>
+        <div class="tpl-actions"><button class="btn tiny orange" data-builtin="text">插入画布</button></div>
+      </div>
+    </div>
+    <div class="tpl-tip">大模型理解执行时用「设置」页里当前账号配置的大模型；未选区域或未填提示词会在节点里补填。</div>
+    <div style="margin:14px 0 6px"><b>工具</b></div>
     <div class="tpl-list" id="tpl-list">${tools.length ? tools.map(t => `
       <div class="tpl-item" data-name="${esc(t.name)}">
         <div class="tpl-info">
@@ -973,6 +996,17 @@ async function openToolLibrary() {
       </div>`).join("") : `<div class="empty-tip">这台设备还没有网页录制：去「工作台 → 实时监控」点「● 开始录制」，操作画面后保存</div>`}
     </div>
     <div class="tpl-tip">网页录制插入后变成一条可编辑的节点链（等待→延时、点击→点击节点、滑动→滑动节点、按键→按键节点），坐标自动换算，可在画布上随意改。</div>`);
+  // 内置工具：一键插入预置节点片段
+  $$("#builtin-list [data-builtin]").forEach(b => b.onclick = () => {
+    const kind = b.dataset.builtin;
+    const frag = kind === "ai_region"
+      ? { version: 2, nodes: [{ id: "t1", type: "ai_region", area: "", prompt: "", expected: "",
+                                retryTimes: 1, intervalMs: 2000, position: { x: 0, y: 0 } }], edges: [] }
+      : { version: 2, nodes: [{ id: "t1", type: "text", keyword: "", retryTimes: 15, intervalMs: 2000,
+                                position: { x: 0, y: 0 } }], edges: [] };
+    insertToolFragment(frag, kind === "ai_region" ? "大模型理解" : "文字识别");
+    closeFlModal();
+  });
   $$("#tpl-list [data-insert]").forEach(b => b.onclick = () => {
     const t = tools.find(x => x.name === b.dataset.insert);
     if (t) { insertToolFragment(t.fragment, t.name); closeFlModal(); }
@@ -1109,7 +1143,8 @@ async function openNodeEditor(id) {
       ${nodeFieldsHtml(n)}
       ${isDecision(n.nodeType) ? `<div class="ne-decision-hint">判断节点按「次数 × 间隔」轮询：满足走「是」出口，全部不满足走「否」出口（「否」未连线 = 中止）</div>` : ""}
       ${n.nodeType === "text" ? `<div class="ne-decision-hint">文字识别走手机无障碍服务（需在手机上开启「AutoShizuku · 界面读取」）</div>` : ""}
-      ${n.nodeType === "ai" ? `<div class="ne-decision-hint">AI 图片理解：截屏发给大模型判断，回答「是」走「是」出口。需要服务端配置大模型密钥。</div>` : ""}
+      ${n.nodeType === "ai" ? `<div class="ne-decision-hint">AI 图片理解：截整屏发给大模型判断，回答「是」走「是」出口。大模型在平台「设置」页配置。</div>` : ""}
+      ${n.nodeType === "ai_region" ? `<div class="ne-decision-hint">大模型理解：只截取所选区域的画面发给大模型（识别更准、更快）。填「期望内容」按回答匹配走出口，不填则要求模型回答是/否。大模型在平台「设置」页按账号配置。</div>` : ""}
     </div>`;
   openFlModal(`编辑节点 · ${typeLabel(n.nodeType)}`, body + `
     <div style="text-align:right;margin-top:14px">
@@ -1248,6 +1283,17 @@ function nodeFieldsHtml(n) {
       <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
       <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
     </div>`;
+  if (n.nodeType === "ai_region") return `
+    <div class="field"><label>识别区域（取点工具框选的区域）</label>
+      <select id="ne-f-area" data-ne="area">${areaOpts(n.area)}</select></div>
+    <div class="field"><label>提示词（执行时截取该区域画面发给大模型）</label>
+      <textarea id="ne-f-prompt" rows="3" maxlength="200" placeholder="例：这块区域里显示的是第几关？">${esc(n.prompt || "")}</textarea></div>
+    <div class="field"><label>期望内容（可选，模型回答里包含它 → 走「是」出口；留空则要求模型只回答是/否）</label>
+      <input id="ne-f-expected" maxlength="60" value="${esc(n.expected || "")}" placeholder="例：第 3 关 / 胜利 / 已完成"></div>
+    <div class="field-row">
+      <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
+      <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
+    </div>`;
   return "";
 }
 
@@ -1271,6 +1317,12 @@ function readNodeFields(n) {
     n.intervalMs = Math.max(200, Math.round(+g("interval").value || 2000));
   } else if (n.nodeType === "ai") {
     n.prompt = g("prompt").value.trim();
+    n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
+    n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
+  } else if (n.nodeType === "ai_region") {
+    n.area = g("area")?.value || "";
+    n.prompt = g("prompt").value.trim();
+    n.expected = g("expected").value.trim();
     n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
     n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
   }

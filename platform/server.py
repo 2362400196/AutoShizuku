@@ -898,18 +898,37 @@ def _resolve_pt(node, coord_keys, name_keys, W, H, points_map, log, areas_map=No
     nx, ny = _norm(node, coord_keys[0]), _norm(node, coord_keys[1])
     return round(nx * W), round(ny * H)
 
+def _crop_jpeg(jpeg_bytes: bytes, x: float, y: float, w: float, h: float) -> bytes:
+    """按归一化区域（0~1）裁剪 JPEG 截图，返回裁剪后的 JPEG 字节。失败返回原图。"""
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(jpeg_bytes))
+        W, H = img.size
+        left = max(0, min(W - 1, round(x * W)))
+        top = max(0, min(H - 1, round(y * H)))
+        right = max(left + 1, min(W, round((x + w) * W)))
+        bottom = max(top + 1, min(H, round((y + h) * H)))
+        img.crop((left, top, right, bottom)).save(buf := io.BytesIO(), format="JPEG", quality=90)
+        return buf.getvalue()
+    except Exception:
+        return jpeg_bytes
+
 async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
-                           mime: str = "image/jpeg", cfg: dict = None) -> tuple:
+                           mime: str = "image/jpeg", cfg: dict = None,
+                           require_yes_no: bool = True) -> tuple:
     """大模型图片理解：返回 (ok, answer_text)。走 OpenAI 兼容 chat/completions。
-    cfg 为用户网页端配置（_llm_config 产出），缺省用服务端全局配置。"""
+    cfg 为用户网页端配置（_llm_config 产出），缺省用服务端全局配置。
+    require_yes_no=False 时不追加「只回答是/否」约束（配合期望内容匹配用）。"""
     cfg = cfg or {"baseUrl": LLM_BASE_URL, "model": LLM_MODEL, "apiKey": LLM_API_KEY}
     if not cfg.get("apiKey"):
         return False, "未配置大模型密钥：请到平台「设置」页填写 API Key"
+    text = prompt + ("\n\n请只回答「是」或「否」，不要输出其他内容。" if require_yes_no else "")
     body = {
         "model": cfg["model"],
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{jpeg_b64}"}},
-            {"type": "text", "text": prompt + "\n\n请只回答「是」或「否」，不要输出其他内容。"},
+            {"type": "text", "text": text},
         ]}],
     }
     try:
@@ -1018,8 +1037,8 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             yes = False
             for i in range(retry):
                 try:
-                    shot = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
-                                              quality=60, max_width=720)
+                    shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                                 quality=60, max_width=720)
                 except Exception as e:
                     return ("error", f"AI 判断取截图失败：{e}")
                 import base64 as _b64
@@ -1029,6 +1048,46 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
                     return ("error", f"AI 判断失败：{answer}")
                 yes = answer.startswith(("是", "yes", "Yes", "YES", "对"))
                 log.append(f"AI 判断第 {i + 1} 次：「{prompt[:40]}」→ {answer[:60]}")
+                if yes:
+                    break
+                if i < retry - 1:
+                    await asyncio.sleep(interval)
+            return ("next", "yes" if yes else "no")
+        if t == "ai_region":
+            # 大模型理解：截屏 → 裁剪指定区域 → 发给大模型识别。
+            # 填了 expected：回答里包含期望内容 → 是出口；没填：要求模型只回答是/否。
+            prompt = str(n.get("prompt") or "").strip()
+            if not prompt:
+                return ("error", "大模型理解节点未填写提示词")
+            area_name = str(n.get("area") or "").strip()
+            if not area_name:
+                return ("error", "大模型理解节点未选择区域（先到取点工具框选区域）")
+            if area_name not in areas_map:
+                return ("error", f"大模型理解节点引用的区域「{area_name}」不存在（当前设备区域库）")
+            a = areas_map[area_name]
+            ax, ay, aw, ah = _norm(a, "x"), _norm(a, "y"), _norm(a, "w"), _norm(a, "h")
+            if aw <= 0 or ah <= 0:
+                return ("error", f"区域「{area_name}」尺寸无效")
+            expected = str(n.get("expected") or "").strip()
+            retry = max(1, min(50, int(n.get("retryTimes") or 1)))
+            interval = max(500, min(60000, int(n.get("intervalMs") or 2000))) / 1000
+            yes = False
+            for i in range(retry):
+                try:
+                    shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                                 quality=85, max_width=1080)
+                except Exception as e:
+                    return ("error", f"大模型理解取截图失败：{e}")
+                import base64 as _b64
+                crop = _crop_jpeg(shot["bytes"], ax, ay, aw, ah)
+                ok, answer = await llm_vision_judge(session, prompt, _b64.b64encode(crop).decode(),
+                                                    cfg=llm_cfg, require_yes_no=not expected)
+                if not ok:
+                    return ("error", f"大模型理解失败：{answer}")
+                yes = expected in answer if expected else answer.startswith(("是", "yes", "Yes", "YES", "对"))
+                log.append(f"大模型理解 区域「{area_name}」第 {i + 1} 次：{answer[:80]}"
+                           + (f" → {'命中' if yes else '未命中'}期望「{expected}」" if expected
+                              else (" → 是" if yes else " → 否")))
                 if yes:
                     break
                 if i < retry - 1:
