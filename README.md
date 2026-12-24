@@ -55,9 +55,11 @@
 
 ## 快速开始
 
+**直接使用**：到 [Releases](https://github.com/2362400196/AutoShizuku/releases/latest) 下载两个 APK——`AutoShizuku-vX.Y.Z.apk`（主 App）与 `ShizukuOCR-vX.Y.Z.apk`（OCR 插件，可选，`ocr_find` 需要）。
+
 1. 安装 [Shizuku](https://shizuku.rikka.app/download/) 并启动（无线调试或 root）
 2. 安装 AutoShizuku，在「概览」页完成 Shizuku 授权
-3. （可选，OCR 功能需要）安装 **ShizukuOCR 插件**（`ocr` 模块产物），并在系统设置中为其开启「自启动」——MIUI/HyperOS 会拦截未开自启动的跨应用服务绑定；插件进程存活期间（打开过一次）绑定不受此限制
+3. （可选，OCR 功能需要）安装 **ShizukuOCR 插件**，并在系统设置中为其开启「自启动」——MIUI/HyperOS 会拦截未开自启动的跨应用服务绑定；插件进程存活期间（打开过一次）绑定不受此限制
 4. 打开「MCP」页，点击「启动服务」，页面会显示局域网地址和访问令牌
 5. 在 MCP 客户端中添加配置：
 

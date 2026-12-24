@@ -24,6 +24,8 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // 个人项目：release 用 debug 密钥签名，保证与 adb 安装的 debug 包可互相覆盖
+            signingConfig signingConfigs.debug
         }
     }
 
