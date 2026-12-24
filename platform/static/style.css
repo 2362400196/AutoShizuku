@@ -189,9 +189,9 @@ select {
 .mirror-wrap.live { min-height: 0; }
 .mirror-wrap img { width: auto; max-width: 100%; height: auto; max-height: 72vh; object-fit: contain;
   display: block; user-select: none; cursor: crosshair; }
-.mirror-wrap video { width: 100%; height: auto; max-height: 72vh; object-fit: cover;
+.mirror-wrap video { width: auto; height: auto; max-width: 100%; max-height: 72vh; object-fit: cover;
   display: block; user-select: none; -webkit-user-select: none; pointer-events: auto; }
-.mirror-wrap canvas { width: 100%; height: auto; max-height: 72vh; object-fit: contain;
+.mirror-wrap canvas { width: auto; height: auto; max-width: 100%; max-height: 72vh; object-fit: contain;
   display: block; user-select: none; cursor: crosshair; }
 .coord-badge { position: absolute; z-index: 6; pointer-events: none; display: none;
   background: rgba(17,17,17,.82); color: #fff; font-size: 11px; font-family: ui-monospace, Consolas, monospace;

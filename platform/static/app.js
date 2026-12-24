@@ -500,30 +500,26 @@ async function renderWorkbench(view) {
       const natH = isMse ? el.videoHeight : el.height;
       if (!natW || !natH) return null;
       const r = el.getBoundingClientRect();
-      let fx, fy;
+      let px, py;
       if (isMse) {
         // video 元素宽高比=内容比 + object-fit:cover：方帧铺满、黑边被裁掉，按 cover 数学还原帧坐标
+        // （cover 始终居中绘制，即使元素被 max-height 压扁，此映射对可见区域依然精确）
         const F = m.frame[0] || m.frame[1];
         const scale = Math.max(r.width / F, r.height / F);
         const drawW = F * scale, drawH = F * scale;
-        const off = { x: r.left + (r.width - drawW) / 2, y: r.top + (r.height - drawH) / 2 };
-        if (cx < off.x || cx > off.x + drawW || cy < off.y || cy > off.y + drawH) return null;
-        fx = (cx - off.x) / scale;
-        fy = (cy - off.y) / scale;
+        const offX = r.left + (r.width - drawW) / 2, offY = r.top + (r.height - drawH) / 2;
+        if (cx < offX || cx > offX + drawW || cy < offY || cy > offY + drawH) return null;
+        px = (cx - offX) / scale - (m.frame[0] - m.content[0]) / 2;
+        py = (cy - offY) / scale - (m.frame[1] - m.content[1]) / 2;
       } else {
-        // WebCodecs canvas 只画内容区（元素宽高比=内容比，无留边）
-        if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
-        fx = (cx - r.left) / r.width * natW;
-        fy = (cy - r.top) / r.height * natH;
-      }
-      let px, py;
-      if (isMse) {
-        // 方帧内内容条居中：扣掉两侧黑边
-        px = fx - (m.frame[0] - m.content[0]) / 2;
-        py = fy - (m.frame[1] - m.content[1]) / 2;
-      } else {
-        // WebCodecs canvas 只画内容区（黑边已裁掉）
-        px = fx; py = fy;
+        // WebCodecs canvas 只画内容区（无黑边）；元素可能被 max-width/max-height 约束产生留边
+        // （object-fit:contain 居中），必须按 contain 数学映射，否则竖屏横向整体偏移
+        const scale = Math.min(r.width / natW, r.height / natH);
+        const drawW = natW * scale, drawH = natH * scale;
+        const offX = r.left + (r.width - drawW) / 2, offY = r.top + (r.height - drawH) / 2;
+        if (cx < offX || cx > offX + drawW || cy < offY || cy > offY + drawH) return null;
+        px = (cx - offX) / scale;
+        py = (cy - offY) / scale;
       }
       if (px < 0 || px >= m.content[0] || py < 0 || py >= m.content[1]) return null;
       return { x: Math.round(px / m.content[0] * m.screen[0]),
