@@ -1047,6 +1047,11 @@ public class AutomationOverlayService extends Service {
         lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         lp.y = dp(96);
 
+        panelView.findViewById(R.id.btn_ov_screenshot).setOnClickListener(v -> openPreview());
+        panelView.findViewById(R.id.btn_ov_gesture).setOnClickListener(v -> enterPicker());
+        panelView.findViewById(R.id.btn_ov_back).setOnClickListener(v -> injectKey(4 /*BACK*/));
+        panelView.findViewById(R.id.btn_ov_home).setOnClickListener(v -> injectKey(3 /*HOME*/));
+        panelView.findViewById(R.id.btn_ov_recents).setOnClickListener(v -> injectKey(187 /*APP_SWITCH*/));
         panelView.findViewById(R.id.btn_ov_record).setOnClickListener(v -> {
             hidePanel();
             toggleRecording();
@@ -1148,6 +1153,16 @@ public class AutomationOverlayService extends Service {
                 toast("点击失败：" + brief(result));
             }
             restoreBall();
+        });
+    }
+
+    /** 导航键（BACK / HOME / APP_SWITCH）：悬浮球保留，面板收起 */
+    private void injectKey(int keyCode) {
+        hidePanel();
+        Automation.key(shell, keyCode, result -> {
+            if (!result.ok) {
+                toast("按键失败：" + brief(result));
+            }
         });
     }
 
