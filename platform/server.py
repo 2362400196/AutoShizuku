@@ -708,7 +708,7 @@ async def api_device_control(request: web.Request):
     tool = str(body.get("tool", ""))
     allowed = {"tap", "swipe", "long_press", "key", "text_input", "open_app",
                "actions", "recording_list", "recording_play", "recording_get",
-               "recording_delete", "ui_dump", "find_element", "device_info"}
+               "recording_delete", "ui_dump", "find_element", "ocr_find", "device_info"}
     if tool not in allowed:
         return json_err(f"工具 {tool} 不在允许列表")
     args = body.get("args") or {}
@@ -1593,21 +1593,43 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             retry = max(1, min(200, int(n.get("retryTimes") or 15)))
             interval = max(200, min(60000, int(n.get("intervalMs") or 2000))) / 1000
             found = False
+            found_via = ""
+            ocr_dead = False   # OCR 插件未安装/被管控时置位，后续轮次不再试 OCR
+            note = ""
             for i in range(retry):
+                # ① 无障碍优先：控件树可读的应用毫秒级命中
+                a11y_miss = False
                 try:
                     await mcp_call(session, dev["device_id"], dev["mcp_token"], "find_element",
                                    {"text": keyword}, timeout=30)
-                    found = True
+                    found, found_via = True, "无障碍"
                     break
                 except RuntimeError as e:
                     if "未找到匹配" not in str(e):
-                        return ("error", f"文字判断失败：{e}")
+                        note = str(e)  # 设备离线/超时等：记录但不急于判负，仍试 OCR
+                    else:
+                        a11y_miss = True
+                # ② OCR 兜底：无控件树应用（微信/自绘引擎）a11y 永远查不到，靠截图识别
+                if not ocr_dead:
+                    try:
+                        content = await mcp_call(session, dev["device_id"], dev["mcp_token"],
+                                                 "ocr_find", {"text": keyword}, timeout=60)
+                        if "未找到匹配" not in content_text(content):
+                            found, found_via = True, "OCR"
+                            break
+                    except RuntimeError as e:
+                        msg = str(e)
+                        if "OCR 插件" in msg:
+                            ocr_dead = True
+                            note = msg  # 插件没装/被自启动管控拦截：本轮起只用无障碍
                 if i < retry - 1:
                     await asyncio.sleep(interval)
             if found:
-                log.append(f"等文字「{keyword}」出现（第 {i + 1} 次命中）→ 走「是」")
+                log.append(f"等文字「{keyword}」出现（第 {i + 1} 次命中 · {found_via}）→ 走「是」"
+                           + (f"（备注：{note}）" if note else ""))
                 return ("next", "yes")
-            log.append(f"等文字「{keyword}」{retry} 次未出现 → 走「否」")
+            tail = f"；{note}" if note else ""
+            log.append(f"等文字「{keyword}」{retry} 次未出现 → 走「否」{tail}")
             return ("next", "no")
         return ("error", f"未知节点类型 {t}")
 

@@ -1146,7 +1146,7 @@ async function openToolLibrary() {
       </div>
       <div class="tpl-item">
         <div class="tpl-info"><span class="tpl-name">🔤 文字识别</span>
-          <span class="tpl-meta">等待屏幕出现指定文字（无障碍服务，出现 → 是）</span></div>
+          <span class="tpl-meta">等待屏幕出现指定文字（无障碍优先 + OCR 兜底，出现 → 是）</span></div>
         <div class="tpl-actions"><button class="btn tiny orange" data-builtin="text">插入画布</button></div>
       </div>
       <div class="tpl-item">
@@ -1374,7 +1374,7 @@ async function openNodeEditor(id) {
         </div>
       </div>` : ""}
       ${isDecision(n.nodeType) ? `<div class="ne-decision-hint">判断节点按「次数 × 间隔」轮询：满足走「是」出口，全部不满足走「否」出口（「否」未连线 = 中止）</div>` : ""}
-      ${n.nodeType === "text" ? `<div class="ne-decision-hint">文字识别走手机无障碍服务（需在手机上开启「AutoShizuku · 界面读取」）</div>` : ""}
+      ${n.nodeType === "text" ? `<div class="ne-decision-hint">文字识别双通道：优先无障碍（快，需开启「AutoShizuku · 界面读取」），未命中自动用 OCR 插件截图识别兜底（微信等无控件树应用也能等文字；需手机安装 ShizukuOCR 插件并开启自启动，未装时自动只用无障碍）</div>` : ""}
       ${n.nodeType === "ai" ? `<div class="ne-decision-hint">AI 图片理解：截整屏发给大模型判断，回答「是」走「是」出口。大模型在平台「设置」页配置。</div>` : ""}
       ${n.nodeType === "ai_region" ? `<div class="ne-decision-hint">大模型理解：只截取所选区域的画面发给大模型（识别更准、更快）。填「期望内容」按回答匹配走出口，不填则要求模型回答是/否。大模型在平台「设置」页按账号配置。</div>` : ""}
       ${n.nodeType === "loop" ? `<div class="ne-decision-hint">循环节点：「循环」出口 → 循环体，循环体最后连回本节点；转够次数走「完成」出口继续后面步骤。循环体里的 AI/文字判断「否」连回本节点 = 不达标继续循环，「是」连到后续步骤 = 达标提前结束（跳出循环）。</div>` : ""}
