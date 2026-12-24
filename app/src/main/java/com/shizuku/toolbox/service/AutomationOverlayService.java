@@ -119,6 +119,7 @@ public class AutomationOverlayService extends Service {
     // 截屏预览
     private View previewView;
     private ScreenPreviewView previewImage;
+    private WindowManager.LayoutParams previewLp;
     private boolean previewAdded;
     private boolean previewCapturing;
 
@@ -1156,6 +1157,50 @@ public class AutomationOverlayService extends Service {
         });
     }
 
+    /**
+     * 预览连续操控：注入后预览不关闭，自动刷新截图供下一步操作；
+     * 只有点「关闭」才退出预览模式。
+     * 注入期间必须让预览窗口穿透（FLAG_NOT_TOUCHABLE）——预览覆盖全屏，
+     * 否则注入的 input tap 会打到预览自身，永远落不到真实屏幕。
+     */
+    private void previewInjectTap(int x, int y) {
+        setPreviewPassThrough(true);
+        Automation.tap(shell, x, y, result -> {
+            if (!result.ok) {
+                toast("点击失败：" + brief(result));
+            }
+            setPreviewPassThrough(false);
+            refreshPreview();
+        });
+    }
+
+    private void previewInjectSwipe(int x1, int y1, int x2, int y2, int durationMs) {
+        setPreviewPassThrough(true);
+        Automation.swipe(shell, x1, y1, x2, y2, durationMs, result -> {
+            if (!result.ok) {
+                toast("滑动失败：" + brief(result));
+            }
+            setPreviewPassThrough(false);
+            refreshPreview();
+        });
+    }
+
+    /** 切换预览窗口的触摸穿透；refreshPreview 会重建窗口，穿透自动复位 */
+    private void setPreviewPassThrough(boolean passThrough) {
+        if (!previewAdded || previewView == null || previewLp == null) {
+            return;
+        }
+        try {
+            if (passThrough) {
+                previewLp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            } else {
+                previewLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            }
+            wm.updateViewLayout(previewView, previewLp);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 导航键（BACK / HOME / APP_SWITCH）：悬浮球保留，面板收起 */
     private void injectKey(int keyCode) {
         hidePanel();
@@ -1216,14 +1261,13 @@ public class AutomationOverlayService extends Service {
         image.setListener(new ScreenPreviewView.Listener() {
             @Override
             public void onTap(int x, int y) {
-                closePreview();
-                main.postDelayed(() -> injectTap(x, y), 120);
+                main.postDelayed(() -> previewInjectTap(x, y), 120);
             }
 
             @Override
             public void onSwipe(int x1, int y1, int x2, int y2) {
-                closePreview();
-                main.postDelayed(() -> injectSwipe(x1, y1, x2, y2, Automation.DEFAULT_SWIPE_MS), 120);
+                main.postDelayed(() -> previewInjectSwipe(x1, y1, x2, y2,
+                        Automation.DEFAULT_SWIPE_MS), 120);
             }
         });
         root.findViewById(R.id.ov_preview_refresh).setOnClickListener(v -> refreshPreview());
@@ -1235,12 +1279,15 @@ public class AutomationOverlayService extends Service {
         empty.setVisibility(View.GONE);
 
         try {
-            wm.addView(root, fullscreenParams());
+            WindowManager.LayoutParams lp = fullscreenParams();
+            wm.addView(root, lp);
             previewView = root;
+            previewLp = lp;
             previewImage = image;
             previewAdded = true;
         } catch (Throwable t) {
             previewView = null;
+            previewLp = null;
             previewImage = null;
             previewAdded = false;
             restoreBall();
@@ -1284,6 +1331,7 @@ public class AutomationOverlayService extends Service {
         }
         previewAdded = false;
         previewView = null;
+        previewLp = null;
         previewImage = null;
     }
 
