@@ -9,11 +9,16 @@
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
 - **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入）
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配
+- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消
+- **轨迹库（技能层）**：计划执行成功自动录制轨迹；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；支持失败自动复位重试（auto_reset_retry）
+- **离线 OCR 视觉定位**：`ocr_find` 内置 ML Kit 中文模型（bundled，无需联网/GMS），截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
-- **跨应用悬浮球**：截屏点按、手势拾取、返回/主页，随手操控
+- **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本）
 - **应用管理**：查看全部应用（含系统应用）、强制停止、停用/启用、授予/撤销权限
 
-## MCP 工具一览
+## MCP 工具一览（v1.14，共 30 个）
+
+**基础操控**
 
 | 工具 | 说明 |
 |---|---|
@@ -22,10 +27,31 @@
 | `key` | 系统按键（back/home/recents/数字 keycode 等） |
 | `text_input` | 输入文本（支持中文），可回车提交 |
 | `find_element` | 【需要无障碍】按文字/描述查找控件并返回中心坐标 |
+| `ocr_find` | 【离线 OCR】截屏识别文字并返回像素坐标，`click=true` 一步找+点，适合无控件树的应用 |
 | `ui_dump` | 导出控件树（无障碍开启时毫秒级直读） |
 | `device_info` | 分辨率、密度、前台应用 |
 | `actions` | 一次调用批量执行多步操作并附带截图 |
-| `open_app` | 按应用名/包名直接打开应用 |
+| `open_app` | 按应用名/包名直接打开应用（支持 `force_stop` 强制冷启动） |
+| `shell_command` / 应用管理类 | shell 执行、应用列表、强制停止、权限管理等 |
+
+**Agent Runtime（推荐入口）**
+
+| 工具 | 说明 |
+|---|---|
+| `agent_execute_plan` | 提交 ActionPlan（带 selector 定位、wait_until 验证、失败即停），手机端本地连续执行 |
+| `agent_get_state` | 当前前台应用 + 可见文本 + 可用动作白名单（AI 规划依据） |
+| `agent_get_trace` | 查看历史执行轨迹（每步状态/耗时），失败定位 |
+| `agent_task_status` / `agent_cancel_task` | 并发查询执行进度 / 取消执行中的计划 |
+| `debug_shizuku_apps` | 检查 Shizuku 授权状态 |
+
+**轨迹库（技能层）**
+
+| 工具 | 说明 |
+|---|---|
+| `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹） |
+| `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符） |
+| `agent_skill_run` | 传参秒级重放技能；声明 `auto_reset_retry` 的技能失败后自动强杀冷启动重跑 |
+| `agent_skill_delete` | 删除技能 |
 
 ## 快速开始
 
@@ -51,7 +77,9 @@
 
 ## 建议
 
+- 重复任务优先用 `agent_execute_plan` / `agent_skill_run`（本地连续执行、逐步验证），比逐个调用单步工具快一个数量级
 - 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）
+- 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`
 - 在可信局域网内使用，不要把服务端口暴露到公网
 
 ## 构建
