@@ -23,3 +23,4 @@ __pycache__/
 platform/data/
 # LLM key (do not commit)
 platform/llm_key.txt
+*.png
