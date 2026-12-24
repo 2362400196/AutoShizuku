@@ -383,3 +383,23 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 /* ---------------- 子流程多选列表 ---------------- */
 .ne-flowlist { max-height: 160px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
 .ne-flowlist label { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 13px; cursor: pointer; }
+
+/* ---------------- 找图/等画面 · 模板图库 ---------------- */
+.ne-common { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; }
+.tpl-thumb { width: 52px; height: 40px; object-fit: contain; border: 1px solid var(--line);
+  border-radius: 6px; background: #f6f5f3; flex-shrink: 0; }
+.fl-handle.out.found { top: 32%; background: #3aa76d; }
+.fl-handle.out.missed { top: 72%; background: #d9534f; }
+.fl-handle.out.timeout { top: 72%; background: #d9534f; }
+
+/* ---------------- 执行记录页 ---------------- */
+.hist-detail { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-size: 12.5px; }
+.row-fail td { background: rgba(192, 57, 43, .04); }
+.shot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.shot-cell { border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  cursor: pointer; background: #faf7f4; transition: all .15s; }
+.shot-cell:hover { border-color: var(--accent); box-shadow: 0 2px 10px rgba(201,87,31,.15); }
+.shot-cell img { display: block; width: 100%; height: 110px; object-fit: cover; }
+.shot-meta { font-size: 11px; color: var(--muted); font-family: Consolas, monospace;
+  padding: 4px 8px; text-align: center; }

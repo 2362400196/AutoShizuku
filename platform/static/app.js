@@ -106,7 +106,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", settings: "平台设置" };
+const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", history: "执行记录", settings: "平台设置" };
 
 function enterApp() {
   $("#login-root").classList.add("hidden");
@@ -121,7 +121,7 @@ function route() {
   if (!ME) return;
   const view = $("#view");
   stopMonitor();
-  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points", "settings"].includes(name)) {
+  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points", "history", "settings"].includes(name)) {
     location.hash = "#/home";
     return;
   }
@@ -133,6 +133,7 @@ function route() {
   else if (name === "tasks") renderTasks(view);
   else if (name === "flows") renderFlows(view);
   else if (name === "points") renderPoints(view);
+  else if (name === "history") renderHistory(view);
   else if (name === "settings") renderSettings(view);
 }
 
@@ -1334,6 +1335,73 @@ async function renderSettings(view) {
   };
 
   await load();
+}
+
+// ---------------------------------------------------------------- 执行记录（通知 + 截图浏览）
+
+function _fmtTs(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+async function renderHistory(view) {
+  view.innerHTML = `
+    <div class="page-title">执行记录</div>
+    <div class="page-sub">流程与定时任务运行通知 · 截图存档在线浏览（挂机跑完来这里看结果）</div>
+    <div class="panel"><h3>流程执行通知 <button class="btn tiny" id="hi-refresh">刷新</button></h3>
+      <div id="hi-flows"><div class="empty-tip">加载中…</div></div></div>
+    <div class="panel"><h3>定时任务运行</h3><div id="hi-tasks"><div class="empty-tip">加载中…</div></div></div>
+    <div class="panel"><h3>截图存档 <span class="pts-count" id="hi-shot-count"></span></h3>
+      <div id="hi-shots"><div class="empty-tip">加载中…</div></div>
+      <div class="field-tip">截图来自流程画布的「截图存档」节点，按设备归档，最新在前。</div></div>`;
+
+  const loadAll = async () => {
+    let hist = null, screens = null;
+    try { hist = await api("/api/history"); } catch (e) { toast(e.message, true); }
+    try { screens = await api("/api/screens"); } catch (e) { /* ignore */ }
+
+    const fbox = $("#hi-flows");
+    if (hist) {
+      const fs = hist.flows || [];
+      fbox.innerHTML = fs.length ? `<table class="list"><thead><tr>
+          <th>时间</th><th>流程</th><th>设备</th><th>结果</th><th>日志摘要</th></tr></thead><tbody>${
+        fs.map(f => `<tr class="${f.ok ? "" : "row-fail"}">
+          <td>${_fmtTs(f.ts)}</td><td><b>${esc(f.action.replace("flow:", ""))}</b></td>
+          <td>${esc(f.device || "")}</td>
+          <td><span class="dot ${f.ok ? "on" : "off"}"></span>${f.ok ? "成功" : "失败"}</td>
+          <td class="hist-detail" title="${esc(f.detail || "")}">${esc((f.detail || "").slice(0, 120))}</td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty-tip">还没有流程执行记录：去「流程编排」运行一个流程</div>`;
+
+      const ts = hist.tasks || [];
+      $("#hi-tasks").innerHTML = ts.length ? `<table class="list"><thead><tr>
+          <th>开始时间</th><th>任务</th><th>状态</th><th>详情</th></tr></thead><tbody>${
+        ts.map(t => `<tr class="${t.status === "ok" ? "" : "row-fail"}">
+          <td>${_fmtTs(t.started)}</td><td><b>${esc(t.task)}</b></td>
+          <td><span class="dot ${t.status === "ok" ? "on" : "off"}"></span>${t.status === "running" ? "运行中" : t.status === "ok" ? "成功" : "失败"}</td>
+          <td class="hist-detail" title="${esc(t.detail || "")}">${esc((t.detail || "").slice(0, 120))}</td>
+        </tr>`).join("")}</tbody></table>` : `<div class="empty-tip">还没有定时任务运行记录</div>`;
+    }
+
+    const sbox = $("#hi-shots");
+    const list = (screens && screens.screens) || [];
+    $("#hi-shot-count").textContent = list.length ? `共 ${list.length} 张` : "";
+    sbox.innerHTML = list.length ? `<div class="shot-grid">${list.map(s => `
+      <div class="shot-cell" data-device="${esc(s.device)}" data-name="${esc(s.name)}"
+           title="${esc(s.device)} · ${esc(s.name)}（${_fmtTs(s.ts)}，${Math.round(s.size / 1024)}KB）">
+        <img loading="lazy" src="/api/screens/view?device=${encodeURIComponent(s.device)}&name=${encodeURIComponent(s.name)}" alt="">
+        <div class="shot-meta">${_fmtTs(s.ts).slice(0, 11)}</div>
+      </div>`).join("")}</div>` : `<div class="empty-tip">还没有截图：在流程里加「截图存档」节点跑一次</div>`;
+    $$(".shot-cell", sbox).forEach(cell => cell.onclick = () => {
+      const url = `/api/screens/view?device=${encodeURIComponent(cell.dataset.device)}&name=${encodeURIComponent(cell.dataset.name)}`;
+      showModal(`截图 · ${cell.dataset.name}`,
+        `<img src="${url}" style="max-width:100%;max-height:70vh;display:block;margin:0 auto">`);
+    });
+  };
+
+  $("#hi-refresh").onclick = loadAll;
+  await loadAll();
 }
 
 // ---------------------------------------------------------------- 弹窗

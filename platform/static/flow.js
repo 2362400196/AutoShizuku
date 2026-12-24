@@ -16,11 +16,16 @@ const TYPE_META = {
   ai:         { label: "AI图片理解", color: "#13a8a8" },
   ai_region:  { label: "大模型理解", color: "#4a90d9" },
   ai_number:  { label: "数字判断",   color: "#1f7fb8" },
+  find_tap:   { label: "找图点击",   color: "#b8860b" },
+  wait_image: { label: "等待画面",   color: "#5a8fbf" },
+  var:        { label: "变量",       color: "#6a5acd" },
+  if_var:     { label: "条件判断",   color: "#8f4fbf" },
+  stop:       { label: "终止",       color: "#c22f2f" },
   loop:       { label: "循环",       color: "#c2185b" },
   key:        { label: "按键",       color: "#7c5cd6" },
   open_app:   { label: "打开应用",   color: "#3aa76d" },
 };
-const DECISION_TYPES = ["text", "ai", "ai_region", "ai_number"];
+const DECISION_TYPES = ["text", "ai", "ai_region", "ai_number", "if_var"];
 
 /** 节点出口手柄配置：id / 标签 / 颜色 / 纵向位置比例 */
 function nodeHandles(t) {
@@ -28,12 +33,23 @@ function nodeHandles(t) {
     { id: "loop", label: "循环", color: "#e0912f", y: 0.32 },
     { id: "done", label: "完成", color: "#4a90d9", y: 0.72 },
   ];
+  if (t === "find_tap") return [
+    { id: "found",  label: "找到", color: "#3aa76d", y: 0.32 },
+    { id: "missed", label: "未找到", color: "#d9534f", y: 0.72 },
+  ];
+  if (t === "wait_image") return [
+    { id: "found",   label: "出现", color: "#3aa76d", y: 0.32 },
+    { id: "timeout", label: "超时", color: "#d9534f", y: 0.72 },
+  ];
   if (isDecision(t)) return [
     { id: "yes", label: "是", color: "#3aa76d", y: 0.32 },
     { id: "no",  label: "否", color: "#d9534f", y: 0.72 },
   ];
   return [{ id: "out", label: "", color: "#b9b3ac", y: 0.5 }];
 }
+/** 全部节点类型的出口手柄汇总（连线颜色/标签查询用） */
+const ALL_HANDLES = {};
+Object.keys(TYPE_META).forEach(t => nodeHandles(t).forEach(h => { ALL_HANDLES[h.id] = h; }));
 const KEY_LABELS = { back: "返回", home: "主页", recents: "最近任务", volume_up: "音量+", volume_down: "音量-" };
 const NODE_W = 196;
 
@@ -89,6 +105,14 @@ function nodeSummary(d) {
     const opw = { gte: "≥", lte: "≤", eq: "=" }[d.op] || "≥";
     return `数字判断·区域「${d.area || "未选"}」${opw}${d.target ?? "?"}`;
   }
+  if (d.nodeType === "find_tap") return `找图「${d.tpl || "未选模板"}」点击 · 阈值 ${d.threshold ?? 0.8}`;
+  if (d.nodeType === "wait_image") return `等画面「${d.tpl || "未选模板"}」出现 · 最多 ${d.timeoutSec ?? 30}s`;
+  if (d.nodeType === "var") return `变量「${d.name || "未填"}」${d.mode === "add" ? "累加" : "设为"} ${d.value ?? 0}`;
+  if (d.nodeType === "if_var") {
+    const opw = { gte: "≥", lte: "≤", eq: "=", ne: "≠" }[d.op] || "≥";
+    return `条件·「${d.name || "未填"}」${opw}${d.value ?? 0}`;
+  }
+  if (d.nodeType === "stop") return `终止流程${d.message ? `·${String(d.message).slice(0, 12)}` : ""}`;
   if (d.nodeType === "loop") return `循环 ${d.times || 3} 次（循环体末尾连回本节点）`;
   return "";
 }
@@ -107,6 +131,11 @@ function defaultParams(type) {
   if (type === "ai") return { prompt: "", retryTimes: 1, intervalMs: 2000 };
   if (type === "ai_region") return { area: "", prompt: "", expected: "", retryTimes: 1, intervalMs: 2000 };
   if (type === "ai_number") return { area: "", prompt: "", op: "gte", target: 0, retryTimes: 1, intervalMs: 2000 };
+  if (type === "find_tap") return { tpl: "", threshold: 0.8, retryTimes: 1, intervalMs: 1500, jitter: 0 };
+  if (type === "wait_image") return { tpl: "", threshold: 0.8, timeoutSec: 30, intervalMs: 1500 };
+  if (type === "var") return { name: "", mode: "set", value: 1 };
+  if (type === "if_var") return { name: "", op: "gte", value: 1 };
+  if (type === "stop") return { message: "" };
   if (type === "loop") return { times: 3 };
   return {};
 }
@@ -502,12 +531,16 @@ function loadV2(flow) {
 
 async function renderFlows(view) {
   await loadDevicesList();
-  // 预加载所有设备的点位/区域库，供节点编辑器引用下拉使用
-  FL._refData = { points: {}, areas: {} };
+  // 预加载所有设备的点位/区域/模板图库，供节点编辑器引用下拉使用
+  FL._refData = { points: {}, areas: {}, tpls: {} };
   await Promise.all(DEVICES.map(async d => {
     const r = await loadPointsFor(d.deviceId);
     Object.assign(FL._refData.points, r.points || {});
     Object.assign(FL._refData.areas, r.areas || {});
+    try {
+      const t = await api(`/api/templates?device=${encodeURIComponent(d.deviceId)}`);
+      (t.templates || []).forEach(x => { FL._refData.tpls[x.name] = x; });
+    } catch (e) { /* ignore */ }
   }));
   view.innerHTML = `
     <div class="page-title">流程编排</div>
@@ -585,7 +618,7 @@ function renderFlowListActive() {
 }
 
 // ---- 工具条 ----
-const ADD_MENU = ["start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot", "flow", "text", "ai", "ai_region", "ai_number", "loop", "key", "open_app"];
+const ADD_MENU = ["start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot", "flow", "text", "ai", "ai_region", "ai_number", "find_tap", "wait_image", "var", "if_var", "loop", "key", "open_app", "stop"];
 
 function renderToolbar() {
   const tb = $("#fl-toolbar");
@@ -648,6 +681,10 @@ function validateFlow() {
     if (n.nodeType === "ai_region" && !String(n.prompt || "").trim()) return `节点「${label}」未填写提示词`;
     if (n.nodeType === "ai_number" && !String(n.area || "").trim()) return `节点「${label}」未选择识别区域（先到取点工具框选）`;
     if (n.nodeType === "ai_number" && !(+n.target > 0) && n.op !== "lte") return `节点「${label}」目标数值无效`;
+    if (n.nodeType === "find_tap" && !String(n.tpl || "").trim()) return `节点「${label}」未选择模板图（点开节点截取）`;
+    if (n.nodeType === "wait_image" && !String(n.tpl || "").trim()) return `节点「${label}」未选择模板图（点开节点截取）`;
+    if (n.nodeType === "var" && !String(n.name || "").trim()) return `节点「${label}」未填写变量名`;
+    if (n.nodeType === "if_var" && !String(n.name || "").trim()) return `节点「${label}」未填写变量名`;
     if (n.nodeType === "loop" && (!(+n.times > 0))) return `节点「${label}」循环次数无效`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
     if (n.nodeType === "input_text" && !String(n.text || "").trim()) return `节点「${label}」未填写要输入的文字`;
@@ -733,8 +770,8 @@ function redrawEdges(tempLine) {
   const svg = $("#fl-edges");
   if (!svg) return;
   let html = "";
-  const colorOf = h => (nodeHandles("loop").concat(nodeHandles("text")).find(x => x.id === h) || { color: "#b9b3ac" }).color;
-  const labelOf = h => (nodeHandles("loop").concat(nodeHandles("text")).find(x => x.id === h) || { label: "" }).label;
+  const colorOf = h => (ALL_HANDLES[h] || { color: "#b9b3ac" }).color;
+  const labelOf = h => (ALL_HANDLES[h] || { label: "" }).label;
   for (const e of FL.edges) {
     const a = handlePos(e.source, e.sourceHandle || "out");
     const b = handlePos(e.target, "in");
@@ -1026,6 +1063,16 @@ async function openToolLibrary() {
           <span class="tpl-meta">等待屏幕出现指定文字（无障碍服务，出现 → 是）</span></div>
         <div class="tpl-actions"><button class="btn tiny orange" data-builtin="text">插入画布</button></div>
       </div>
+      <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">🔍 找图点击</span>
+          <span class="tpl-meta">截一张小图当模板，执行时整屏找它并点中心——不依赖大模型，快且免费</span></div>
+        <div class="tpl-actions"><button class="btn tiny orange" data-builtin="find_tap">插入画布</button></div>
+      </div>
+      <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">⏳ 等待画面</span>
+          <span class="tpl-meta">等某个画面元素（模板图）出现再继续，超时走「超时」出口——加载等待专用</span></div>
+        <div class="tpl-actions"><button class="btn tiny orange" data-builtin="wait_image">插入画布</button></div>
+      </div>
     </div>
     <div class="tpl-tip">大模型理解/数字判断执行时用「设置」页里当前账号配置的大模型；未选区域或未填提示词会在节点里补填。</div>
     <div style="margin:14px 0 6px"><b>工具</b></div>
@@ -1065,8 +1112,13 @@ async function openToolLibrary() {
                              retryTimes: 1, intervalMs: 2000, position: { x: 0, y: 0 } }], edges: [] },
       text: { nodes: [{ id: "t1", type: "text", keyword: "", retryTimes: 15, intervalMs: 2000,
                         position: { x: 0, y: 0 } }], edges: [] },
+      find_tap: { nodes: [{ id: "t1", type: "find_tap", tpl: "", threshold: 0.8, retryTimes: 1,
+                            intervalMs: 1500, jitter: 0, position: { x: 0, y: 0 } }], edges: [] },
+      wait_image: { nodes: [{ id: "t1", type: "wait_image", tpl: "", threshold: 0.8, timeoutSec: 30,
+                              intervalMs: 1500, position: { x: 0, y: 0 } }], edges: [] },
     };
-    const names = { ai_region: "大模型理解", ai_number: "数字判断", text: "文字识别" };
+    const names = { ai_region: "大模型理解", ai_number: "数字判断", text: "文字识别",
+                    find_tap: "找图点击", wait_image: "等待画面" };
     if (fragMap[kind]) {
       insertToolFragment({ version: 2, ...fragMap[kind] }, names[kind]);
       closeFlModal();
@@ -1212,6 +1264,18 @@ async function openNodeEditor(id) {
         </div>
       </div>` : ""}
       ${nodeFieldsHtml(n)}
+      ${n.nodeType !== "start" ? `
+      <div class="ne-common">
+        <div class="field-row">
+          <div class="field"><label>失败重试次数（0=不重试，接口抖动/偶发失败时建议 1~3）</label>
+            <input id="ne-f-retries" type="number" min="0" max="5" value="${n.retries ?? 0}"></div>
+          <div class="field"><label>重试耗尽后</label>
+            <select id="ne-f-failaction">
+              <option value="stop" ${(n.failAction || "stop") === "stop" ? "selected" : ""}>停止流程</option>
+              <option value="continue" ${n.failAction === "continue" ? "selected" : ""}>跳过，继续下一节点</option>
+            </select></div>
+        </div>
+      </div>` : ""}
       ${n.nodeType === "ai_region" ? `
       <div class="ne-airtest">
         <div class="ne-pick-bar">
@@ -1273,6 +1337,21 @@ async function openNodeEditor(id) {
         btn.disabled = false; btn.textContent = "▶ 测试识别";
       }
     };
+  }
+
+  // 找图/等画面节点：打开模板图库（截图 → 拖拽框选 → 命名保存 → 回填选中）
+  if ($("#ne-tpl-mgr")) {
+    $("#ne-tpl-mgr").onclick = () => openTplManager(name => {
+      const sel = $("#ne-f-tpl");
+      if (sel && name) {
+        if (![...sel.options].some(o => o.value === name)) {
+          const o = document.createElement("option");
+          o.value = name; o.textContent = `模板·${name}`;
+          sel.appendChild(o);
+        }
+        sel.value = name;
+      }
+    });
   }
 
   $("#ne-ok").onclick = () => {
@@ -1363,6 +1442,8 @@ function nodeFieldsHtml(n) {
     .concat(Object.keys(refData.points || {}).map(k => `<option value="${esc(k)}" ${sel === k ? "selected" : ""}>点位·${esc(k)}</option>`)).join("");
   const areaOpts = (sel) => ["<option value=''>（不引用）</option>"]
     .concat(Object.keys(refData.areas || {}).map(k => `<option value="${esc(k)}" ${sel === k ? "selected" : ""}>区域·${esc(k)}</option>`)).join("");
+  const tplOpts = (sel) => ["<option value=''>（未选择模板）</option>"]
+    .concat(Object.keys(refData.tpls || {}).map(k => `<option value="${esc(k)}" ${sel === k ? "selected" : ""}>模板·${esc(k)}</option>`)).join("");
 
   if (n.nodeType === "tap") return `
     <div class="field"><label>点位引用（取点工具保存的点位）</label>
@@ -1473,6 +1554,59 @@ function nodeFieldsHtml(n) {
       <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
     </div>
     <div class="field-tip">典型用法（部落冲突搜资源）：「否」出口连回搜索对手的节点，「是」出口连进攻步骤。模型回答「50万」会自动换算成 500000 再比较；识别不到数字按不满足处理。</div>`;
+  if (n.nodeType === "find_tap" || n.nodeType === "wait_image") return `
+    <div class="field"><label>模板图（在截图上框选的小图，执行时整屏找它，不依赖大模型）</label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <select id="ne-f-tpl" style="flex:1">${tplOpts(n.tpl)}</select>
+        <button class="btn tiny orange" id="ne-tpl-mgr">📷 截模板</button>
+      </div></div>
+    <div class="field"><label>匹配阈值（0.3~0.99，越高越严格，建议 0.75~0.85）</label>
+      <input id="ne-f-threshold" type="number" step="0.01" min="0.3" max="0.99" value="${n.threshold ?? 0.8}"></div>
+    ${n.nodeType === "find_tap" ? `
+    <div class="field-row">
+      <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
+      <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="300" max="60000" value="${n.intervalMs ?? 1500}"></div>
+    </div>
+    <div class="field"><label>点击随机偏移 ±px（防检测建议 5~20）</label>
+      <input id="ne-f-jitter" type="number" min="0" max="200" value="${n.jitter ?? 0}"></div>` : `
+    <div class="field-row">
+      <div class="field"><label>最长等待(秒)</label><input id="ne-f-timeout" type="number" min="2" max="600" value="${n.timeoutSec ?? 30}"></div>
+      <div class="field"><label>轮询间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="300" max="10000" value="${n.intervalMs ?? 1500}"></div>
+    </div>`}
+    <div class="field-tip">${n.nodeType === "find_tap"
+      ? "典型用法：截「搜索按钮」小图 → 找到就点它的中心，界面挪了也能点准。找到走「找到」，全没找到走「未找到」。"
+      : "典型用法：等加载图消失 / 等结算界面出现再继续。出现走「出现」，超时走「超时」（可连到重试逻辑）。"}
+    点击「📷 截模板」打开模板图库：获取截图 → 拖拽框选 → 命名保存。</div>`;
+  if (n.nodeType === "var") return `
+    <div class="field"><label>变量名（流程内共享，如：局数、失败次数）</label>
+      <input id="ne-f-vname" maxlength="20" value="${esc(n.name || "")}" placeholder="如：局数"></div>
+    <div class="field-row">
+      <div class="field"><label>操作</label>
+        <select id="ne-f-vmode">
+          <option value="set" ${(n.mode || "set") === "set" ? "selected" : ""}>设为</option>
+          <option value="add" ${n.mode === "add" ? "selected" : ""}>累加（计数器）</option>
+        </select></div>
+      <div class="field"><label>数值</label><input id="ne-f-vvalue" type="number" step="1" value="${n.value ?? 1}"></div>
+    </div>
+    <div class="field-tip">累加模式：变量当前值 + 数值（如每打完一局 +1）。配合「条件判断」实现打完 N 局自动停。</div>`;
+  if (n.nodeType === "if_var") return `
+    <div class="field"><label>变量名（须与「变量」节点里填的一致）</label>
+      <input id="ne-f-vname" maxlength="20" value="${esc(n.name || "")}" placeholder="如：局数"></div>
+    <div class="field-row">
+      <div class="field"><label>比较方式</label>
+        <select id="ne-f-vop">
+          <option value="gte" ${(n.op || "gte") === "gte" ? "selected" : ""}>≥ 不少于</option>
+          <option value="lte" ${n.op === "lte" ? "selected" : ""}>≤ 不超过</option>
+          <option value="eq" ${n.op === "eq" ? "selected" : ""}>= 等于</option>
+          <option value="ne" ${n.op === "ne" ? "selected" : ""}>≠ 不等于</option>
+        </select></div>
+      <div class="field"><label>目标数值</label><input id="ne-f-vvalue" type="number" step="1" value="${n.value ?? 1}"></div>
+    </div>
+    <div class="field-tip">满足走「是」，不满足走「否」。例：变量「局数」累加后判断 ≥10，「是」连「终止」节点收工。</div>`;
+  if (n.nodeType === "stop") return `
+    <div class="field"><label>终止说明（可选，会写进执行日志）</label>
+      <input id="ne-f-stopmsg" maxlength="60" value="${esc(n.message || "")}" placeholder="如：今日 10 局已打完"></div>
+    <div class="field-tip">执行到这里立刻结束整个流程（视为正常完成）。</div>`;
   if (n.nodeType === "loop") return `
     <div class="field"><label>循环次数（循环体执行几遍后走「完成」出口）</label>
       <input id="ne-f-times" type="number" min="1" max="9999" value="${n.times ?? 3}"></div>
@@ -1483,6 +1617,13 @@ function nodeFieldsHtml(n) {
 
 function readNodeFields(n) {
   const g = id => $(`#ne-f-${id}`);
+  // 通用失败重试字段（start 节点没有）
+  if (n.nodeType !== "start") {
+    const rEl = $("#ne-f-retries");
+    if (rEl) n.retries = Math.max(0, Math.min(5, Math.round(+rEl.value || 0)));
+    const faEl = $("#ne-f-failaction");
+    if (faEl) n.failAction = faEl.value;
+  }
   if (n.nodeType === "tap") {
     n.point = g("point")?.value || ""; n.area = g("area")?.value || "";
     n.x = +g("x").value || 0.5; n.y = +g("y").value || 0.5;
@@ -1535,9 +1676,200 @@ function readNodeFields(n) {
     n.target = +g("target").value || 0;
     n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
     n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
+  } else if (n.nodeType === "find_tap" || n.nodeType === "wait_image") {
+    n.tpl = g("tpl")?.value || "";
+    n.threshold = Math.min(0.99, Math.max(0.3, +g("threshold").value || 0.8));
+    n.intervalMs = Math.max(300, Math.round(+g("interval").value || 1500));
+    if (n.nodeType === "find_tap") {
+      n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
+      n.jitter = Math.max(0, Math.round(+g("jitter").value || 0));
+    } else {
+      n.timeoutSec = Math.max(2, Math.min(600, Math.round(+g("timeout").value || 30)));
+    }
+  } else if (n.nodeType === "var") {
+    n.name = g("vname").value.trim();
+    n.mode = g("vmode").value;
+    n.value = +g("vvalue").value || 0;
+  } else if (n.nodeType === "if_var") {
+    n.name = g("vname").value.trim();
+    n.op = g("vop").value;
+    n.value = +g("vvalue").value || 0;
+  } else if (n.nodeType === "stop") {
+    n.message = g("stopmsg").value.trim();
   } else if (n.nodeType === "loop") {
     n.times = Math.max(1, Math.round(+g("times").value || 3));
   }
+}
+
+/** 图片上归一化坐标（取点/框选共用）：返回 {x,y}（0~1）或 null */
+function imgNormPoint(img, e) {
+  if (!img || !img.naturalWidth) return null;
+  const r = img.getBoundingClientRect();
+  const scale = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  const drawW = img.naturalWidth * scale, drawH = img.naturalHeight * scale;
+  const offX = r.left + (r.width - drawW) / 2, offY = r.top + (r.height - drawH) / 2;
+  const x = (e.clientX - offX) / drawW, y = (e.clientY - offY) / drawH;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+  return { x, y };
+}
+
+/** 模板图库对话框：选设备截图 → 拖拽框选小图 → 命名保存；已保存模板可选用/删除。
+ *  保存成功后回调 onPick(模板名)（供找图/等画面节点回填）。 */
+async function openTplManager(onPick) {
+  await loadDevicesList();
+  const defRow = FL.runDevRow || (DEVICES.find(d => d.online) || DEVICES[0] || {}).id;
+  openFlModal("模板图库 · 截取模板", `
+    <div class="ne-pick-bar">
+      <select id="tp-dev" style="max-width:150px">${DEVICES.map(d =>
+        `<option value="${d.id}" ${d.id === defRow ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("")}</select>
+      <button class="btn tiny" id="tp-shot">获取截图</button>
+      <span class="ne-pick-hint" id="tp-hint">在截图上按住拖拽，框选一块小图（如按钮/图标）</span>
+    </div>
+    <div class="ne-pick-stage" id="tp-stage" style="display:none;position:relative">
+      <img id="tp-img" draggable="false">
+      <div id="tp-rect" style="display:none;position:absolute;border:2px solid #c9571f;background:rgba(201,87,31,.15);pointer-events:none"></div>
+    </div>
+    <div class="field" style="margin-top:10px"><label>模板名称</label>
+      <input id="tp-name" maxlength="20" placeholder="如：搜索按钮 / 结算图标"></div>
+    <div style="text-align:right"><button class="btn orange" id="tp-save" disabled>保存模板</button></div>
+    <div style="margin:14px 0 6px"><b>已有模板</b></div>
+    <div class="tpl-list" id="tp-list"><div class="empty-tip">加载中…</div></div>`);
+
+  const img = $("#tp-img"), rectEl = $("#tp-rect"), stage = $("#tp-stage");
+  let rect = null;   // 归一化 {x,y,w,h}
+  let downPt = null;
+
+  const curDeviceId = () => {
+    const d = DEVICES.find(x => x.id === +$("#tp-dev").value);
+    return d ? d.deviceId : "";
+  };
+
+  $("#tp-dev").onchange = () => {
+    img.removeAttribute("src");
+    stage.style.display = "none";
+    rect = null; downPt = null;
+    $("#tp-save").disabled = true;
+    renderTplList();
+  };
+
+  $("#tp-shot").onclick = async () => {
+    const rowId = +$("#tp-dev").value;
+    if (!rowId) { toast("请先选择设备", true); return; }
+    try {
+      const resp = await fetch(`/api/devices/${rowId}/screen?q=85&w=1080`, { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      img.src = URL.createObjectURL(await resp.blob());
+      stage.style.display = "block";
+      rect = null; downPt = null;
+      $("#tp-save").disabled = true;
+    } catch (e) { toast("截图失败：" + e.message, true); }
+  };
+
+  img.addEventListener("pointerdown", e => {
+    const p = imgNormPoint(img, e);
+    if (!p) return;
+    downPt = p;
+    e.preventDefault();
+  });
+  img.addEventListener("pointermove", e => {
+    if (!downPt) return;
+    const p = imgNormPoint(img, e);
+    if (!p) return;
+    const x = Math.min(downPt.x, p.x), y = Math.min(downPt.y, p.y);
+    const w = Math.abs(p.x - downPt.x), h = Math.abs(p.y - downPt.y);
+    rect = { x, y, w, h };
+    rectEl.style.display = "block";
+    renderTplRect();
+  });
+  function renderTplRect() {
+    if (!rect || !img.naturalWidth) return;
+    const ir = img.getBoundingClientRect(), sr = stage.getBoundingClientRect();
+    const scale = Math.min(ir.width / img.naturalWidth, ir.height / img.naturalHeight);
+    const drawW = img.naturalWidth * scale, drawH = img.naturalHeight * scale;
+    const offX = ir.left - sr.left + (ir.width - drawW) / 2, offY = ir.top - sr.top + (ir.height - drawH) / 2;
+    rectEl.style.left = (offX + rect.x * drawW) + "px";
+    rectEl.style.top = (offY + rect.y * drawH) + "px";
+    rectEl.style.width = (rect.w * drawW) + "px";
+    rectEl.style.height = (rect.h * drawH) + "px";
+  }
+  img.addEventListener("pointerup", e => {
+    if (!downPt) return;
+    const p = imgNormPoint(img, e) || downPt;
+    rect = {
+      x: Math.min(downPt.x, p.x), y: Math.min(downPt.y, p.y),
+      w: Math.abs(p.x - downPt.x), h: Math.abs(p.y - downPt.y),
+    };
+    downPt = null;
+    if (rect.w < 0.01 || rect.h < 0.01) {
+      rect = null; rectEl.style.display = "none";
+      $("#tp-save").disabled = true;
+      $("#tp-hint").textContent = "框选太小，请重新拖拽一块大点的区域";
+      return;
+    }
+    renderTplRect();
+    $("#tp-save").disabled = false;
+    $("#tp-hint").textContent = `已框选 ${Math.round(rect.w * img.naturalWidth)}×${Math.round(rect.h * img.naturalHeight)}px，填名字后保存`;
+  });
+
+  $("#tp-save").onclick = async () => {
+    if (!rect || !img.naturalWidth) return;
+    const name = $("#tp-name").value.trim();
+    const devId = curDeviceId();
+    if (!name) { toast("请先填写模板名称", true); return; }
+    if (!devId) { toast("请先选择设备", true); return; }
+    const sx = Math.round(rect.x * img.naturalWidth), sy = Math.round(rect.y * img.naturalHeight);
+    const sw = Math.round(rect.w * img.naturalWidth), sh = Math.round(rect.h * img.naturalHeight);
+    if (sw < 8 || sh < 8) { toast("框选太小（至少 8×8 像素）", true); return; }
+    const c = document.createElement("canvas");
+    c.width = sw; c.height = sh;
+    c.getContext("2d").drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    const data = c.toDataURL("image/jpeg", 0.92);
+    const btn = $("#tp-save");
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      const r = await api("/api/templates/save", { method: "POST", body: { device: devId, name, image: data } });
+      toast(r.message || "已保存");
+      if (FL._refData) FL._refData.tpls[name] = { name };
+      renderTplList();
+      if (onPick) { onPick(name); closeFlModal(); }
+    } catch (e) { toast(e.message, true); }
+    btn.disabled = false; btn.textContent = "保存模板";
+  };
+
+  async function renderTplList() {
+    const box = $("#tp-list");
+    if (!box) return;
+    const devId = curDeviceId();
+    if (!devId) { box.innerHTML = `<div class="empty-tip">未选择设备</div>`; return; }
+    let tpls = [];
+    try { tpls = (await api(`/api/templates?device=${encodeURIComponent(devId)}`)).templates || []; } catch (e) { /* ignore */ }
+    if (!tpls.length) { box.innerHTML = `<div class="empty-tip">这台设备还没有模板：获取截图 → 拖拽框选 → 命名保存</div>`; return; }
+    box.innerHTML = tpls.map(t => `
+      <div class="tpl-item" data-name="${esc(t.name)}">
+        <div class="tpl-info" style="flex-direction:row;align-items:center;gap:10px">
+          <img class="tpl-thumb" src="data:image/jpeg;base64,${t.image}" alt="">
+          <div><span class="tpl-name">${esc(t.name)}</span>
+            <span class="tpl-meta">${t.w || "?"}×${t.h || "?"}px</span></div>
+        </div>
+        <div class="tpl-actions">
+          <button class="btn tiny orange" data-pick="${esc(t.name)}">选用</button>
+          <button class="btn tiny danger" data-tpldel="${esc(t.name)}">删除</button>
+        </div>
+      </div>`).join("");
+    $$("[data-pick]", box).forEach(b => b.onclick = () => {
+      if (FL._refData) FL._refData.tpls[b.dataset.pick] = { name: b.dataset.pick };
+      if (onPick) { onPick(b.dataset.pick); closeFlModal(); }
+    });
+    $$("[data-tpldel]", box).forEach(b => b.onclick = async () => {
+      if (!confirm(`删除模板「${b.dataset.tpldel}」？引用它的找图/等画面节点将读不到它`)) return;
+      try {
+        await api(`/api/templates/${encodeURIComponent(b.dataset.tpldel)}?device=${encodeURIComponent(devId)}`, { method: "DELETE" });
+        if (FL._refData) delete FL._refData.tpls[b.dataset.tpldel];
+        toast("已删除"); renderTplList();
+      } catch (e) { toast(e.message, true); }
+    });
+  }
+  renderTplList();
 }
 
 // ---- 轻量弹窗（编辑器/工具库用，避免和全局 showModal 冲突） ----

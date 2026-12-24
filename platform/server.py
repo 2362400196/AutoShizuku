@@ -915,6 +915,41 @@ def _crop_jpeg(jpeg_bytes: bytes, x: float, y: float, w: float, h: float) -> byt
         return jpeg_bytes
 
 
+def _match_template(screen_jpeg: bytes, tpl_bytes: bytes, threshold: float = 0.8):
+    """OpenCV 模板匹配：在整屏截图里找模板小图。
+    返回 (cx, cy, score) 归一化中心坐标（0~1）与相似度；未达阈值返回 None。"""
+    try:
+        import io
+        import cv2
+        import numpy as np
+        from PIL import Image
+        scr = np.asarray(Image.open(io.BytesIO(screen_jpeg)).convert("RGB"))
+        tpl = np.asarray(Image.open(io.BytesIO(tpl_bytes)).convert("RGB"))
+        th, tw = tpl.shape[:2]
+        if th > scr.shape[0] or tw > scr.shape[1] or th < 4 or tw < 4:
+            return None
+        # 平坦度按通道算（纯色块跨通道方差天然很大，整体 std 会误判）
+        if tpl.ndim == 3:
+            tpl_std = float(tpl.reshape(-1, tpl.shape[2]).std(axis=0).max())
+        else:
+            tpl_std = float(tpl.std())
+        if tpl_std < 2.0:
+            # 纯色模板方差为 0，TM_CCOEFF_NORMED 会退化 → 用颜色距离（SQDIFF_NORMED）
+            res = cv2.matchTemplate(scr, tpl, cv2.TM_SQDIFF_NORMED)
+            mn, _, loc, _ = cv2.minMaxLoc(res)   # SQDIFF 取最小值 → minLoc 在第 3 位
+            score = 1.0 - float(mn)
+        else:
+            res = cv2.matchTemplate(scr, tpl, cv2.TM_CCOEFF_NORMED)
+            _, score, _, loc = cv2.minMaxLoc(res)
+        if score < threshold:
+            return None
+        cx = (loc[0] + tw / 2) / scr.shape[1]
+        cy = (loc[1] + th / 2) / scr.shape[0]
+        return (cx, cy, float(score))
+    except Exception:
+        return None
+
+
 def _parse_number(text) -> "int | None":
     """从大模型回答里解析数字，支持「50万」「1.2亿」「1,234,567」等写法。失败返回 None。"""
     import re
@@ -985,23 +1020,31 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         return False, [f"无法从设备信息解析分辨率：{info[:200]}"]
     W, H = size
 
-    # 点位库 / 区域库（当前设备）
-    points_map, areas_map = {}, {}
+    # 点位库 / 区域库 / 模板图库（当前设备）
+    points_map, areas_map, tpl_map = {}, {}, {}
     conn = db()
-    rows = conn.execute("SELECT kind, name, data FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area')",
+    rows = conn.execute("SELECT kind, name, data FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area','tpl')",
                         (dev["user_id"], dev["device_id"])).fetchall()
     conn.close()
     for r in rows:
         try:
             data = json.loads(r["data"])
         except Exception:
-            pass
+            data = None
         if r["kind"] == "point":
             points_map[r["name"]] = data
         elif r["kind"] == "area":
             areas_map[r["name"]] = data
+        elif r["kind"] == "tpl":
+            try:
+                tpl_map[r["name"]] = base64.b64decode((data or {}).get("image") or "")
+            except Exception:
+                pass
 
-    log = [f"设备分辨率 {W}×{H}，整图循环 {loops} 次，点位 {len(points_map)} 个 / 区域 {len(areas_map)} 个"]
+    log = [f"设备分辨率 {W}×{H}，整图循环 {loops} 次，点位 {len(points_map)} 个 / 区域 {len(areas_map)} 个 / 模板 {len(tpl_map)} 个"]
+
+    # 流程级变量（var / if_var 节点用，整个 run 期间共享；子流程各自独立）
+    vars = {}
 
     # 循环节点状态：node_id -> 已执行圈数
     loop_state = {}
@@ -1290,6 +1333,115 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
                 if i < retry - 1:
                     await asyncio.sleep(interval)
             return ("next", "yes" if yes else "no")
+        if t == "find_tap":
+            # 找图点击：整屏找模板小图，命中点其中心。传统模板匹配，不依赖大模型，快且免费。
+            tpl_name = str(n.get("tpl") or "").strip()
+            if not tpl_name:
+                return ("error", "找图节点未选择模板图（先在节点里截取模板）")
+            if tpl_name not in tpl_map:
+                return ("error", f"模板「{tpl_name}」不存在（当前设备的模板库）")
+            try:
+                threshold = min(0.99, max(0.3, float(n.get("threshold") or 0.8)))
+            except (TypeError, ValueError):
+                threshold = 0.8
+            retry = max(1, min(50, int(n.get("retryTimes") or 1)))
+            interval = max(300, min(60000, int(n.get("intervalMs") or 1500))) / 1000
+            jit = max(0, min(200, int(n.get("jitter") or 0)))
+            hit = None
+            for i in range(retry):
+                try:
+                    shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                                 quality=85, max_width=1080)
+                except Exception as e:
+                    return ("error", f"找图取截图失败：{e}")
+                hit = _match_template(shot["bytes"], tpl_map[tpl_name], threshold)
+                if hit:
+                    break
+                if i < retry - 1:
+                    await asyncio.sleep(interval)
+            if not hit:
+                log.append(f"找图「{tpl_name}」阈值 {threshold:.2f}，尝试 {retry} 次未命中 → 走「未找到」")
+                return ("next", "missed")
+            cx, cy, score = hit
+            x, y = round(cx * W), round(cy * H)
+            if jit:
+                import random as _rnd
+                x = max(0, min(W - 1, x + _rnd.randint(-jit, jit)))
+                y = max(0, min(H - 1, y + _rnd.randint(-jit, jit)))
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "tap", {"x": x, "y": y}, timeout=30)
+            log.append(f"找图「{tpl_name}」命中（相似度 {score:.2f}）→ 点击 ({x}, {y})"
+                       + (f"（随机偏移 ±{jit}px）" if jit else ""))
+            return ("next", "found")
+        if t == "wait_image":
+            # 等待画面出现：轮询找模板图直到出现或超时。出现 → 出口；超时 → 超时出口。
+            tpl_name = str(n.get("tpl") or "").strip()
+            if not tpl_name:
+                return ("error", "等待画面节点未选择模板图（先在节点里截取模板）")
+            if tpl_name not in tpl_map:
+                return ("error", f"模板「{tpl_name}」不存在（当前设备的模板库）")
+            try:
+                threshold = min(0.99, max(0.3, float(n.get("threshold") or 0.8)))
+            except (TypeError, ValueError):
+                threshold = 0.8
+            timeout = max(2, min(600, int(n.get("timeoutSec") or 30)))
+            interval = max(300, min(10000, int(n.get("intervalMs") or 1500))) / 1000
+            deadline = time.time() + timeout
+            hit, i = None, 0
+            while True:
+                i += 1
+                try:
+                    shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                                 quality=85, max_width=1080)
+                except Exception as e:
+                    return ("error", f"等待画面取截图失败：{e}")
+                hit = _match_template(shot["bytes"], tpl_map[tpl_name], threshold)
+                if hit or time.time() >= deadline:
+                    break
+                await asyncio.sleep(interval)
+            if hit:
+                log.append(f"等画面「{tpl_name}」出现（第 {i} 次，相似度 {hit[2]:.2f}，{timeout}s 内）→ 走「出现」")
+                return ("next", "found")
+            log.append(f"等画面「{tpl_name}」{timeout} 秒未出现 → 走「超时」")
+            return ("next", "timeout")
+        if t == "var":
+            # 变量节点：设置(set)或累加(add)一个流程级变量
+            name = str(n.get("name") or "").strip()
+            if not name:
+                return ("error", "变量节点未填写变量名")
+            mode = str(n.get("mode") or "set")
+            try:
+                val = float(n.get("value") or 0)
+            except (TypeError, ValueError):
+                val = 0
+            if mode == "add":
+                vars[name] = vars.get(name, 0) + val
+            else:
+                vars[name] = val
+            log.append(f"变量「{name}」{'累加 ' + str(val) + ' → ' if mode == 'add' else '设为 '}{vars[name]}")
+            return ("next", "out")
+        if t == "if_var":
+            # 变量条件判断：比较流程级变量与目标值 → 是/否 出口。打完 N 局就停、连续失败 N 次重来。
+            name = str(n.get("name") or "").strip()
+            if not name:
+                return ("error", "条件判断节点未填写变量名")
+            op = str(n.get("op") or "gte")
+            if op not in ("gte", "lte", "eq", "ne"):
+                op = "gte"
+            try:
+                target = float(n.get("value") or 0)
+            except (TypeError, ValueError):
+                target = 0
+            cur = vars.get(name, 0)
+            _opfn = {"gte": lambda v: v >= target, "lte": lambda v: v <= target,
+                     "eq": lambda v: v == target, "ne": lambda v: v != target}[op]
+            op_word = {"gte": "≥", "lte": "≤", "eq": "=", "ne": "≠"}[op]
+            yes = _opfn(cur)
+            log.append(f"条件判断 变量「{name}」当前 {cur} {op_word} {target:g} → {'满足' if yes else '不满足'}")
+            return ("next", "yes" if yes else "no")
+        if t == "stop":
+            # 终止流程：立刻结束整个流程（视为正常结束）
+            msg = str(n.get("message") or "流程已终止").strip() or "流程已终止"
+            return ("stop", f"「终止」节点触发：{msg}")
         if t == "text":
             keyword = str(n.get("keyword") or "").strip()
             if not keyword:
@@ -1316,7 +1468,8 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         return ("error", f"未知节点类型 {t}")
 
     steps = 0
-    _exit_words = {"yes": "满足", "no": "不满足", "loop": "循环", "done": "完成"}
+    _exit_words = {"yes": "满足", "no": "不满足", "loop": "循环", "done": "完成",
+                   "found": "命中", "missed": "未找到", "timeout": "超时"}
     for lap in range(1, loops + 1):
         if loops > 1:
             log.append(f"—— 第 {lap}/{loops} 轮 ——")
@@ -1328,9 +1481,31 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             n = nodes.get(cur)
             if n is None:
                 return False, log + [f"边指向不存在的节点 {cur}，已中止"]
-            kind, extra = await exec_node(n, prev_id=prev)
+            # 通用失败重试：retries 次数 + failAction（stop=停止 / continue=跳过继续）
+            retries = max(0, min(5, int(n.get("retries") or 0)))
+            fail_action = str(n.get("failAction") or "stop")
+            attempt = 0
+            while True:
+                try:
+                    kind, extra = await exec_node(n, prev_id=prev)
+                except Exception as e:
+                    # 设备调用抛异常（离线/超时等）转成可重试的错误结果
+                    kind, extra = "error", str(e)
+                if kind == "error" and attempt < retries:
+                    attempt += 1
+                    log.append(f"节点「{n.get('name') or n.get('type')}」失败（{str(extra)[:80]}）"
+                               f"→ 重试 {attempt}/{retries}")
+                    await asyncio.sleep(1)
+                    continue
+                break
             if kind == "error":
-                return False, log + [f"节点「{n.get('name') or n.get('type')}」执行失败：{extra}"]
+                if fail_action == "continue":
+                    log.append(f"节点「{n.get('name') or n.get('type')}」执行失败：{extra}（按配置跳过，继续执行）")
+                    kind, extra = "next", "out"
+                else:
+                    return False, log + [f"节点「{n.get('name') or n.get('type')}」执行失败：{extra}"]
+            if kind == "stop":
+                return True, log + [extra]
             if kind == "abort":
                 return True, log + [f"「{n.get('name') or n.get('type')}」不满足，流程中止"]
             nxt = _flow_exit_edges(flow, cur, extra)
@@ -1740,6 +1915,126 @@ async def api_ai_region_test(request: web.Request):
                     "image": f"data:image/jpeg;base64,{crop_b64}",
                     "cropSize": None})
 
+# ---------------------------------------------------------------- 模板图库 / 执行记录 / 截图存档
+
+async def api_templates(request: web.Request):
+    user = require_user(request)
+    scope = request.query.get("device", "")
+    conn = db()
+    rows = conn.execute("SELECT name, data, updated_at FROM user_data WHERE user_id=? AND kind='tpl' AND scope=?"
+                        " ORDER BY updated_at DESC", (user["id"], scope)).fetchall()
+    conn.close()
+    tpls = []
+    for r in rows:
+        try:
+            d = json.loads(r["data"])
+        except Exception:
+            continue
+        tpls.append({"name": r["name"], "image": d.get("image") or "",
+                     "w": d.get("w"), "h": d.get("h"), "updatedAt": r["updated_at"]})
+    return json_ok({"templates": tpls})
+
+async def api_template_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    scope = str(body.get("device") or "").strip()
+    name = str(body.get("name") or "").strip()
+    img = str(body.get("image") or "").strip()
+    if not scope:
+        return json_err("缺少设备标识")
+    if not name:
+        return json_err("缺少模板名称")
+    if img.startswith("data:"):
+        img = img.split(",", 1)[1] if "," in img else ""
+    if not img:
+        return json_err("模板图像数据为空")
+    try:
+        import io
+        from PIL import Image
+        raw = base64.b64decode(img)
+        im = Image.open(io.BytesIO(raw))
+        w, h = im.size
+        if w < 8 or h < 8:
+            return json_err("模板图太小（至少 8×8 像素），框选大一点")
+        im = im.convert("RGB")
+        im.save(buf := io.BytesIO(), format="JPEG", quality=92)
+        raw = buf.getvalue()
+    except Exception as e:
+        return json_err(f"模板图像无效：{e}")
+    conn = db()
+    conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)"
+                 " ON CONFLICT(user_id, kind, scope, name) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                 (user["id"], "tpl", scope, name,
+                  json.dumps({"image": base64.b64encode(raw).decode(), "w": w, "h": h}, ensure_ascii=False),
+                  time.time()))
+    conn.commit()
+    conn.close()
+    log_op(user["id"], scope, "template:save", f"模板「{name}」{w}×{h}")
+    return json_ok(message=f"模板「{name}」已保存（{w}×{h}）")
+
+async def api_template_delete(request: web.Request):
+    user = require_user(request)
+    name = request.match_info["tpl_name"]
+    scope = request.query.get("device", "")
+    conn = db()
+    cur = conn.execute("DELETE FROM user_data WHERE user_id=? AND kind='tpl' AND scope=? AND name=?",
+                       (user["id"], scope, name))
+    conn.commit()
+    conn.close()
+    return json_ok() if cur.rowcount else json_err("模板不存在", 404)
+
+async def api_history(request: web.Request):
+    """执行记录：流程运行通知（op_logs 里的 flow:*）+ 定时任务运行历史"""
+    user = require_user(request)
+    conn = db()
+    frows = conn.execute("SELECT action, device_id, detail, ok, ts FROM op_logs"
+                         " WHERE user_id=? AND action LIKE 'flow:%' ORDER BY ts DESC LIMIT 80",
+                         (user["id"],)).fetchall()
+    trows = conn.execute("SELECT t.name AS task_name, r.started, r.finished, r.status, r.detail"
+                         " FROM task_runs r JOIN tasks t ON t.id=r.task_id"
+                         " WHERE t.user_id=? ORDER BY r.started DESC LIMIT 80", (user["id"],)).fetchall()
+    conn.close()
+    return json_ok({
+        "flows": [{"action": r["action"], "device": r["device_id"], "detail": r["detail"],
+                   "ok": bool(r["ok"]), "ts": r["ts"]} for r in frows],
+        "tasks": [{"task": r["task_name"], "started": r["started"], "finished": r["finished"],
+                   "status": r["status"], "detail": r["detail"]} for r in trows],
+    })
+
+async def api_screens(request: web.Request):
+    user = require_user(request)
+    base = os.path.join(DATA_DIR, "screenshots", str(user["id"]))
+    out = []
+    if os.path.isdir(base):
+        for d in sorted(os.listdir(base)):
+            dp = os.path.join(base, d)
+            if not os.path.isdir(dp):
+                continue
+            for fn in sorted(os.listdir(dp)):
+                if not fn.lower().endswith(".jpg"):
+                    continue
+                fp = os.path.join(dp, fn)
+                try:
+                    st = os.stat(fp)
+                except FileNotFoundError:
+                    continue
+                out.append({"device": d, "name": fn, "ts": st.st_mtime, "size": st.st_size})
+    out.sort(key=lambda x: -x["ts"])
+    return json_ok({"screens": out[:300]})
+
+async def api_screen_view(request: web.Request):
+    user = require_user(request)
+    device = request.query.get("device", "")
+    name = request.query.get("name", "")
+    import re as _re
+    if not _re.fullmatch(r"[A-Za-z0-9_.\-]+", device) or not _re.fullmatch(r"[A-Za-z0-9_.\-]+\.jpg", name):
+        return json_err("参数不合法")
+    fp = os.path.join(DATA_DIR, "screenshots", str(user["id"]), device, name)
+    if not os.path.isfile(fp):
+        return json_err("截图不存在", 404)
+    with open(fp, "rb") as f:
+        return web.Response(body=f.read(), content_type="image/jpeg")
+
 # ---------------------------------------------------------------- 页面
 
 async def index_page(request: web.Request):
@@ -1800,6 +2095,13 @@ def build_app() -> web.Application:
     app.router.add_post("/api/settings/llm/test", api_settings_llm_test)
     app.router.add_post("/api/ai-region/test", api_ai_region_test)
     app.router.add_get("/api/logs", api_logs)
+    # 模板图库 / 执行记录 / 截图存档
+    app.router.add_get("/api/templates", api_templates)
+    app.router.add_post("/api/templates/save", api_template_save)
+    app.router.add_delete("/api/templates/{tpl_name}", api_template_delete)
+    app.router.add_get("/api/history", api_history)
+    app.router.add_get("/api/screens", api_screens)
+    app.router.add_get("/api/screens/view", api_screen_view)
     # 静态与健康
     app.router.add_get("/health", health)
     app.router.add_static("/static/", STATIC_DIR)
