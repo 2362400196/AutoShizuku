@@ -1,13 +1,18 @@
 package com.shizuku.toolbox.ui;
 
+import android.content.Context;
 import android.content.Intent;
+import android.app.NotificationManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -37,6 +42,7 @@ public class OverviewFragment extends Fragment {
     private TextView tvServiceStatus;
     private TextView tvPropsResult;
     private TextView tvLog;
+    private LinearLayout llPermCheck;
     private View dotStatus;
     private MaterialButton btnRequestPermission;
     private MaterialButton btnOpenShizuku;
@@ -68,6 +74,7 @@ public class OverviewFragment extends Fragment {
         tvSelinux = view.findViewById(R.id.tv_selinux);
         tvPermission = view.findViewById(R.id.tv_permission);
         tvServiceStatus = view.findViewById(R.id.tv_service_status);
+        llPermCheck = view.findViewById(R.id.ll_perm_check);
         tvPropsResult = view.findViewById(R.id.tv_props_result);
         tvLog = view.findViewById(R.id.tv_log);
         btnRequestPermission = view.findViewById(R.id.btn_request_permission);
@@ -201,7 +208,112 @@ public class OverviewFragment extends Fragment {
             btnBindService.setEnabled(true);
         }
 
+        rebuildPermCheck();
+
         tvLog.setText(ShizukuState.getLog());
+    }
+
+    // ------------------------------------------------------------ 权限检查清单
+
+    /** 逐项展示自动化所需权限的开关状态，未开启的提供直达入口（新安装引导用） */
+    private void rebuildPermCheck() {
+        if (llPermCheck == null || getView() == null) {
+            return;
+        }
+        Context ctx = requireContext();
+        boolean alive = ShizukuState.isBinderAlive();
+        boolean granted = ShizukuState.isPermissionGranted();
+
+        llPermCheck.removeAllViews();
+        addPermRow(ctx, "Shizuku 授权", alive && granted && !ShizukuState.isPreV11(), () -> {
+            if (!alive) {
+                toast("Shizuku 服务未运行，请先启动 Shizuku");
+            } else {
+                ShizukuState.requestPermission();
+                ShizukuState.log("已发送授权请求，请在 Shizuku 弹窗中点击「允许」");
+            }
+        });
+        addPermRow(ctx, "无障碍服务（find_element / 保活）",
+                UiTreeService.isConnected(),
+                () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        addPermRow(ctx, "悬浮窗权限（悬浮球操控）",
+                Settings.canDrawOverlays(ctx),
+                () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + ctx.getPackageName()))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        addPermRow(ctx, "通知权限（风险确认通知）",
+                notificationEnabled(ctx),
+                () -> startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName())
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        addPermRow(ctx, "安装未知应用（插件页下载安装）",
+                ctx.getPackageManager().canRequestPackageInstalls(),
+                () -> startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ctx.getPackageName()))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        addPermRow(ctx, "忽略电池优化（防后台冻结）",
+                ((PowerManager) ctx.getSystemService(Context.POWER_SERVICE))
+                        .isIgnoringBatteryOptimizations(ctx.getPackageName()),
+                () -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + ctx.getPackageName())));
+                    } catch (Throwable t) {
+                        toast("请到 系统设置 → 省电与电池 手动为本应用设置无限制");
+                    }
+                });
+    }
+
+    private boolean notificationEnabled(Context ctx) {
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        return nm != null && nm.areNotificationsEnabled();
+    }
+
+    private void addPermRow(Context ctx, String label, boolean ok, Runnable jump) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dpPerm(8);
+        row.setLayoutParams(rowLp);
+
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextSize(13);
+        tv.setTextColor(0xFF10201E);
+        row.addView(tv, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView st = new TextView(ctx);
+        st.setText(ok ? "已开启 ✓" : "未开启");
+        st.setTextSize(12);
+        st.setTextColor(ok ? 0xFF2E7D32 : 0xFFB26A00);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.rightMargin = dpPerm(8);
+        row.addView(st, stLp);
+
+        if (!ok) {
+            com.google.android.material.button.MaterialButton btn =
+                    new com.google.android.material.button.MaterialButton(ctx);
+            btn.setText("去开启");
+            btn.setTextSize(12);
+            btn.setInsetTop(dpPerm(2));
+            btn.setInsetBottom(dpPerm(2));
+            btn.setTextColor(0xFFFFFFFF);
+            btn.setBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(0xFF1976D2));
+            btn.setOnClickListener(v -> jump.run());
+            row.addView(btn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        llPermCheck.addView(row);
+    }
+
+    private int dpPerm(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private void onRequestPermissionClicked() {

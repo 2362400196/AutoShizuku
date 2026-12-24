@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -12,8 +13,10 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -22,7 +25,7 @@ import androidx.annotation.Nullable;
 import androidx.core.content.FileProvider;
 import androidx.fragment.app.Fragment;
 
-import com.shizuku.toolbox.BuildConfig;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.mcp.OcrHelper;
 
@@ -67,6 +70,9 @@ public class PluginsFragment extends Fragment {
     private String ocrLatestTag, ocrLatestUrl;
     private volatile int ocrRemoteCmp = 0;
     private boolean fetching;
+
+    private okhttp3.Call downloadCall;
+    private volatile boolean downloading;
 
     @Nullable
     @Override
@@ -142,7 +148,9 @@ public class PluginsFragment extends Fragment {
 
         LinearLayout btnRow = new LinearLayout(requireContext());
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        col.addView(btnRow);
+        btnRow.setGravity(android.view.Gravity.END);
+        col.addView(btnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         card.addView(col);
         llCards.addView(card);
@@ -322,18 +330,20 @@ public class PluginsFragment extends Fragment {
                     + " 并调起系统安装器");
             setBadge(tvOcrBadge, "未安装", R.drawable.bg_badge_warn);
             btnOcrUpdate.setEnabled(true);
+            btnOcrUpdate.setText("下载安装");
         } else {
             int cmp = compareVersion(ocrV, ocrLatestTag);
             ocrRemoteCmp = cmp;
+            btnOcrUpdate.setEnabled(true);   // 始终可点：没新版也能下载 APK（重装/取包）
             if (cmp < 0) {
                 tvOcrNote.setText("发现新版本 " + ocrLatestTag + "（当前 v" + ocrV + "）\n"
                         + "点「下载安装」从 GitHub 下载并调起系统安装器");
                 setBadge(tvOcrBadge, "有新版本", R.drawable.bg_badge_warn);
-                btnOcrUpdate.setEnabled(true);
+                btnOcrUpdate.setText("下载安装");
             } else {
-                tvOcrNote.setText(tvOcrNote.getText() + "\n已是最新版本 ✓");
+                tvOcrNote.setText(tvOcrNote.getText() + "\n已是最新版本 ✓ 点「下载 APK」可重装或取包");
                 setBadge(tvOcrBadge, "已安装", R.drawable.bg_badge_ok);
-                btnOcrUpdate.setEnabled(false);
+                btnOcrUpdate.setText("下载 APK");
             }
         }
         tvSummary.setText("插件与更新 · " + latestLabel);
@@ -341,19 +351,35 @@ public class PluginsFragment extends Fragment {
 
     // ------------------------------------------------------------ 下载与安装
 
+    /**
+     * 下载插件 APK 并调起系统安装器。下载中再点一次 = 取消。
+     */
     private void downloadAndInstall(String url, String tag, Button button) {
+        if (downloading) {
+            // 二次点击 = 取消
+            okhttp3.Call c = downloadCall;
+            if (c != null) {
+                c.cancel();
+            }
+            downloading = false;
+            button.setText("下载安装");
+            toast("已取消下载");
+            return;
+        }
         if (url == null) {
             toast("还没有可用的下载地址（GitHub 检查未成功）");
             return;
         }
         final Context ctx = requireContext().getApplicationContext();
         final String fileName = url.substring(url.lastIndexOf('/') + 1);
-        button.setEnabled(false);
-        button.setText("下载中…");
+        downloading = true;
+        button.setEnabled(true);
+        button.setText("下载中 0%");
 
         executor.execute(() -> {
             File out = null;
             String err = null;
+            boolean canceled = false;
             try {
                 File dir = new File(ctx.getCacheDir(), "apks");
                 if (!dir.exists()) {
@@ -361,7 +387,9 @@ public class PluginsFragment extends Fragment {
                 }
                 out = new File(dir, fileName);
                 Request req = new Request.Builder().url(url).build();
-                try (Response resp = http.newCall(req).execute();
+                okhttp3.Call call = http.newCall(req);
+                downloadCall = call;
+                try (Response resp = call.execute();
                      ResponseBody body = resp.body();
                      FileOutputStream fos = new FileOutputStream(out)) {
                     if (!resp.isSuccessful() || body == null) {
@@ -370,56 +398,100 @@ public class PluginsFragment extends Fragment {
                     long total = body.contentLength();
                     long written = 0;
                     java.io.InputStream in = body.byteStream();
-                    byte[] buf = new byte[8192];
+                    byte[] buf = new byte[65536];
                     int n;
+                    long lastTick = 0;
                     while ((n = in.read(buf)) > 0) {
                         fos.write(buf, 0, n);
                         written += n;
-                        if (total > 0) {
-                            int pct = (int) (written * 100 / total);
+                        final long now = System.currentTimeMillis();
+                        if (now - lastTick > 300) {
+                            lastTick = now;
+                            final String text = total > 0
+                                    ? String.format("下载中 %d%%", written * 100 / total)
+                                    : String.format("下载中 %.1fMB", written / 1048576f);
                             mainHandler.post(() -> {
-                                if (isAdded() && button != null) {
-                                    button.setText("下载中 " + pct + "%");
+                                if (isAdded() && downloading) {
+                                    button.setText(text);
                                 }
                             });
                         }
                     }
                 }
             } catch (Exception e) {
-                err = e.getMessage();
+                if (e instanceof java.io.IOException && e.getMessage() != null
+                        && e.getMessage().contains("Canceled")) {
+                    canceled = true;
+                } else {
+                    err = e.getMessage();
+                }
                 if (out != null) {
                     out.delete();
                 }
             }
             final File fOut = out;
             final String fErr = err;
+            final boolean fCanceled = canceled;
             mainHandler.post(() -> {
+                downloading = false;
+                downloadCall = null;
                 if (!isAdded()) {
                     return;
                 }
-                button.setEnabled(true);
-                button.setText("下载安装");
-                if (fErr != null) {
-                    toast("下载失败：" + fErr);
+                refreshOcrButton();
+                if (fCanceled) {
                     return;
                 }
-                installApk(ctx, fOut);
+                if (fErr != null) {
+                    showOutputDialog("下载失败", fErr + "\n\n文件未落盘，可点击「下载 APK」重试。");
+                    return;
+                }
+                android.util.Log.i("PluginsFragment", "下载完成，调起安装器：" + fOut.getAbsolutePath());
+                installApk(fOut);
             });
         });
     }
 
-    private void installApk(Context ctx, File apk) {
-        Uri uri = FileProvider.getUriForFile(ctx,
-                ctx.getPackageName() + ".fileprovider", apk);
+    /** 按当前版本对比结果恢复下载按钮文案（下载结束/取消后调用） */
+    private void refreshOcrButton() {
+        if (btnOcrUpdate == null || !isAdded()) {
+            return;
+        }
+        String ocrV = installedVersion(OCR_PACKAGE);
+        boolean hasNew = ocrLatestTag != null && ocrLatestUrl != null
+                && (ocrV == null || compareVersion(ocrV, ocrLatestTag) < 0);
+        btnOcrUpdate.setText(hasNew ? "下载安装" : "下载 APK");
+    }
+
+    private void installApk(File apk) {
+        Context ctx = requireContext();
+        // 安装未知应用权限（Android 8+ 按应用授权）：没有就先引导授权
+        if (!ctx.getPackageManager().canRequestPackageInstalls()) {
+            showOutputDialog("需要「安装未知应用」权限",
+                    "系统默认禁止本应用安装下载的 APK。\n\n"
+                            + "下一步：在弹出的页面打开「允许安装此来源的应用」→ 返回后再点一次「下载 APK」即可完成安装。");
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        .setData(Uri.parse("package:" + ctx.getPackageName()))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception e) {
+                toast("请到 系统设置 → 应用 → AutoShizuku → 安装未知应用 手动开启");
+            }
+            return;
+        }
+        // 用 Activity 上下文调起：MIUI/HyperOS 可能拦截后台 Context 启动安装器
         Intent i = new Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .setDataAndType(FileProvider.getUriForFile(ctx,
+                                ctx.getPackageName() + ".fileprovider", apk),
+                        "application/vnd.android.package-archive")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                         | Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
-            ctx.startActivity(i);
+            startActivity(i);
             toast("已调起安装器，请在弹出的页面确认安装");
         } catch (Exception e) {
-            toast("无法调起安装器：" + e.getMessage());
+            showOutputDialog("无法调起安装器", e + "\n\nAPK 已下载到应用缓存，"
+                    + "可到系统设置手动安装，或截图此信息反馈。");
         }
     }
 
@@ -498,8 +570,34 @@ public class PluginsFragment extends Fragment {
 
     private void toast(String message) {
         if (isAdded()) {
-            Toast.makeText(requireContext(), message, Toast.LENGTH_SHORT).show();
+            Toast.makeText(requireContext(), message, Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** 可选中文本的错误详情对话框（Toast 容易被错过） */
+    private void showOutputDialog(String title, String text) {
+        if (!isAdded()) {
+            return;
+        }
+        String content = text.length() > 4000 ? text.substring(0, 4000) + "\n…（已截断）" : text;
+
+        TextView textView = new TextView(requireContext());
+        textView.setText(content);
+        textView.setTypeface(Typeface.MONOSPACE);
+        textView.setTextSize(12);
+        textView.setTextIsSelectable(true);
+        int pad = dp(20);
+        textView.setPadding(pad, dp(12), pad, pad);
+
+        ScrollView scrollView = new ScrollView(requireContext());
+        scrollView.addView(textView, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        new MaterialAlertDialogBuilder(requireContext())
+                .setTitle(title)
+                .setView(scrollView)
+                .setPositiveButton("关闭", null)
+                .show();
     }
 
     @Override
