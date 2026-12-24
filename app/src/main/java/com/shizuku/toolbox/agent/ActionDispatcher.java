@@ -177,15 +177,19 @@ public final class ActionDispatcher {
             r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
             AccessibilityNodeInfo node = f.matches.get(a.selector.index >= 0
                     ? Math.min(a.selector.index, f.matches.size() - 1) : 0);
+            // tap_offset_x/y：相对节点中心的坐标偏移点击。设置后强制走坐标注入，
+            // 用于"锁定不可点文本节点所在行、点行内其他区域"的场景
+            //（如抖音用户列表：以"抖音号：xxx"锁定行，偏移点行左侧进主页）。
+            boolean hasOffset = a.args.has("tap_offset_x") || a.args.has("tap_offset_y");
             boolean clicked = false;
-            if (!longClick && node.isClickable()) {
+            if (!hasOffset && !longClick && node.isClickable()) {
                 clicked = safePerform(node, AccessibilityNodeInfo.ACTION_CLICK);
             }
-            if (longClick && node.isLongClickable()) {
+            if (!hasOffset && longClick && node.isLongClickable()) {
                 clicked = safePerform(node, AccessibilityNodeInfo.ACTION_LONG_CLICK);
             }
             if (!clicked) {
-                // 无障碍点击不被接受 → 坐标兜底
+                // 无障碍点击不被接受 / 指定偏移 → 坐标兜底
                 if (r.resolvedTarget == null) {
                     r.status = S_TARGET_NOT_FOUND;
                     r.error = "节点边界不可用";
@@ -197,6 +201,10 @@ public final class ActionDispatcher {
                     r.status = S_FAILED;
                     r.error = "节点中心坐标缺失，无法兜底点击";
                     return;
+                }
+                if (hasOffset) {
+                    cx += a.argInt("tap_offset_x", 0);
+                    cy += a.argInt("tap_offset_y", 0);
                 }
                 if (longClick) {
                     int dur = a.argInt("duration_ms", 800);

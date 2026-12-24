@@ -23,6 +23,7 @@ import com.shizuku.toolbox.agent.ConditionEvaluator;
 import com.shizuku.toolbox.agent.PerceptionProvider;
 import com.shizuku.toolbox.agent.PlanValidator;
 import com.shizuku.toolbox.agent.TraceRecorder;
+import com.shizuku.toolbox.agent.TrajectoryStore;
 import com.shizuku.toolbox.agent.Verifier;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
@@ -89,8 +90,9 @@ public final class McpCore {
 
     private static final String INSTRUCTIONS =
             "此 MCP 服务运行在一台 Android 手机上，通过 Shizuku 以 shell 身份执行截屏与输入注入，可操控任意前台应用完成 UI 自动化。"
-                    + "推荐主路径（Agent Runtime，延迟最低）：① 先用 agent_get_state 获取真实设备状态（前台应用、可见文本、动作白名单；可传 selector 细看节点、screenshot=true 拿截图、since_version 查变更）；"
-                    + "② 基于状态用 agent_execute_plan 提交一份 5~8 步的 ActionPlan（protocol_version 1.0）：每个动作带 timeout_ms 与 postcondition，"
+                    + "推荐主路径（Agent Runtime，延迟最低）：① 先 agent_skill_list 查轨迹库（设备端 SQLite），命中参数化技能则 agent_skill_run 本地秒级重放，不必重新规划；"
+                    + "② 未命中先用 agent_get_state 获取真实设备状态（前台应用、可见文本、动作白名单；可传 selector 细看节点、screenshot=true 拿截图、since_version 查变更）；"
+                    + "③ 基于状态用 agent_execute_plan 提交一份 5~8 步的 ActionPlan（protocol_version 1.0）：每个动作带 timeout_ms 与 postcondition，"
                     + "手机端本地连续执行并逐步验证，条件不满足自动停止并返回 current_state 供你重新规划；"
                     + "③ 用 wait_until(condition) 等待页面加载，不要固定 sleep；优先用 click_node(selector) 操作控件，tap 坐标只作视觉兜底；"
                     + "④ 用 agent_verify_condition 或计划 completion 确认任务真的完成；"
@@ -337,6 +339,59 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_skill_list\","
+            + "  \"description\": \"【轨迹库】列出设备端已沉淀的技能/轨迹（SQLite 持久化）。两类来源：taught=显式教入的参数化技能；recorded=计划执行成功后自动录制的原始轨迹。优先查库命中则用 agent_skill_run 本地重放（秒级），未命中才现场规划。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"app_package\": {\"type\": \"string\", \"description\": \"可选，按应用包名过滤（如 com.ss.android.ugc.aweme）\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_save\","
+            + "  \"description\": \"【轨迹库】教入/覆盖一条参数化技能。skill 对象：{skill_id(建议 'douyin.动作' 风格), app_package, intent_desc(一句话意图), params:[参数名], steps:[动作模板数组，可含 {param} 占位符，数值占位可放坐标], verify:{终态校验条件}, notes?}。steps 中的动作结构与 agent_execute_plan 的 actions 相同。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill\": {\"type\": \"object\", \"description\": \"技能定义对象\", \"properties\": {"
+            + "        \"skill_id\": {\"type\": \"string\"},"
+            + "        \"app_package\": {\"type\": \"string\"},"
+            + "        \"intent_desc\": {\"type\": \"string\"},"
+            + "        \"params\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},"
+            + "        \"steps\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
+            + "        \"verify\": {\"type\": \"object\"},"
+            + "        \"notes\": {\"type\": \"string\"}"
+            + "      }, \"required\": [\"skill_id\", \"steps\"]}"
+            + "    },"
+            + "    \"required\": [\"skill\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_run\","
+            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数替换 → 走计划执行公共路径 → 成功/失败回写统计。等价于 agent_execute_plan 但无需重新构造计划，命中即秒级重放。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill_id\": {\"type\": \"string\"},"
+            + "      \"params\": {\"type\": \"object\", \"description\": \"参数值，键对应 steps 中的 {param} 占位符；数值可直接替换为坐标等\"},"
+            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"技能内含 high 风险动作时需 true\"}"
+            + "    },"
+            + "    \"required\": [\"skill_id\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_delete\","
+            + "  \"description\": \"【轨迹库】删除一条技能/轨迹。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill_id\": {\"type\": \"string\"}"
+            + "    },"
+            + "    \"required\": [\"skill_id\"]"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_get_state\","
             + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，不要臆测页面。可选参数：selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
@@ -484,7 +539,8 @@ public final class McpCore {
         JSONArray content;
         boolean isError = false;
         try {
-            if (name.startsWith("agent_") && !"agent_execute_plan".equals(name)) {
+            if (name.startsWith("agent_") && !"agent_execute_plan".equals(name)
+                    && !"agent_skill_run".equals(name)) {
                 // 不进全局工具锁：执行中的计划（等待确认/长等待）需要被并发查询、应答与取消
                 if ("agent_cancel_task".equals(name)) {
                     content = toolAgentCancelTask(args);
@@ -498,6 +554,12 @@ public final class McpCore {
                     content = toolAgentGetState(args);
                 } else if ("agent_verify_condition".equals(name)) {
                     content = toolAgentVerifyCondition(args);
+                } else if ("agent_skill_list".equals(name)) {
+                    content = toolAgentSkillList(args);
+                } else if ("agent_skill_save".equals(name)) {
+                    content = toolAgentSkillSave(args);
+                } else if ("agent_skill_delete".equals(name)) {
+                    content = toolAgentSkillDelete(args);
                 } else {
                     throw new ToolFailure("未知工具：" + name);
                 }
@@ -560,6 +622,9 @@ public final class McpCore {
                         break;
                     case "agent_execute_plan":
                         content = toolAgentExecutePlan(args);
+                        break;
+                    case "agent_skill_run":
+                        content = toolAgentSkillRun(args);
                         break;
                     default:
                         throw new ToolFailure("未知工具：" + name);
@@ -938,6 +1003,11 @@ public final class McpCore {
             throw new IllegalArgumentException("缺少参数 plan（ActionPlan JSON 对象，"
                     + "参考 agent_get_state 返回的动作白名单说明）");
         }
+        return formatPlanResult(executePlanJson(planJson));
+    }
+
+    /** 计划执行公共路径：解析 → 执行 → 成功自动录制轨迹。agent_execute_plan 与 agent_skill_run 共用 */
+    private JSONObject executePlanJson(JSONObject planJson) throws Exception {
         // Shizuku 就绪检查下沉到动作层：request_confirmation / a11y 动作等
         // 不依赖 shell 的计划也能执行；shell 动作执行时自会返回 PERMISSION_DENIED
         AgentModels.ActionPlan plan;
@@ -952,6 +1022,118 @@ public final class McpCore {
         } catch (Exception e) {
             throw new ToolFailure("计划执行异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
+        // 成功的计划自动录制进轨迹库（source=recorded，供后续提炼为技能）
+        if ("SUCCESS".equals(out.optString("final_status"))) {
+            try {
+                TrajectoryStore.get().recordRun(planJson);
+            } catch (Throwable t) {
+                Log.w(TAG, "recordRun failed", t);
+            }
+        }
+        return out;
+    }
+
+    /** 技能执行：查库 → 参数替换 → 走计划执行公共路径 → 回写统计。参数支持 {param} 占位；数值参数可放坐标 */
+    private JSONArray toolAgentSkillRun(JSONObject args) throws Exception {
+        String id = args.optString("skill_id", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        TrajectoryStore store = TrajectoryStore.get();
+        JSONObject skill = store.getSkillWithSteps(id);
+        if (skill == null) {
+            throw new ToolFailure("技能不存在：" + id + "（可用 agent_skill_list 查看已有技能，"
+                    + "或用 agent_skill_save 教入新技能）");
+        }
+        JSONArray steps = skill.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            throw new ToolFailure("技能 " + id + " 缺少 steps");
+        }
+        JSONArray actions = TrajectoryStore.applyParams(steps, args.optJSONObject("params"));
+        long ts = System.currentTimeMillis();
+        JSONObject planJson = new JSONObject()
+                .put("protocol_version", "1.0")
+                .put("task_id", "skill-" + ts)
+                .put("plan_id", id.replace('/', '_') + "-r" + ts / 1000)
+                .put("goal", skill.optString("intent_desc", id))
+                .put("confirmed", args.optBoolean("confirmed", false))
+                .put("actions", actions);
+        JSONObject out = executePlanJson(planJson);
+        boolean success = "SUCCESS".equals(out.optString("final_status"));
+        store.recordResult(id, success);
+        JSONArray content = new JSONArray();
+        StringBuilder sb = new StringBuilder();
+        sb.append("技能执行 ").append(id)
+                .append("：final_status=").append(out.optString("final_status", "?"))
+                .append(success ? "（统计 +1 success）" : "（统计 +1 fail）");
+        content.put(textObject(sb.toString()));
+        JSONArray more = formatPlanResult(out);
+        for (int i = 0; i < more.length(); i++) {
+            content.put(more.opt(i));
+        }
+        return content;
+    }
+
+    private JSONArray toolAgentSkillList(JSONObject args) throws Exception {
+        String app = args == null ? "" : args.optString("app_package", "").trim();
+        JSONArray list = TrajectoryStore.get().listSkills(app.isEmpty() ? null : app);
+        JSONArray content = new JSONArray();
+        if (list.length() == 0) {
+            content.put(textObject(app.isEmpty()
+                    ? "轨迹库为空。用 agent_skill_save 教入技能，或执行一次 agent_execute_plan 自动录制。"
+                    : "轨迹库中没有 " + app + " 的技能。"));
+            return content;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("轨迹库共 ").append(list.length()).append(" 条技能：\n");
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject s = list.optJSONObject(i);
+            sb.append(i + 1).append(". ").append(s.optString("skill_id"))
+                    .append(" [").append(s.optString("source")).append("]")
+                    .append(" 成功").append(s.optInt("success_count", 0))
+                    .append("/失败").append(s.optInt("fail_count", 0));
+            String intent = s.optString("intent_desc", "");
+            if (!intent.isEmpty()) {
+                sb.append("  ").append(intent.length() > 40 ? intent.substring(0, 40) + "…" : intent);
+            }
+            JSONArray ps = s.optJSONArray("params");
+            if (ps != null && ps.length() > 0) {
+                sb.append("  参数:").append(ps.toString());
+            }
+            sb.append('\n');
+        }
+        sb.append("用 agent_skill_run 执行（需 params），agent_skill_save 教入/覆盖。");
+        content.put(textObject(sb.toString()));
+        return content;
+    }
+
+    private JSONArray toolAgentSkillSave(JSONObject args) throws Exception {
+        JSONObject skill = args == null ? null : args.optJSONObject("skill");
+        if (skill == null) {
+            throw new IllegalArgumentException("缺少 skill 对象（{skill_id, steps, ...}）");
+        }
+        TrajectoryStore.get().upsertSkill(skill);
+        JSONArray content = new JSONArray();
+        content.put(textObject("技能已保存：" + skill.optString("skill_id")
+                + "（" + (skill.optJSONArray("steps") == null ? 0 : skill.optJSONArray("steps").length())
+                + " 步，参数 " + (skill.optJSONArray("params") == null ? "[]" : skill.optJSONArray("params").toString())
+                + "）。用 agent_skill_run 执行。"));
+        return content;
+    }
+
+    private JSONArray toolAgentSkillDelete(JSONObject args) throws Exception {
+        String id = args == null ? "" : args.optString("skill_id", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        boolean ok = TrajectoryStore.get().deleteSkill(id);
+        JSONArray content = new JSONArray();
+        content.put(textObject(ok ? "已删除技能：" + id : "技能不存在：" + id));
+        return content;
+    }
+
+    /** 结果格式化：截图 / 错误 / 待确认 / 重规划提示 → content。executePlanJson 之后调用 */
+    private JSONArray formatPlanResult(JSONObject out) throws Exception {
         JSONArray content = new JSONArray();
         // capture_screen 动作产生的截图
         JSONArray images = out.optJSONArray("images");

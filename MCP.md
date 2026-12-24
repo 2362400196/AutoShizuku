@@ -51,7 +51,11 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_play` | `name`（必填）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，结束截屏。适合复现用户手动演示的流程。 |
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
-| `agent_execute_plan` | `plan`（ActionPlan JSON） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。 |
+| `agent_execute_plan` | `plan`（ActionPlan JSON） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制轨迹入库（`recorded/<plan_id>`）。 |
+| `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、意图描述、参数、成功/失败统计）。 |
+| `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
+| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`confirmed` | 按参数替换展开模板 → 走计划执行公共路径 → 回写成功/失败统计。秒级重放，优先于重新规划。 |
+| `agent_skill_delete` | `skill_id` | 删除一条技能。 |
 | `agent_get_state` | 无 | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。 |
 | `agent_verify_condition` | `condition`（JSON 条件） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。 |
 | `agent_cancel_task` | `task_id` | 取消一个正在执行的任务计划（可在计划执行中并发调用）。 |
@@ -236,7 +240,7 @@ curl -s "$URL" \
 | 动作 | 参数 | 说明 |
 |---|---|---|
 | `launch_app` | `package`（包名）或 `app`（应用名） | 打开应用 |
-| `click_node` | `selector` | 无障碍点击控件，失败自动回退坐标点击 |
+| `click_node` | `selector`；可选 `tap_offset_x`/`tap_offset_y` | 无障碍点击控件，失败自动回退坐标点击。设置偏移后强制坐标注入（相对节点中心），用于「锁定文本节点所在行，点行内其他区域」（如以「抖音号：xxx」锁定列表行后偏移点行左侧进主页）。 |
 | `long_click_node` | `selector`，`duration_ms` | 长按控件 |
 | `find_node` | `selector` | 只查找不操作，返回候选信息与坐标 |
 | `input_text` | `text`，`submit`，`target_selector`（可选：先点输入框） | 输入文本，支持中文（剪贴板通道） |
@@ -295,3 +299,18 @@ curl -s "$URL" \
 3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
 4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；长计划执行中可用 `agent_task_status` 看进度、`agent_cancel_task` 中途取消；
 5. 高风险动作先向用户说明并获得确认，再以 `confirmed: true` 提交。
+
+### 8.7 轨迹库（技能层）：秒级重放与云端/设备端分工
+
+重复任务不要重新规划。首次成功执行会自动录制轨迹（`recorded/<plan_id>`），云端提炼为 `taught` 技能（`agent_skill_save` 参数化）后，同类请求用 `agent_skill_run` 秒级重放。
+
+**意图层与技能层分工**：
+- 意图层（云端）：「打开抖音」这类短指令意图不唯一（刷视频/搜索/进商城/进主页），云端负责消歧并选定技能、确定参数；
+- 技能层（设备端）：原子技能自含完整前置（launch_app + wait 特征页），跑通到「可由明确 selector/坐标锁定」的最后一步。
+
+**动态绑定约定（关键）**：
+- 步骤模板中 `{param}` 会被 `params` 深度替换；**整串数值占位**（如 `"y": "{user_row_y}"`）支持类型透传，云端可把运行时识别的坐标传入；
+- 设备端 a11y 树**看不到的内容**（如抖音列表行的用户名/抖音号/粉丝指数，只有关注按钮 desc 可见），技能无法自定位——这类「最后一跳」的坐标由云端从截图/find 结果识别后经 `params` 传入；
+- 云端传入前必须用抖音号等唯一标识核对目标（同名账号陷阱），再从识别结果计算坐标。
+
+**实测基准**（K40 / 1220x2712 / 抖音）：`douyin.search_profile` 技能热启动 ~2.6s、冷启动 ~4.5s（对比逐轮 MCP 往返规划的 4min+）。等待列表加载完成的可靠特征是列表内按钮 desc（如「关注按钮」），行内文本不可用作条件。

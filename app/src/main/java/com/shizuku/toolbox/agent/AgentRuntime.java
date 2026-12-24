@@ -43,6 +43,7 @@ public final class AgentRuntime {
         this.dispatcher = new ActionDispatcher(appContext, evaluator);
         this.verifier = new Verifier(evaluator, perception);
         AuditLog.init(appContext);
+        TrajectoryStore.init(appContext);
     }
 
     // ------------------------------------------------------------ 任务取消

@@ -167,7 +167,8 @@ public final class PlanValidator {
         String[][] table = {
                 {"launch_app", "package(包名) 或 app(应用名), wait_ms"},
                 {"click_node", "selector（无障碍点击，失败自动回退坐标点击）"},
-                {"long_click_node", "selector, duration_ms"},
+                {"click_node", "selector；可选 tap_offset_x/y（相对节点中心的偏移，强制坐标注入：锁定文本节点所在行后点行内其他区域）"},
+                {"long_click_node", "selector, duration_ms；同样支持 tap_offset_x/y"},
                 {"find_node", "selector（只查找不操作，返回候选与坐标）"},
                 {"input_text", "text, submit(回车), target_selector(可选：先点输入框)"},
                 {"scroll", "direction(up/down/left/right), distance_px, container_selector"},
