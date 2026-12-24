@@ -110,7 +110,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", history: "执行记录", settings: "平台设置" };
+const PAGE_NAMES = { home: "我的设备", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", history: "执行记录", settings: "平台设置" };
 
 function enterApp() {
   $("#login-root").classList.add("hidden");
@@ -143,54 +143,10 @@ function route() {
 
 // ---------------------------------------------------------------- 首页
 
+// ---------------------------------------------------------------- 首页 · 我的设备（3D 数字孪生，见 devices3d.js）
+
 function renderHome(view) {
-  view.innerHTML = `
-    <div class="page-title">平台首页</div>
-    <div class="page-sub">录制 · 编排 · 回放，三步完成任意应用的手机自动化</div>
-    <div class="hero">
-      <div class="eyebrow">MOBILE AUTOMATION PLATFORM</div>
-      <h2>把重复操作交给流程</h2>
-      <p>操作手机或用手机录制，所有编排流程、编排自动执行。平台不绑定任何一款 App ——
-         购物、账单、四步三方等任务定位，用自动化完成。你的手机经云端中继接入，
-         平台负责用户、设备、任务调度与远程控制，手机端保持零改动。</p>
-      <div class="chips">
-        <span class="chip">实时监控</span><span class="chip">远程控制</span>
-        <span class="chip">高点节点</span><span class="chip">系统链接</span>
-        <span class="chip">定时任务</span><span class="chip">云端中继</span>
-      </div>
-    </div>
-    <div class="steps">
-      <div class="step-card" data-go="devices">
-        <div class="step-num">01</div>
-        <h3>接入设备</h3>
-        <p>手机开启云端中继后，在设备管理里绑定设备 ID 与 MCP 令牌，验证通过即可接入平台，支持多台设备管理。</p>
-        <span class="step-go">前往 →</span>
-      </div>
-      <div class="step-card" data-go="workbench">
-        <div class="step-num">02</div>
-        <h3>实时监控与控制</h3>
-        <p>远程连接手机：实时画面监控，点击画面即可远程操控，支持点击、滑动、返回、主页、打开应用与录制回放。</p>
-        <span class="step-go">前往 →</span>
-      </div>
-      <div class="step-card" data-go="tasks">
-        <div class="step-num">03</div>
-        <h3>定时任务</h3>
-        <p>把录制好的流程编排成定时任务：按间隔或每天定点自动执行，运行历史全程留痕，失败即时可见。</p>
-        <span class="step-go">前往 →</span>
-      </div>
-    </div>
-    <div class="caps-label">CAPABILITIES</div>
-    <div class="caps">
-      <div class="cap"><h4>工作台</h4><p>实时监控、远程控制、帧率调节与录制回放入口，一切核心能力尽在其中。</p></div>
-      <div class="cap"><h4>设备管理</h4><p>多设备接入与在线状态一目了然，设备离线、令牌失效即时提示。</p></div>
-      <div class="cap"><h4>定时任务</h4><p>按间隔或每天定点自动执行录制流程与动作序列，运行历史全程留痕。</p></div>
-      <div class="cap"><h4>智能判断</h4><p>结合 MCP 工具链（界面读取 / 取点 / 无障碍）可对接外部 AI，实现流程中的智能决策。</p></div>
-      <div class="cap"><h4>云端中继</h4><p>手机出站连接云端，无需公网 IP；平台与多台设备任意位置互联。</p></div>
-      <div class="cap"><h4>识别服务</h4><p>无障碍服务与 uiautomator 双通道界面读取，可查元素、可截图，为上层 AI 提供能力。</p></div>
-    </div>`;
-  $$(".step-card", view).forEach(card => {
-    card.onclick = () => { location.hash = "#/" + card.dataset.go; };
-  });
+  Devices3D.render(view);
 }
 
 // ---------------------------------------------------------------- 设备管理
