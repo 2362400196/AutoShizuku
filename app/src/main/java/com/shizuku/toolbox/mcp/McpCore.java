@@ -103,6 +103,7 @@ public final class McpCore {
                     + "② 技能/计划失败时严禁直接报告放弃：返回体自带 current_state（真实前台与可见文本），必须基于它重新规划续作，一次失败不等于任务失败；"
                     + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑，无需云端干预。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
+                    + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（设备端离线 OCR 视觉定位，text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。";
 
@@ -201,6 +202,20 @@ public final class McpCore {
             + "    \"properties\": {"
             + "      \"text\": {\"type\": \"string\", \"description\": \"要查找的文本 / content-desc，默认包含匹配\"},"
             + "      \"regex\": {\"type\": \"boolean\", \"description\": \"text 是否按正则解释，默认 false\"},"
+            + "      \"limit\": {\"type\": \"integer\", \"description\": \"最多返回几个匹配，默认 8\"}"
+            + "    },"
+            + "    \"required\": [\"text\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"ocr_find\","
+            + "  \"description\": \"【OCR 视觉定位·无需控件树】截屏后用设备端离线 OCR（ML Kit 中文）全屏识别，按关键词返回文字块的像素坐标，可直接 tap。适用于无障碍拿不到控件树的应用（微信等）——控件树为空时用它替代 find_element。click=true 时找到后立即点击首个匹配中心（找+点一步完成）。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"text\": {\"type\": \"string\", \"description\": \"要查找的屏幕文字（默认包含匹配）；传 all 返回全屏文字清单\"},"
+            + "      \"regex\": {\"type\": \"boolean\", \"description\": \"text 是否按正则解释，默认 false\"},"
+            + "      \"click\": {\"type\": \"boolean\", \"description\": \"true 时找到后立即点击首个匹配中心，省一次 tap 往返\"},"
             + "      \"limit\": {\"type\": \"integer\", \"description\": \"最多返回几个匹配，默认 8\"}"
             + "    },"
             + "    \"required\": [\"text\"]"
@@ -596,6 +611,9 @@ public final class McpCore {
                         break;
                     case "find_element":
                         content = toolFindElement(args);
+                        break;
+                    case "ocr_find":
+                        content = toolOcrFind(args);
                         break;
                     case "device_info":
                         content = toolDeviceInfo();
@@ -1549,6 +1567,108 @@ public final class McpCore {
     }
 
     // ------------------------------------------------------------ 批量动作 / 打开应用（提速）
+
+    /**
+     * 【OCR 定位】截屏 → ML Kit 全屏识别 → 按关键词返回文字块坐标。
+     * 适用无控件树的应用（微信等 a11y 拿不到节点的场景）。
+     * click=true 时直接点击首个匹配中心（等价 find + tap 一步完成）。
+     */
+    private JSONArray toolOcrFind(JSONObject args) throws Exception {
+        requireReady();
+        String text = args.optString("text", "").trim();
+        boolean regex = args.optBoolean("regex", false);
+        boolean click = args.optBoolean("click", false);
+        if (text.isEmpty() && !args.optBoolean("all", false)) {
+            throw new IllegalArgumentException("缺少参数 text（要查找的屏幕文字；text=all 或 all=true 返回全屏文字清单）");
+        }
+        int maxResults = Math.max(1, Math.min(30, args.optInt("limit", 8)));
+        long t0 = System.currentTimeMillis();
+
+        Bitmap bmp = screenshotSync();
+        JSONArray lines;
+        try {
+            lines = OcrHelper.recognize(bmp);
+        } finally {
+            bmp.recycle();
+        }
+        long ocrMs = System.currentTimeMillis() - t0;
+
+        java.util.regex.Pattern pattern;
+        boolean findAll = text.equalsIgnoreCase("all") || args.optBoolean("all", false);
+        if (findAll) {
+            pattern = null;
+        } else if (regex) {
+            pattern = java.util.regex.Pattern.compile(text);
+        } else {
+            pattern = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(text));
+        }
+
+        JSONArray matches = new JSONArray();
+        String firstText = null;
+        int[] first = null;
+        for (int i = 0; i < lines.length() && matches.length() < maxResults; i++) {
+            JSONObject o = lines.optJSONObject(i);
+            if (o == null) continue;
+            String t = o.optString("text", "");
+            if (pattern != null && !pattern.matcher(t).find()) continue;
+            if (matches.length() == 0) {
+                firstText = t;
+                first = new int[]{o.optInt("center_x"), o.optInt("center_y")};
+            }
+            matches.put(o);
+        }
+
+        JSONObject out = new JSONObject()
+                .put("query", findAll ? "all" : text)
+                .put("ocr_ms", ocrMs)
+                .put("total_lines", lines.length())
+                .put("matches", matches);
+
+        if (click) {
+            if (first == null) {
+                out.put("clicked", false).put("error", "未找到匹配「" + text + "」的文字，未点击");
+            } else {
+                // runCommand 失败会抛异常中断本调用，能走到这里说明 tap 已成功执行
+                runCommand("input tap " + first[0] + " " + first[1], 10);
+                out.put("clicked", true)
+                        .put("clicked_at", new JSONArray().put(first[0]).put(first[1]))
+                        .put("clicked_text", firstText);
+            }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("OCR 识别 ").append(lines.length()).append(" 行（").append(ocrMs).append("ms）");
+        if (findAll) {
+            sb.append("，全屏文字清单：\n");
+            for (int i = 0; i < Math.min(lines.length(), 50); i++) {
+                JSONObject o = lines.optJSONObject(i);
+                sb.append('[').append(o.optInt("center_x")).append(',').append(o.optInt("center_y"))
+                        .append("] ").append(o.optString("text")).append('\n');
+            }
+        } else if (matches.length() == 0) {
+            sb.append("，未找到匹配「").append(text).append("」。\n可用文字（前 30 行）：\n");
+            for (int i = 0; i < Math.min(lines.length(), 30); i++) {
+                JSONObject o = lines.optJSONObject(i);
+                sb.append('[').append(o.optInt("center_x")).append(',').append(o.optInt("center_y"))
+                        .append("] ").append(o.optString("text")).append('\n');
+            }
+        } else {
+            sb.append("，匹配 ").append(matches.length()).append(" 项");
+            if (first != null) {
+                sb.append("，首个「").append(firstText).append("」中心 (").append(first[0]).append(',').append(first[1]).append(')');
+            }
+            if (click) {
+                sb.append(out.optBoolean("clicked", false)
+                        ? "，已点击 ✓"
+                        : "，点击失败：" + out.optString("error"));
+            }
+        }
+        JSONArray content = new JSONArray();
+        content.put(textContent(sb.toString()));
+        content.put(new JSONObject().put("type", "text")
+                .put("text", "JSON：" + out.toString()));
+        return content;
+    }
 
     /** 一次调用按顺序执行多个动作，可选附带结尾截图；把多次 MCP 往返压缩成一次。 */
     private JSONArray toolActions(JSONObject args) throws Exception {
