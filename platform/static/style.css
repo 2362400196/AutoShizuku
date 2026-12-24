@@ -291,26 +291,26 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .fl-cur-name { font-size: 12.5px; color: #6b665f; font-weight: 600; margin-left: auto; }
 .fl-toolbar select { max-width: 160px; }
 .fl-viewport { position: relative; height: clamp(520px, calc(100vh - 330px), 860px);
-  border: 1px solid var(--line); border-radius: 14px; overflow: hidden; cursor: grab;
-  background-color: #f7f4ef;
+  border: 1px solid #2a3550; border-radius: 14px; overflow: hidden; cursor: grab;
+  background-color: #101828;
   background-image:
-    radial-gradient(ellipse 90% 55% at 50% -12%, rgba(201, 87, 31, .06), transparent 62%),
-    radial-gradient(circle, #e4ded3 1.2px, transparent 1.2px);
+    radial-gradient(ellipse 90% 55% at 50% -12%, rgba(74, 144, 217, .10), transparent 62%),
+    radial-gradient(circle, rgba(160, 185, 225, .10) 1.2px, transparent 1.2px);
   background-size: 100% 100%, 22px 22px; }
 .fl-viewport:active { cursor: grabbing; }
 .fl-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; width: 100%; height: 100%; }
 .fl-stage svg { position: absolute; left: 0; top: 0; width: 4000px; height: 4000px; overflow: visible; }
 .fl-empty-hint { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-  color: #8f8a83; font-size: 13px; pointer-events: none; }
+  color: #7d8db0; font-size: 13px; pointer-events: none; }
 .fl-tip { font-size: 11.5px; color: var(--muted); padding: 0 4px; }
 
 /* 画布节点 */
 .fl-node { position: absolute; width: 196px; min-height: 56px; display: flex;
   background: #ffffff; border: 1px solid var(--line); border-radius: 12px;
-  box-shadow: 0 6px 18px -10px rgba(90, 60, 30, .25); font-size: 12px; cursor: move; user-select: none;
+  box-shadow: 0 8px 22px -10px rgba(4, 12, 30, .55); font-size: 12px; cursor: move; user-select: none;
   transition: box-shadow .15s, border-color .15s; }
 .fl-node.selected { border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(201,87,31,.18), 0 8px 20px -10px rgba(90,60,30,.3); }
+  box-shadow: 0 0 0 3px rgba(201,87,31,.22), 0 10px 24px -10px rgba(4,12,30,.6); }
 .fl-node-bar { width: 4px; flex-shrink: 0; border-radius: 12px 0 0 12px; }
 .fl-node-main { flex: 1; min-width: 0; padding: 6px 8px; }
 .fl-node-head { display: flex; align-items: center; justify-content: space-between; }

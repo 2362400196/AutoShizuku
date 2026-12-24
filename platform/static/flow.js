@@ -45,7 +45,7 @@ function nodeHandles(t) {
     { id: "yes", label: "是", color: "#3aa76d", y: 0.32 },
     { id: "no",  label: "否", color: "#d9534f", y: 0.72 },
   ];
-  return [{ id: "out", label: "", color: "#b9b3ac", y: 0.5 }];
+  return [{ id: "out", label: "", color: "#5b84c4", y: 0.5 }];
 }
 /** 全部节点类型的出口手柄汇总（连线颜色/标签查询用） */
 const ALL_HANDLES = {};
@@ -776,7 +776,7 @@ function redrawEdges(tempLine) {
   const svg = $("#fl-edges");
   if (!svg) return;
   let html = "";
-  const colorOf = h => (ALL_HANDLES[h] || { color: "#b9b3ac" }).color;
+  const colorOf = h => (ALL_HANDLES[h] || { color: "#5b84c4" }).color;
   const labelOf = h => (ALL_HANDLES[h] || { label: "" }).label;
   for (const e of FL.edges) {
     const a = handlePos(e.source, e.sourceHandle || "out");
