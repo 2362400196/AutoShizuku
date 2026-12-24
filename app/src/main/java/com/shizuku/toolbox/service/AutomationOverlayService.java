@@ -263,8 +263,20 @@ public class AutomationOverlayService extends Service {
             restoreBall();
             return;
         }
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        TouchRecorder r = new TouchRecorder(shell, dm.widthPixels, dm.heightPixels,
+        // 录制坐标空间必须与回放的 input tap 一致 = 全屏尺寸（含状态栏/导航栏）。
+        // 不能用 getResources().getDisplayMetrics()：Service 上下文里 heightPixels 是
+        // 应用窗口高度（扣掉系统栏），会导致所有 Y 坐标被等比压缩、回放点偏。
+        android.graphics.Point realSize = new android.graphics.Point();
+        android.hardware.display.DisplayManager dmx = (android.hardware.display.DisplayManager)
+                getSystemService(android.content.Context.DISPLAY_SERVICE);
+        android.view.Display disp = dmx != null
+                ? dmx.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        if (disp != null) {
+            disp.getRealSize(realSize);
+        }
+        int recW = realSize.x > 0 ? realSize.x : getResources().getDisplayMetrics().widthPixels;
+        int recH = realSize.y > 0 ? realSize.y : getResources().getDisplayMetrics().heightPixels;
+        TouchRecorder r = new TouchRecorder(shell, recW, recH,
                 new TouchRecorder.Listener() {
                     @Override
                     public void onGestureCount(int count) {

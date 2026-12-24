@@ -140,6 +140,8 @@ public final class TouchRecorder {
         }
         Thread worker = new Thread(() -> {
             try {
+            Log.i(TAG, "start: screen space " + screenW + "x" + screenH
+                    + "（须与 input tap 全屏坐标一致）");
             List<TouchDevice> touchDevices = probeTouchDevices();
             // 全局监听：返回/主页/最近任务等按键来自 gpio-keys 等非触摸设备，
             // 只监听触摸屏设备会漏掉系统导航键
