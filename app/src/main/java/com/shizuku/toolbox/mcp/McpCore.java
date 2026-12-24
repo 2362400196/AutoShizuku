@@ -2,10 +2,15 @@ package com.shizuku.toolbox.mcp;
 
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.util.Base64;
 import android.util.Log;
+
+import rikka.shizuku.Shizuku;
 
 import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.BuildConfig;
@@ -199,6 +204,11 @@ public final class McpCore {
             + "{"
             + "  \"name\": \"device_info\","
             + "  \"description\": \"获取设备屏幕分辨率、密度以及当前前台窗口/应用信息。\","
+            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
+            + "},"
+            + "{"
+            + "  \"name\": \"debug_shizuku_apps\","
+            + "  \"description\": \"【诊断】直接向 Shizuku 服务端 transact 10001（getApplications，与管理器应用列表相同的查询），返回原始结果或异常，用于诊断管理器应用列表为空的问题。\","
             + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
             + "},"
             + "{"
@@ -524,6 +534,9 @@ public final class McpCore {
                     case "device_info":
                         content = toolDeviceInfo();
                         break;
+                    case "debug_shizuku_apps":
+                        content = toolDebugShizukuApps();
+                        break;
                     case "stream_status":
                         content = toolStreamStatus();
                         break;
@@ -838,6 +851,56 @@ public final class McpCore {
         sb.append("bitrate: ").append(com.shizuku.toolbox.stream.StreamService.getBitrate()).append('\n');
         sb.append("lastPushAgoMs: ").append(com.shizuku.toolbox.stream.StreamService.getLastPushAgoMs()).append('\n');
         sb.append("rebuilds: ").append(com.shizuku.toolbox.stream.StreamService.getRebuildCount()).append('\n');
+        return textContent(sb.toString());
+    }
+
+    private JSONArray toolDebugShizukuApps() {
+        StringBuilder sb = new StringBuilder();
+        IBinder binder;
+        try {
+            binder = Shizuku.getBinder();
+        } catch (Throwable t) {
+            binder = null;
+            sb.append("getBinder 异常: ").append(t).append("\n");
+        }
+        if (binder == null || !binder.pingBinder()) {
+            sb.append("Shizuku binder 不可用\n");
+            return textContent(sb.toString());
+        }
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken("moe.shizuku.server.IShizukuService");
+            data.writeInt(-1); // userId=-1 全部用户
+            binder.transact(10001, data, reply, 0);
+            sb.append("transact 10001 完成\n");
+            reply.readException();
+            int total = reply.readInt();
+            sb.append("total=").append(total).append("\n");
+            if (total > 0) {
+                int slice = reply.readInt();
+                sb.append("slice1=").append(slice).append("\n");
+                for (int i = 0; i < slice && i < 40; i++) {
+                    PackageInfo pi = reply.readParcelable(PackageInfo.class.getClassLoader());
+                    if (pi == null) {
+                        sb.append(i).append(": <null>\n");
+                        break;
+                    }
+                    int uid = pi.applicationInfo != null ? pi.applicationInfo.uid : -1;
+                    sb.append(i).append(": ").append(pi.packageName).append(" uid=").append(uid).append("\n");
+                }
+                if (slice < total) {
+                    sb.append("(还有 ").append(total - slice).append(" 个在后续 slice,未读)\n");
+                }
+            }
+        } catch (Throwable t) {
+            sb.append("异常: ").append(t.getClass().getName())
+              .append(": ").append(t.getMessage()).append("\n");
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+        sb.append("myUid=").append(android.os.Process.myUid()).append("\n");
         return textContent(sb.toString());
     }
 
