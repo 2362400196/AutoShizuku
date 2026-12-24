@@ -474,9 +474,23 @@ public final class McpCore {
         JSONArray content;
         boolean isError = false;
         try {
-            if ("agent_cancel_task".equals(name)) {
-                // 不进全局工具锁：执行中的 agent_execute_plan 需要被跨线程取消
-                content = toolAgentCancelTask(args);
+            if (name.startsWith("agent_") && !"agent_execute_plan".equals(name)) {
+                // 不进全局工具锁：执行中的计划（等待确认/长等待）需要被并发查询、应答与取消
+                if ("agent_cancel_task".equals(name)) {
+                    content = toolAgentCancelTask(args);
+                } else if ("agent_confirm_task".equals(name)) {
+                    content = toolAgentConfirmTask(args);
+                } else if ("agent_task_status".equals(name)) {
+                    content = toolAgentTaskStatus();
+                } else if ("agent_get_trace".equals(name)) {
+                    content = toolAgentGetTrace(args);
+                } else if ("agent_get_state".equals(name)) {
+                    content = toolAgentGetState(args);
+                } else if ("agent_verify_condition".equals(name)) {
+                    content = toolAgentVerifyCondition(args);
+                } else {
+                    throw new ToolFailure("未知工具：" + name);
+                }
             } else {
                 synchronized (toolLock) {
                     switch (name) {
@@ -533,21 +547,6 @@ public final class McpCore {
                         break;
                     case "agent_execute_plan":
                         content = toolAgentExecutePlan(args);
-                        break;
-                    case "agent_get_state":
-                        content = toolAgentGetState(args);
-                        break;
-                    case "agent_confirm_task":
-                        content = toolAgentConfirmTask(args);
-                        break;
-                    case "agent_task_status":
-                        content = toolAgentTaskStatus();
-                        break;
-                    case "agent_verify_condition":
-                        content = toolAgentVerifyCondition(args);
-                        break;
-                    case "agent_get_trace":
-                        content = toolAgentGetTrace(args);
                         break;
                     default:
                         throw new ToolFailure("未知工具：" + name);
@@ -876,7 +875,8 @@ public final class McpCore {
             throw new IllegalArgumentException("缺少参数 plan（ActionPlan JSON 对象，"
                     + "参考 agent_get_state 返回的动作白名单说明）");
         }
-        requireReady();
+        // Shizuku 就绪检查下沉到动作层：request_confirmation / a11y 动作等
+        // 不依赖 shell 的计划也能执行；shell 动作执行时自会返回 PERMISSION_DENIED
         AgentModels.ActionPlan plan;
         try {
             plan = AgentModels.parsePlan(planJson);

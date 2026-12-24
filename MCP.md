@@ -55,6 +55,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_get_state` | 无 | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。 |
 | `agent_verify_condition` | `condition`（JSON 条件） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。 |
 | `agent_cancel_task` | `task_id` | 取消一个正在执行的任务计划（可在计划执行中并发调用）。 |
+| `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认；`grant=true` 放行，`false` 拒绝并停止计划。 |
+| `agent_task_status` | 无 | 查询当前正在执行的任务：第几步、当前动作、是否有等待中的风险确认。 |
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
@@ -277,6 +279,9 @@ curl -s "$URL" \
 - 动作可标注 `risk: low/medium/high`（`long_click_node`/`scroll` 默认 medium，`request_confirmation` 默认 high）。
 - 含 `high` 动作且计划未置 `confirmed: true` 时，计划不执行，返回 `NEED_CONFIRMATION` 与待确认清单。
 - 用户确认后，把原计划加 `"confirmed": true` 重新提交即放行。
+- **设备侧确认**：计划内放一个 `request_confirmation` 动作，执行到该步时手机会弹出高优先级通知（确认执行 / 取消按钮），同时上游可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态；用户未在 timeout 内确认则计划停止。
+- 防重放：同一 `task_id + plan_id + 动作序列` 的计划只能提交一次，重复提交返回 `DUPLICATE_PLAN`（重试请新 plan_id）。
+- 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），`input_text` 内容自动脱敏。
 - 发送消息、删除、支付、发布等外部副作用动作应标 `high`。
 
 ### 8.5 失败与重规划
@@ -288,5 +293,5 @@ curl -s "$URL" \
 1. `agent_get_state` → 拿到真实状态与白名单说明；
 2. 依状态生成 5～8 步短计划 → `agent_execute_plan`；
 3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
-4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；
+4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；长计划执行中可用 `agent_task_status` 看进度、`agent_cancel_task` 中途取消；
 5. 高风险动作先向用户说明并获得确认，再以 `confirmed: true` 提交。
