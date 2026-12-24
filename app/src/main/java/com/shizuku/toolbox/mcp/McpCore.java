@@ -11,6 +11,12 @@ import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.BuildConfig;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.agent.AgentModels;
+import com.shizuku.toolbox.agent.AgentRuntime;
+import com.shizuku.toolbox.agent.PerceptionProvider;
+import com.shizuku.toolbox.agent.PlanValidator;
+import com.shizuku.toolbox.agent.TraceRecorder;
+import com.shizuku.toolbox.agent.Verifier;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.UiTreeService;
@@ -76,12 +82,14 @@ public final class McpCore {
 
     private static final String INSTRUCTIONS =
             "此 MCP 服务运行在一台 Android 手机上，通过 Shizuku 以 shell 身份执行截屏与输入注入，可操控任意前台应用完成 UI 自动化。"
-                    + "速度优先：① 打开应用直接用 open_app（传应用名或包名，可内嵌等待并返回截图），不要回桌面逐页找图标；"
-                    + "② 连续动作（如滑动后等加载再截图）用 actions 一次调用完成：steps 里按顺序写 tap / swipe / long_press / key / text_input / wait，"
-                    + "默认结束时附带一张截图，省去多次往返；"
-                    + "③ screenshot 建议设置 maxWidth=640 左右、quality=50~60，图片更小更快，返回的文本会给出原始屏幕尺寸，图片坐标与屏幕像素一致；"
-                    + "④ 需要按文字定位控件时用 find_element（需要开启无障碍服务），传 text 返回中心坐标后直接 tap；要看整屏控件列表再用 ui_dump。"
-                    + "所有坐标均为屏幕像素；使用 maxWidth 缩放截图时，点按坐标仍须使用原始屏幕尺寸。";
+                    + "推荐主路径（Agent Runtime，延迟最低）：① 先用 agent_get_state 获取真实设备状态（前台应用、可见文本、动作白名单）；"
+                    + "② 基于状态用 agent_execute_plan 提交一份 5~8 步的 ActionPlan（protocol_version 1.0）：每个动作带 timeout_ms 与 postcondition，"
+                    + "手机端本地连续执行并逐步验证，条件不满足自动停止并返回 current_state 供你重新规划；"
+                    + "③ 用 wait_until(condition) 等待页面加载，不要固定 sleep；优先用 click_node(selector) 操作控件，tap 坐标只作视觉兜底；"
+                    + "④ 用 agent_verify_condition 或计划 completion 确认任务真的完成；高风险动作（发送/删除/支付）置 risk=high 并在用户确认后以 confirmed=true 提交。"
+                    + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
+                    + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
+                    + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。";
 
     private static final String TOOLS_JSON = "["
             + "{"
@@ -288,13 +296,77 @@ public final class McpCore {
             + "    }"
             + "  }"
             + "}"
+            + ","
+            + "{"
+            + "  \"name\": \"agent_execute_plan\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(low/medium/high)。计划建议 5~8 步；高风险动作需 confirmed=true。执行成功时第 4 项工具结果说明如何结束，条件不满足时返回 current_state 帮助你重规划。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"plan\": {"
+            + "        \"type\": \"object\","
+            + "        \"description\": \"ActionPlan JSON：{protocol_version:'1.0', task_id, plan_id, goal, confirmed?, actions:[{id,type,args,selector?,precondition?,postcondition?,timeout_ms?,retry?,on_failure?,risk?}], completion?}\","
+            + "        \"properties\": {"
+            + "          \"protocol_version\": {\"type\": \"string\", \"const\": \"1.0\"},"
+            + "          \"task_id\": {\"type\": \"string\"},"
+            + "          \"plan_id\": {\"type\": \"string\"},"
+            + "          \"goal\": {\"type\": \"string\"},"
+            + "          \"confirmed\": {\"type\": \"boolean\", \"description\": \"true 表示用户已确认计划中所有 high 风险动作\"},"
+            + "          \"actions\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
+            + "          \"completion\": {\"type\": \"object\", \"description\": \"整段计划的完成条件（JSON 条件）\"}"
+            + "        },"
+            + "        \"required\": [\"actions\"]"
+            + "      }"
+            + "    },"
+            + "    \"required\": [\"plan\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_get_state\","
+            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，不要臆测页面。\","
+            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_verify_condition\","
+            + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / all / any。用于确认上一步操作是否真的生效。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"condition\": {\"type\": \"object\", \"description\": \"JSON 条件，如 {visible_text:'张三'} 或 {any:[{visible_text:'发送'},{resource_id:'com.tencent.mm:id/send'}]}\"}"
+            + "    },"
+            + "    \"required\": [\"condition\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_cancel_task\","
+            + "  \"description\": \"取消一个正在执行的任务计划（按 task_id）。执行中的 agent_execute_plan 会在当前步完成后尽快停止。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"要取消的任务 ID\"}"
+            + "    },"
+            + "    \"required\": [\"task_id\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_get_trace\","
+            + "  \"description\": \"查看最近任务的执行轨迹与分段耗时（capture/action/wait/verify 各环节毫秒数、每步状态与失败原因），用于性能分析与失败定位。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"limit\": {\"type\": \"integer\", \"description\": \"返回最近 N 条轨迹，默认 1，最多 5\"}"
+            + "    }"
+            + "  }"
+            + "}"
             + "]";
 
     private final Context appContext;
     private final Object toolLock = new Object();
+    private final AgentRuntime agentRuntime;
 
     public McpCore(Context context) {
         this.appContext = context.getApplicationContext();
+        this.agentRuntime = new AgentRuntime(this.appContext);
     }
 
     // ------------------------------------------------------------ JSON-RPC 路由
@@ -372,8 +444,12 @@ public final class McpCore {
         JSONArray content;
         boolean isError = false;
         try {
-            synchronized (toolLock) {
-                switch (name) {
+            if ("agent_cancel_task".equals(name)) {
+                // 不进全局工具锁：执行中的 agent_execute_plan 需要被跨线程取消
+                content = toolAgentCancelTask(args);
+            } else {
+                synchronized (toolLock) {
+                    switch (name) {
                     case "screenshot":
                         content = toolScreenshot(args);
                         break;
@@ -425,8 +501,21 @@ public final class McpCore {
                     case "recording_delete":
                         content = toolRecordingDelete(args);
                         break;
+                    case "agent_execute_plan":
+                        content = toolAgentExecutePlan(args);
+                        break;
+                    case "agent_get_state":
+                        content = toolAgentGetState();
+                        break;
+                    case "agent_verify_condition":
+                        content = toolAgentVerifyCondition(args);
+                        break;
+                    case "agent_get_trace":
+                        content = toolAgentGetTrace(args);
+                        break;
                     default:
                         throw new ToolFailure("未知工具：" + name);
+                }
                 }
             }
         } catch (ToolFailure e) {
@@ -740,6 +829,138 @@ public final class McpCore {
         return textContent((out.isEmpty() ? "（无输出）" : out)
                 + disp
                 + "\n-- accessibility --\n  无障碍服务: " + a11y);
+    }
+
+    // ------------------------------------------------------------ Agent Runtime（Planner–Executor–Verifier）
+
+    /** 执行受约束的 ActionPlan：本地连续执行 + 前置/后置验证 + 失败即停 */
+    private JSONArray toolAgentExecutePlan(JSONObject args) throws Exception {
+        JSONObject planJson = args.optJSONObject("plan");
+        if (planJson == null) {
+            throw new IllegalArgumentException("缺少参数 plan（ActionPlan JSON 对象，"
+                    + "参考 agent_get_state 返回的动作白名单说明）");
+        }
+        requireReady();
+        AgentModels.ActionPlan plan;
+        try {
+            plan = AgentModels.parsePlan(planJson);
+        } catch (AgentModels.ProtocolException e) {
+            throw new IllegalArgumentException("INVALID_PLAN：" + e.getMessage());
+        }
+        JSONObject out;
+        try {
+            out = agentRuntime.executePlan(plan);
+        } catch (Exception e) {
+            throw new ToolFailure("计划执行异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+        JSONArray content = new JSONArray();
+        // capture_screen 动作产生的截图
+        JSONArray images = out.optJSONArray("images");
+        if (images != null) {
+            for (int i = 0; i < images.length(); i++) {
+                String data = images.optString(i, "");
+                if (!data.isEmpty()) {
+                    content.put(new JSONObject()
+                            .put("type", "image")
+                            .put("data", data)
+                            .put("mimeType", "image/jpeg"));
+                }
+            }
+            out.remove("images");
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("计划执行结束：final_status=").append(out.optString("final_status", "?"));
+        JSONArray results = out.optJSONArray("results");
+        if (results != null) {
+            sb.append("，动作结果 ").append(results.length()).append(" 条");
+        }
+        if (out.has("error")) {
+            sb.append("\n失败原因：").append(out.optString("error"));
+        }
+        if (out.has("pending_confirmations")) {
+            sb.append("\n待确认动作：").append(out.optJSONArray("pending_confirmations").toString(2));
+            sb.append('\n').append(out.optString("hint", ""));
+        }
+        if (out.has("replan_hint")) {
+            sb.append("\n").append(out.optString("replan_hint"));
+            JSONObject cur = out.optJSONObject("current_state");
+            if (cur != null) {
+                sb.append("\n当前前台=").append(cur.optString("foreground_package", "?"));
+                JSONArray vt = cur.optJSONArray("visible_texts");
+                if (vt != null) {
+                    int n = Math.min(vt.length(), 15);
+                    sb.append("\n可见文本：");
+                    for (int i = 0; i < n; i++) {
+                        if (i > 0) sb.append(" / ");
+                        sb.append(vt.optString(i));
+                    }
+                }
+            }
+            out.remove("current_state");
+            out.remove("replan_hint");
+        }
+        sb.append("\n完整结果 JSON：\n").append(out.toString(2));
+        content.put(textObject(sb.toString()));
+        return content;
+    }
+
+    /** 感知层：结构化状态快照 + 白名单说明（Planner 规划前必读） */
+    private JSONArray toolAgentGetState() throws Exception {
+        PerceptionProvider.Snapshot s = agentRuntime.perception().snapshotLight();
+        StringBuilder sb = new StringBuilder();
+        sb.append("当前设备状态（protocol ").append(AgentModels.PROTOCOL_VERSION).append("）：\n");
+        sb.append(s.describe()).append('\n');
+        sb.append("\nJSON：\n").append(s.toJson().toString(2));
+        sb.append("\n\n").append(PlanValidator.describeWhitelist());
+        sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
+        sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
+        sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交；");
+        sb.append("执行失败会返回 current_state，基于它重新规划。");
+        return textContent(sb.toString());
+    }
+
+    /** 本地条件验证：确认上一步操作是否真的生效 */
+    private JSONArray toolAgentVerifyCondition(JSONObject args) throws Exception {
+        JSONObject cond = args.optJSONObject("condition");
+        if (cond == null) {
+            throw new IllegalArgumentException("缺少参数 condition（JSON 条件对象）");
+        }
+        AgentModels.Condition c;
+        try {
+            c = AgentModels.parseCondition(cond);
+        } catch (AgentModels.ProtocolException e) {
+            throw new IllegalArgumentException("条件不合法：" + e.getMessage());
+        }
+        Verifier.VerifyResult r = new Verifier(
+                agentRuntime.evaluator(),
+                agentRuntime.perception()).verifyNow(c);
+        return textContent((r.success ? "条件满足" : "条件不满足")
+                + (r.detail == null || r.detail.isEmpty() ? "" : "：" + r.detail)
+                + "（求值耗时 " + r.waitedMs + "ms）");
+    }
+
+    /** 取消任务：不持工具锁，可在计划执行中被调用 */
+    private JSONArray toolAgentCancelTask(JSONObject args) {
+        String taskId = args.optString("task_id", "").trim();
+        if (taskId.isEmpty()) {
+            throw new IllegalArgumentException("缺少参数 task_id");
+        }
+        boolean ok = agentRuntime.requestCancel(taskId);
+        return textContent(ok
+                ? "已请求取消任务 " + taskId + "（执行中的计划会在当前步结束后停止）"
+                : "任务 " + taskId + " 当前未在执行（可能已完成或已取消）");
+    }
+
+    /** 执行轨迹与分段耗时 */
+    private JSONArray toolAgentGetTrace(JSONObject args) throws Exception {
+        int limit = Math.max(1, Math.min(5, args.optInt("limit", 1)));
+        JSONArray traces = TraceRecorder.recentTraces(limit);
+        if (traces.length() == 0) {
+            return textContent("还没有任务轨迹。先执行一次 agent_execute_plan。");
+        }
+        StringBuilder sb = new StringBuilder("最近 ").append(traces.length()).append(" 条任务轨迹：\n");
+        sb.append(traces.toString(2));
+        return textContent(sb.toString());
     }
 
     // ------------------------------------------------------------ 无障碍控件树（ui_dump / find_element 核心）

@@ -1,0 +1,480 @@
+package com.shizuku.toolbox.agent;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.util.Base64;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import com.shizuku.toolbox.ShellManager;
+import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.service.UiTreeService;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+/**
+ * 动作分发器（ActionDispatcher）：执行单个已校验的动作。
+ * 不理解自然语言、不做自由推理；统一返回 ActionResult（方案 6.1/6.2）。
+ *
+ * 优先级：Accessibility 结构化路径 > 手势/坐标兜底（方案附录 B）。
+ */
+public final class ActionDispatcher {
+
+    public static final String S_SUCCESS = "SUCCESS";
+    public static final String S_FAILED = "FAILED";
+    public static final String S_TIMEOUT = "TIMEOUT";
+    public static final String S_PRECONDITION_FAILED = "PRECONDITION_FAILED";
+    public static final String S_TARGET_NOT_FOUND = "TARGET_NOT_FOUND";
+    public static final String S_AMBIGUOUS_MATCH = "AMBIGUOUS_MATCH";
+    public static final String S_PERMISSION_DENIED = "PERMISSION_DENIED";
+    public static final String S_CANCELLED = "CANCELLED";
+    public static final String S_NEED_CONFIRMATION = "NEED_CONFIRMATION";
+
+    /** 单步执行产物：status + 附带数据 */
+    public static final class DispatchResult {
+        public String status = S_SUCCESS;
+        public String error;
+        public JSONObject resolvedTarget;
+        public String imageBase64;        // capture_screen 时非空
+        public String imageMime = "image/jpeg";
+        public JSONArray candidates;      // AMBIGUOUS_MATCH 时非空
+        public long durationMs;
+    }
+
+    private final Context appContext;
+    private final ShellManager shell;
+    private final ConditionEvaluator finder;
+
+    public ActionDispatcher(Context appContext, ConditionEvaluator finder) {
+        this.appContext = appContext.getApplicationContext();
+        this.shell = ShellManager.get(this.appContext);
+        this.finder = finder;
+    }
+
+    public DispatchResult dispatch(AgentModels.Action action, BooleanSupplier cancelled) {
+        long t0 = android.os.SystemClock.uptimeMillis();
+        DispatchResult r = new DispatchResult();
+        try {
+            switch (action.type) {
+                case "launch_app":
+                    doLaunchApp(action, r);
+                    break;
+                case "click_node":
+                    doClickNode(action, r, false);
+                    break;
+                case "long_click_node":
+                    doClickNode(action, r, true);
+                    break;
+                case "find_node":
+                    doFindNode(action, r);
+                    break;
+                case "input_text":
+                    doInputText(action, r);
+                    break;
+                case "scroll":
+                    doScroll(action, r);
+                    break;
+                case "tap":
+                    doTap(action, r);
+                    break;
+                case "swipe":
+                    doSwipe(action, r);
+                    break;
+                case "press_back":
+                    runShell("input keyevent 4", 10, r);
+                    break;
+                case "capture_screen":
+                    doCaptureScreen(action, r);
+                    break;
+                case "wait_until":
+                    doWait(action, r);
+                    break;
+                case "request_confirmation":
+                    // 第一阶段：除非计划级 confirmed=true，否则返回 NEED_CONFIRMATION 并停止计划
+                    if (action.argBool("_confirmed_inline", false)) {
+                        r.status = S_SUCCESS;
+                    } else {
+                        r.status = S_NEED_CONFIRMATION;
+                        r.error = "该动作需要用户确认：" + action.argString("reason", "")
+                                + (action.argString("summary", "").isEmpty()
+                                ? "" : "（" + action.argString("summary", "") + "）");
+                    }
+                    break;
+                default:
+                    r.status = S_FAILED;
+                    r.error = "不支持的动作类型：" + action.type;
+            }
+        } catch (CancelledException c) {
+            r.status = S_CANCELLED;
+        } catch (Throwable t) {
+            r.status = S_FAILED;
+            r.error = t.getMessage() == null ? t.toString() : t.getMessage();
+        }
+        if (cancelled.getAsBoolean() && !S_CANCELLED.equals(r.status)) {
+            r.status = S_CANCELLED;
+        }
+        r.durationMs = android.os.SystemClock.uptimeMillis() - t0;
+        return r;
+    }
+
+    // ------------------------------------------------------------ 各动作实现
+
+    private void doLaunchApp(AgentModels.Action a, DispatchResult r) throws Exception {
+        String pkg = a.argString("package", "");
+        String app = a.argString("app", "");
+        if (pkg.isEmpty()) {
+            android.content.pm.PackageManager pm = appContext.getPackageManager();
+            String lowered = app.toLowerCase(java.util.Locale.ROOT);
+            android.content.pm.ApplicationInfo best = null;
+            for (android.content.pm.ApplicationInfo ai : pm.getInstalledApplications(0)) {
+                CharSequence cs = ai.loadLabel(pm);
+                String label = cs == null ? "" : cs.toString();
+                if (ai.packageName.equalsIgnoreCase(app) || label.equalsIgnoreCase(app)) {
+                    best = ai;
+                    break;
+                }
+                if (best == null && (label.toLowerCase(java.util.Locale.ROOT).contains(lowered)
+                        || ai.packageName.toLowerCase(java.util.Locale.ROOT).contains(lowered))) {
+                    best = ai;
+                }
+            }
+            if (best == null) {
+                r.status = S_FAILED;
+                r.error = "未找到应用：" + app;
+                return;
+            }
+            pkg = best.packageName;
+            r.resolvedTarget = new JSONObject().put("package", pkg);
+        }
+        String out = runShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", 12, r);
+        if (out.contains("No activities found") || out.contains("monkey aborted")) {
+            r.status = S_FAILED;
+            r.error = "无法启动 " + pkg + "：没有可用入口 Activity";
+        }
+    }
+
+    private void doClickNode(AgentModels.Action a, DispatchResult r, boolean longClick) throws Exception {
+        ConditionEvaluator.FindResult f = finder.find(a.selector);
+        try {
+            if (!f.found) {
+                r.status = S_TARGET_NOT_FOUND;
+                r.error = f.detail;
+                return;
+            }
+            if (!f.candidates.isEmpty() && a.selector.index < 0 && f.candidates.size() > 1) {
+                r.status = S_AMBIGUOUS_MATCH;
+                r.error = f.detail;
+                r.candidates = new org.json.JSONArray();
+                for (JSONObject c : f.candidates) r.candidates.put(c);
+                return;
+            }
+            r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
+            AccessibilityNodeInfo node = f.matches.get(a.selector.index >= 0
+                    ? Math.min(a.selector.index, f.matches.size() - 1) : 0);
+            boolean clicked = false;
+            if (!longClick && node.isClickable()) {
+                clicked = safePerform(node, AccessibilityNodeInfo.ACTION_CLICK);
+            }
+            if (longClick && node.isLongClickable()) {
+                clicked = safePerform(node, AccessibilityNodeInfo.ACTION_LONG_CLICK);
+            }
+            if (!clicked) {
+                // 无障碍点击不被接受 → 坐标兜底
+                if (r.resolvedTarget == null) {
+                    r.status = S_TARGET_NOT_FOUND;
+                    r.error = "节点边界不可用";
+                    return;
+                }
+                int cx = r.resolvedTarget.optInt("center_x", -1);
+                int cy = r.resolvedTarget.optInt("center_y", -1);
+                if (cx < 0 || cy < 0) {
+                    r.status = S_FAILED;
+                    r.error = "节点中心坐标缺失，无法兜底点击";
+                    return;
+                }
+                if (longClick) {
+                    int dur = a.argInt("duration_ms", 800);
+                    runShell("input swipe " + cx + " " + cy + " " + cx + " " + cy + " " + dur, 10, r);
+                } else {
+                    runShell("input tap " + cx + " " + cy, 10, r);
+                }
+                r.error = null;
+            }
+        } finally {
+            f.recycleAll();
+        }
+    }
+
+    private void doFindNode(AgentModels.Action a, DispatchResult r) {
+        ConditionEvaluator.FindResult f = finder.find(a.selector);
+        try {
+            if (!f.found) {
+                r.status = S_TARGET_NOT_FOUND;
+                r.error = f.detail;
+                return;
+            }
+            r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
+            if (f.candidates.size() > 1 && a.selector.index < 0) {
+                r.candidates = new org.json.JSONArray();
+                for (JSONObject c : f.candidates) r.candidates.put(c);
+            }
+        } finally {
+            f.recycleAll();
+        }
+    }
+
+    private void doInputText(AgentModels.Action a, DispatchResult r) throws Exception {
+        String text = a.argString("text", "");
+        boolean submit = a.argBool("submit", false);
+        // 可选：先点目标输入框
+        if (a.selector != null) {
+            ConditionEvaluator.FindResult f = finder.find(a.selector);
+            try {
+                if (!f.found) {
+                    r.status = S_TARGET_NOT_FOUND;
+                    r.error = "目标输入框未找到：" + f.detail;
+                    return;
+                }
+                r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
+                JSONObject t = r.resolvedTarget;
+                runShell("input tap " + t.optInt("center_x", 0) + " " + t.optInt("center_y", 0), 10, r);
+                Thread.sleep(350);
+            } finally {
+                f.recycleAll();
+            }
+        }
+        boolean ascii = true;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch > 0x7E || (ch < 0x20 && ch != '\t')) {
+                ascii = false;
+                break;
+            }
+        }
+        if (ascii) {
+            runShell("input text '" + text.replace("'", "'\\''").replace(" ", "%s") + "'", 15, r);
+        } else {
+            // 非 ASCII（中文等）：写剪贴板 + 粘贴键（与 text_input 工具同通道）
+            runShell("am broadcast -n com.shizuku.toolbox/.service.ClipboardSetter --es text '"
+                    + text.replace("'", "'\\''") + "'", 15, r);
+            runShell("input keyevent 279", 15, r);
+        }
+        if (submit) {
+            Thread.sleep(120);
+            runShell("input keyevent 66", 10, r);
+        }
+    }
+
+    private void doScroll(AgentModels.Action a, DispatchResult r) throws Exception {
+        String dir = a.argString("direction", "down").toLowerCase();
+        int dist = Math.max(200, Math.min(2000, a.argInt("distance_px", 600)));
+        int dur = Math.max(80, Math.min(2000, a.argInt("duration_ms", 300)));
+        int cx = -1, cy = -1;
+        if (a.selector != null) {
+            ConditionEvaluator.FindResult f = finder.find(a.selector);
+            try {
+                if (f.found && !f.candidates.isEmpty()) {
+                    JSONObject t = f.candidates.get(0);
+                    cx = t.optInt("center_x", -1);
+                    cy = t.optInt("center_y", -1);
+                }
+            } finally {
+                f.recycleAll();
+            }
+        }
+        if (cx < 0 || cy < 0) {
+            android.graphics.Point p = screenSize();
+            cx = p.x / 2;
+            cy = p.y / 2;
+        }
+        int dx = 0, dy = 0;
+        switch (dir) {
+            case "up": dy = -dist; break;    // 内容上移 = 列表上滑查看上方
+            case "down": dy = dist; break;
+            case "left": dx = -dist; break;
+            case "right": dx = dist; break;
+            default:
+                r.status = S_FAILED;
+                r.error = "未知滚动方向：" + dir;
+                return;
+        }
+        // down = 手指向上滑（内容向下走）；up = 手指向下滑
+        int x1 = cx - dx / 2, y1 = cy - dy / 2;
+        int x2 = cx + dx / 2, y2 = cy + dy / 2;
+        if ("down".equals(dir)) {
+            y1 = cy + dist / 2;
+            y2 = cy - dist / 2;
+        } else if ("up".equals(dir)) {
+            y1 = cy - dist / 2;
+            y2 = cy + dist / 2;
+        }
+        runShell("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
+    }
+
+    private void doTap(AgentModels.Action a, DispatchResult r) throws Exception {
+        int x = a.argInt("x", -1);
+        int y = a.argInt("y", -1);
+        if (x < 0 || y < 0) {
+            r.status = S_FAILED;
+            r.error = "tap 需要有效坐标";
+            return;
+        }
+        runShell("input tap " + x + " " + y, 10, r);
+    }
+
+    private void doSwipe(AgentModels.Action a, DispatchResult r) throws Exception {
+        int x1 = a.argInt("x1", -1), y1 = a.argInt("y1", -1);
+        int x2 = a.argInt("x2", -1), y2 = a.argInt("y2", -1);
+        if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
+            r.status = S_FAILED;
+            r.error = "swipe 需要完整起止坐标";
+            return;
+        }
+        int dur = Math.max(50, Math.min(5000, a.argInt("duration_ms", 300)));
+        runShell("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
+    }
+
+    private void doCaptureScreen(AgentModels.Action a, DispatchResult r) throws Exception {
+        int quality = Math.max(1, Math.min(100, a.argInt("quality", 60)));
+        int maxWidth = Math.max(0, Math.min(10000, a.argInt("maxWidth", 720)));
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<Bitmap> bmp = new AtomicReference<>();
+        final AtomicReference<String> err = new AtomicReference<>();
+        shell.screenshot((bitmap, error) -> {
+            bmp.set(bitmap);
+            err.set(error);
+            latch.countDown();
+        });
+        if (!latch.await(20, TimeUnit.SECONDS)) {
+            r.status = S_FAILED;
+            r.error = "截屏超时";
+            return;
+        }
+        Bitmap b = bmp.get();
+        if (b == null) {
+            r.status = S_FAILED;
+            r.error = "截屏失败：" + (err.get() == null ? "未知错误" : err.get());
+            return;
+        }
+        Bitmap out = b;
+        try {
+            if (maxWidth > 0 && b.getWidth() > maxWidth) {
+                int h = Math.max(1, Math.round(b.getHeight() * (maxWidth / (float) b.getWidth())));
+                out = Bitmap.createScaledBitmap(b, maxWidth, h, true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(256 * 1024);
+            out.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+            r.imageBase64 = Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            r.imageMime = "image/jpeg";
+        } finally {
+            if (out != b) out.recycle();
+            b.recycle();
+        }
+    }
+
+    private void doWait(AgentModels.Action a, DispatchResult r) throws Exception {
+        JSONObject cond = a.args.optJSONObject("condition");
+        AgentModels.Condition c;
+        try {
+            c = AgentModels.parseCondition(cond);
+        } catch (AgentModels.ProtocolException e) {
+            r.status = S_FAILED;
+            r.error = e.getMessage();
+            return;
+        }
+        int timeout = Math.max(300, Math.min(60_000, a.argInt("timeout_ms", 5000)));
+        int poll = Math.max(80, Math.min(1000, a.argInt("poll_interval_ms", 250)));
+        long deadline = android.os.SystemClock.uptimeMillis() + timeout;
+        while (true) {
+            if (isCancelled()) {
+                throw new CancelledException();
+            }
+            ConditionEvaluator.MatchResult m = finder.evaluate(c);
+            if (m.success) {
+                return; // SUCCESS
+            }
+            if (android.os.SystemClock.uptimeMillis() >= deadline) {
+                r.status = S_TIMEOUT;
+                r.error = "等待条件超时（" + timeout + "ms）：" + m.detail;
+                return;
+            }
+            Thread.sleep(poll);
+        }
+    }
+
+    // ------------------------------------------------------------ Shell 基础
+
+    private String runShell(String command, int timeoutSec, DispatchResult r) throws Exception {
+        if (!ShizukuState.isReady()) {
+            r.status = S_PERMISSION_DENIED;
+            r.error = "Shizuku 服务未运行或未授权";
+            throw new CancelledException();
+        }
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<ShellManager.ExecResult> ref = new AtomicReference<>();
+        shell.exec(command, timeoutSec, result -> {
+            ref.set(result);
+            latch.countDown();
+        });
+        if (!latch.await(timeoutSec + 6L, TimeUnit.SECONDS)) {
+            r.status = S_TIMEOUT;
+            r.error = "命令执行超时：" + command;
+            throw new CancelledException();
+        }
+        ShellManager.ExecResult res = ref.get();
+        if (res == null || !res.ok) {
+            r.status = S_FAILED;
+            r.error = res == null ? "无返回结果"
+                    : (res.output == null || res.output.trim().isEmpty()
+                    ? "命令失败，退出码 " + res.exitCode
+                    : res.output.trim().length() > 200
+                    ? res.output.trim().substring(0, 200) : res.output.trim());
+            throw new CancelledException();
+        }
+        return res.output == null ? "" : res.output.trim();
+    }
+
+    private android.graphics.Point screenSize() {
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    appContext.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.graphics.Point p = new android.graphics.Point();
+            d.getRealSize(p);
+            if (p.x > 0 && p.y > 0) return p;
+        } catch (Throwable ignored) {
+        }
+        return new android.graphics.Point(1080, 2340);
+    }
+
+    private boolean safePerform(AccessibilityNodeInfo node, int action) {
+        try {
+            return node.performAction(action);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private volatile BooleanSupplier cancelHook;
+
+    public void setCancelHook(BooleanSupplier hook) {
+        this.cancelHook = hook;
+    }
+
+    private boolean isCancelled() {
+        BooleanSupplier h = cancelHook;
+        return h != null && h.getAsBoolean();
+    }
+
+    static final class CancelledException extends Exception {
+        CancelledException() {
+            super("cancelled");
+        }
+    }
+}

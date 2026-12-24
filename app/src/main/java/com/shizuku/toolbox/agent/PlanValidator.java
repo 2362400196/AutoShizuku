@@ -1,0 +1,185 @@
+package com.shizuku.toolbox.agent;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 计划校验器（方案第六章 PlanValidator 边界）：
+ * 在动作进入执行器之前做最后一道闸门——数量上限、单步参数合法性、
+ * 高风险动作的确认策略、总超时上限。不依赖具体模型。
+ */
+public final class PlanValidator {
+
+    /** 建议单计划动作数上限（方案 5.2：5～8 步短计划） */
+    public static final int RECOMMENDED_MAX_ACTIONS = 8;
+    /** 硬上限：超出直接拒绝 */
+    public static final int HARD_MAX_ACTIONS = 20;
+    /** 单计划总耗时上限 */
+    public static final long HARD_MAX_TOTAL_MS = 180_000L;
+
+    public static final class ValidationException extends Exception {
+        public ValidationException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * 校验计划。通过返回 null；不通过抛 ValidationException（错误码 INVALID_PLAN）。
+     * args 校验放在这里而不是执行器——非法参数永远不该到达执行器。
+     */
+    public static void validate(AgentModels.ActionPlan plan) throws ValidationException {
+        if (plan == null) {
+            throw new ValidationException("计划为空");
+        }
+        if (plan.actions.size() == 0) {
+            throw new ValidationException("计划没有任何动作");
+        }
+        if (plan.actions.size() > HARD_MAX_ACTIONS) {
+            throw new ValidationException("计划包含 " + plan.actions.size()
+                    + " 个动作，超过硬上限 " + HARD_MAX_ACTIONS
+                    + "（建议拆分为 ≤" + RECOMMENDED_MAX_ACTIONS + " 步的短计划，滚动规划）");
+        }
+        if (plan.totalTimeoutMs() > HARD_MAX_TOTAL_MS) {
+            throw new ValidationException("计划总超时超过 "
+                    + (HARD_MAX_TOTAL_MS / 1000) + " 秒，请缩短计划或降低各步 timeout_ms");
+        }
+        for (int i = 0; i < plan.actions.size(); i++) {
+            AgentModels.Action a = plan.actions.get(i);
+            try {
+                validateActionArgs(a);
+            } catch (ValidationException e) {
+                throw new ValidationException(a.id + " (" + a.type + ")：" + e.getMessage());
+            }
+        }
+    }
+
+    private static void validateActionArgs(AgentModels.Action a) throws ValidationException {
+        switch (a.type) {
+            case "launch_app": {
+                String pkg = a.argString("package", "");
+                String app = a.argString("app", "");
+                if (pkg.isEmpty() && app.isEmpty()) {
+                    throw new ValidationException("launch_app 需要 package（包名）或 app（应用名）");
+                }
+                if (!pkg.isEmpty() && !pkg.matches("[A-Za-z0-9._]+")) {
+                    throw new ValidationException("包名不合法：" + pkg);
+                }
+                break;
+            }
+            case "click_node":
+            case "long_click_node":
+            case "find_node": {
+                if (a.selector == null) {
+                    throw new ValidationException(a.type + " 需要 selector");
+                }
+                break;
+            }
+            case "input_text": {
+                String text = a.argString("text", "");
+                if (text.isEmpty()) {
+                    throw new ValidationException("input_text 需要 text");
+                }
+                if (text.length() > 2000) {
+                    throw new ValidationException("input_text 文本过长（>2000 字符）");
+                }
+                JSONObject target = a.args.optJSONObject("target_selector");
+                if (target != null) {
+                    try {
+                        a.selector = AgentModels.parseSelector(target);
+                    } catch (AgentModels.ProtocolException e) {
+                        throw new ValidationException("target_selector：" + e.getMessage());
+                    }
+                }
+                break;
+            }
+            case "scroll": {
+                String dir = a.argString("direction", "down").toLowerCase();
+                if (!"up".equals(dir) && !"down".equals(dir) && !"left".equals(dir) && !"right".equals(dir)) {
+                    throw new ValidationException("scroll.direction 只能是 up/down/left/right");
+                }
+                JSONObject container = a.args.optJSONObject("container_selector");
+                if (container != null) {
+                    try {
+                        a.selector = AgentModels.parseSelector(container);
+                    } catch (AgentModels.ProtocolException e) {
+                        throw new ValidationException("container_selector：" + e.getMessage());
+                    }
+                }
+                break;
+            }
+            case "tap":
+            case "swipe": {
+                if (a.argInt("x", -1) < 0 && a.argInt("x1", -1) < 0) {
+                    throw new ValidationException(a.type + " 需要坐标参数");
+                }
+                break;
+            }
+            case "wait_until": {
+                JSONObject cond = a.args.optJSONObject("condition");
+                if (cond == null) {
+                    throw new ValidationException("wait_until 需要 condition");
+                }
+                try {
+                    AgentModels.parseCondition(cond);
+                } catch (AgentModels.ProtocolException e) {
+                    throw new ValidationException("condition：" + e.getMessage());
+                }
+                break;
+            }
+            case "request_confirmation": {
+                if (a.argString("reason", "").isEmpty()) {
+                    throw new ValidationException("request_confirmation 需要 reason");
+                }
+                break;
+            }
+            case "press_back":
+            case "capture_screen":
+                break;
+            default:
+                throw new ValidationException("未知动作类型：" + a.type);
+        }
+    }
+
+    /** 风险检查：未 confirmed 的计划里不允许执行高风险动作（返回需确认动作列表） */
+    public static List<AgentModels.Action> unconfirmedHighRisk(AgentModels.ActionPlan plan) {
+        List<AgentModels.Action> need = new ArrayList<>();
+        if (plan.confirmed) {
+            return need;
+        }
+        for (AgentModels.Action a : plan.actions) {
+            if ("high".equals(a.risk)) {
+                need.add(a);
+            }
+        }
+        return need;
+    }
+
+    /** 生成一段给 Planner 看的动作能力摘要（供 agent_get_state / 文档使用） */
+    public static String describeWhitelist() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("动作白名单（protocol_version ").append(AgentModels.PROTOCOL_VERSION).append("）：\n");
+        String[][] table = {
+                {"launch_app", "package(包名) 或 app(应用名), wait_ms"},
+                {"click_node", "selector（无障碍点击，失败自动回退坐标点击）"},
+                {"long_click_node", "selector, duration_ms"},
+                {"find_node", "selector（只查找不操作，返回候选与坐标）"},
+                {"input_text", "text, submit(回车), target_selector(可选：先点输入框)"},
+                {"scroll", "direction(up/down/left/right), distance_px, container_selector"},
+                {"tap", "x, y（视觉兜底；有节点时优先 click_node）"},
+                {"swipe", "x1, y1, x2, y2, duration_ms"},
+                {"press_back", "（无参数）"},
+                {"wait_until", "condition, timeout_ms, poll_interval_ms（本地轮询，不调模型）"},
+                {"capture_screen", "quality, maxWidth"},
+                {"request_confirmation", "reason, summary（高风险动作：暂停计划等用户确认）"}
+        };
+        for (String[] row : table) {
+            sb.append("· ").append(row[0]).append("：").append(row[1]).append('\n');
+        }
+        JSONArray arr = new JSONArray();
+        for (String t : AgentModels.ACTION_WHITELIST) arr.put(t);
+        return sb.toString();
+    }
+}

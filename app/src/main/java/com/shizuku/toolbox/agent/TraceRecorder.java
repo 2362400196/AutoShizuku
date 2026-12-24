@@ -1,0 +1,133 @@
+package com.shizuku.toolbox.agent;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.Deque;
+import java.util.Locale;
+
+/**
+ * TraceRecorder（方案第十章埋点 + 附录审计）：
+ * 记录一次任务每步的动作耗时、等待耗时、验证耗时与级别、失败原因。
+ * 只保留最近 N 个任务的轨迹（内存内），供 agent_get_trace 查询与性能对比。
+ */
+public final class TraceRecorder {
+
+    private static final int KEEP = 5;
+    private static final Deque<JSONObject> TRACES = new ArrayDeque<>();
+
+    public static final class Step {
+        final String actionId;
+        final String type;
+        long actionMs;    // 动作执行（含 shell 往返）
+        long waitMs;      // wait_until / 轮询等待
+        long verifyMs;    // postcondition 验证
+        int verifyLevel = 1;
+        String status;
+        String error;
+        int attempts = 1;
+
+        Step(String actionId, String type) {
+            this.actionId = actionId;
+            this.type = type;
+        }
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("action_id", actionId);
+                o.put("type", type);
+                o.put("action_ms", actionMs);
+                o.put("wait_ms", waitMs);
+                o.put("verify_ms", verifyMs);
+                o.put("verify_level", verifyLevel);
+                o.put("status", status);
+                o.put("attempts", attempts);
+                if (error != null && !error.isEmpty()) {
+                    o.put("error", error);
+                }
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+    }
+
+    public static final class TaskTrace {
+        public final String taskId;
+        public final String goal;
+        public final long startedAt = System.currentTimeMillis();
+        public final java.util.List<Step> steps = new java.util.ArrayList<>();
+        public String finalStatus = "RUNNING";
+        public int modelActionsPlanned;   // 计划中的动作数（模型输出）
+        public long totalMs;
+        public String summary = "";
+
+        TaskTrace(String taskId, String goal) {
+            this.taskId = taskId;
+            this.goal = goal;
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("task_id", taskId);
+                o.put("goal", goal);
+                o.put("started_at", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                        .format(new Date(startedAt)));
+                o.put("final_status", finalStatus);
+                o.put("actions_planned", modelActionsPlanned);
+                o.put("total_ms", totalMs);
+                JSONArray arr = new JSONArray();
+                for (Step s : steps) arr.put(s.toJson());
+                o.put("steps", arr);
+                if (!summary.isEmpty()) {
+                    o.put("summary", summary);
+                }
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+    }
+
+    public static TaskTrace begin(String taskId, String goal) {
+        return new TaskTrace(taskId == null || taskId.isEmpty()
+                ? "task_" + System.currentTimeMillis() : taskId, goal == null ? "" : goal);
+    }
+
+    public static void finish(TaskTrace trace) {
+        if (trace == null) {
+            return;
+        }
+        trace.totalMs = System.currentTimeMillis() - trace.startedAt;
+        synchronized (TRACES) {
+            TRACES.addLast(trace.toJson());
+            while (TRACES.size() > KEEP) {
+                TRACES.removeFirst();
+            }
+        }
+    }
+
+    /** 取最近一次任务轨迹；找不到返回 null */
+    public static JSONObject lastTrace() {
+        synchronized (TRACES) {
+            return TRACES.isEmpty() ? null : TRACES.getLast();
+        }
+    }
+
+    /** 最近 N 条轨迹摘要 */
+    public static JSONArray recentTraces(int limit) {
+        JSONArray arr = new JSONArray();
+        synchronized (TRACES) {
+            java.util.Iterator<JSONObject> it = TRACES.descendingIterator();
+            int i = 0;
+            while (it.hasNext() && i < limit) {
+                arr.put(it.next());
+                i++;
+            }
+        }
+        return arr;
+    }
+}

@@ -51,6 +51,11 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_play` | `name`（必填）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，结束截屏。适合复现用户手动演示的流程。 |
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
+| `agent_execute_plan` | `plan`（ActionPlan JSON） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。 |
+| `agent_get_state` | 无 | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。 |
+| `agent_verify_condition` | `condition`（JSON 条件） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。 |
+| `agent_cancel_task` | `task_id` | 取消一个正在执行的任务计划（可在计划执行中并发调用）。 |
+| `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
@@ -182,3 +187,106 @@ curl -s "$URL" \
 - 若开启了「跨应用悬浮操控」悬浮球，截屏结果里可能会包含悬浮球；可先关闭悬浮球再自动化。
 - `text_input` 非 ASCII 文本（如中文）通过剪贴板+粘贴键注入，输入框必须已获得焦点。
 - 修改端口/令牌后点击「保存并重启服务」生效，运行中的客户端需要重新连接。
+
+## 8. Agent Runtime：ActionPlan 协议（v1.0）
+
+`agent_execute_plan` 接收一份**受约束的 JSON 计划**，在手机端本地连续执行。相比逐个调用 `tap`/`screenshot`，一次计划可完成「多步操作 + 条件等待 + 状态验证」，显著减少 MCP 往返与模型调用次数。
+
+设计原则：模型只负责「决定做什么」，手机端执行器负责「快速可靠地做」，验证器负责「判断是否真的做成」。模型输出的不是任意 Shell 命令，而是经过白名单与参数校验的结构化计划；非法计划在进入执行器之前就会被拒绝（`INVALID_PLAN`）。
+
+### 8.1 计划结构
+
+```json
+{
+  "protocol_version": "1.0",
+  "task_id": "task_demo",
+  "plan_id": "plan_001",
+  "goal": "打开设置并搜索蓝牙",
+  "confirmed": false,
+  "actions": [
+    {
+      "id": "a1",
+      "type": "launch_app",
+      "args": { "app": "设置" },
+      "postcondition": { "foreground_package": "com.android.settings" },
+      "timeout_ms": 8000,
+      "risk": "low"
+    },
+    {
+      "id": "a2",
+      "type": "wait_until",
+      "args": { "condition": { "visible_text_contains": "蓝牙" }, "timeout_ms": 5000, "poll_interval_ms": 250 }
+    },
+    {
+      "id": "a3",
+      "type": "input_text",
+      "args": { "text": "蓝牙", "submit": false, "target_selector": { "class_name": "EditText" } }
+    }
+  ],
+  "completion": { "visible_text_contains": "蓝牙" }
+}
+```
+
+每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high）。
+
+### 8.2 动作白名单
+
+| 动作 | 参数 | 说明 |
+|---|---|---|
+| `launch_app` | `package`（包名）或 `app`（应用名） | 打开应用 |
+| `click_node` | `selector` | 无障碍点击控件，失败自动回退坐标点击 |
+| `long_click_node` | `selector`，`duration_ms` | 长按控件 |
+| `find_node` | `selector` | 只查找不操作，返回候选信息与坐标 |
+| `input_text` | `text`，`submit`，`target_selector`（可选：先点输入框） | 输入文本，支持中文（剪贴板通道） |
+| `scroll` | `direction`(up/down/left/right)，`distance_px`，`container_selector` | 滚动 |
+| `tap` | `x`, `y` | 坐标点击（视觉兜底；有节点时优先 click_node） |
+| `swipe` | `x1,y1,x2,y2`，`duration_ms` | 手势滑动 |
+| `press_back` | 无 | 返回键 |
+| `wait_until` | `condition`，`timeout_ms`，`poll_interval_ms` | 本地轮询等待条件成立（代替固定 sleep） |
+| `capture_screen` | `quality`，`maxWidth` | 截图（图片随计划结果返回） |
+| `request_confirmation` | `reason`，`summary` | 高风险动作：暂停计划等待确认 |
+
+计划硬上限：20 个动作、总耗时 180 秒；建议 5～8 步短计划，页面变化后滚动重新规划。
+
+### 8.3 Selector 与条件
+
+**Selector**（`click_node` / `find_node` / `input_text.target_selector` / `scroll.container_selector`）：
+
+```json
+{ "resource_id": "com.tencent.mm:id/send", "clickable": true, "index": 0 }
+{ "text": "通讯录" }
+{ "text_contains": "张三", "class_name": "TextView" }
+```
+
+字段：`text`（精确）、`text_contains`、`resource_id`（支持 `pkg:id/name` 或裸 name）、`content_description`、`class_name`、`clickable`、`editable`、`focused`、`index`（多匹配时取第 N 个，0 基）、`regex`。
+多个匹配且未指定 `index` → 返回 `AMBIGUOUS_MATCH` 与候选列表，由 Planner 消歧，不会盲目点第一个。
+
+**条件**（precondition / postcondition / wait_until.condition / completion / agent_verify_condition）：
+
+```json
+{ "visible_text": "发送" }
+{ "visible_text_contains": "蓝牙", "foreground_package": "com.android.settings" }
+{ "text_gone": "加载中" }
+{ "any": [{ "visible_text": "发送" }, { "resource_id": "com.tencent.mm:id/send" }] }
+```
+
+字段：`visible_text`、`visible_text_contains`、`text_gone`、`resource_id`、`foreground_package`、`foreground_package_not`、`focused_edit`，以及嵌套 `all` / `any`。未知字段会被拒绝，防止条件拼错被静默忽略。
+
+### 8.4 风险与确认
+
+- 动作可标注 `risk: low/medium/high`（`long_click_node`/`scroll` 默认 medium，`request_confirmation` 默认 high）。
+- 含 `high` 动作且计划未置 `confirmed: true` 时，计划不执行，返回 `NEED_CONFIRMATION` 与待确认清单。
+- 用户确认后，把原计划加 `"confirmed": true` 重新提交即放行。
+- 发送消息、删除、支付、发布等外部副作用动作应标 `high`。
+
+### 8.5 失败与重规划
+
+任一步失败（`TARGET_NOT_FOUND` / `AMBIGUOUS_MATCH` / `TIMEOUT` / `POSTCONDITION_FAILED` / `PRECONDITION_FAILED` / `CANCELLED` 等）→ 后续动作不会执行；返回体带 `error`、完整每步 `results`，以及 `current_state`（停止时刻的前台应用与可见文本快照）+ `replan_hint`。Planner 应基于 `current_state` 重新规划，而不是沿用旧计划继续盲跑。
+
+### 8.6 典型用法（给 MCP 客户端的提示）
+
+1. `agent_get_state` → 拿到真实状态与白名单说明；
+2. 依状态生成 5～8 步短计划 → `agent_execute_plan`；
+3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
+4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；
+5. 高风险动作先向用户说明并获得确认，再以 `confirmed: true` 提交。
