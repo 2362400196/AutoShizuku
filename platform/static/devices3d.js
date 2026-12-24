@@ -255,7 +255,13 @@ const Devices3D = (() => {
       texCtx.fillRect(0, 0, texCanvas.width, texCanvas.height);
       const tex = new THREE.CanvasTexture(texCanvas);
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = 4;
+      // NPOT 安全配置：部分 WebGL 环境（软渲染 / WebGL1 回退）下 mipmap 采样
+      // 会得到「纹理不完整 → 静默黑屏」，必须线性过滤并关闭 mipmap
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.wrapS = THREE.ClampToEdgeWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
 
       let phone = buildPhone(THREE, { aspect: opts.aspect || 0.462, caseColor: opts.caseColor, tex });
       scene.add(phone.group);
@@ -333,17 +339,26 @@ const Devices3D = (() => {
           opts.onGone && opts.onGone();
           return;
         }
-        if (dragMode === 0 && opts.autoRotate && !hover) theta += 0.004;
-        if (dragMode === 0) {                // 惯性衰减
-          theta += vt; phi = Math.max(-1.1, Math.min(1.1, phi + vp));
-          vt *= 0.92; vp *= 0.92;
+        try {
+          if (dragMode === 0 && opts.autoRotate && !hover) theta += 0.004;
+          if (dragMode === 0) {                // 惯性衰减
+            theta += vt; phi = Math.max(-1.1, Math.min(1.1, phi + vp));
+            vt *= 0.92; vp *= 0.92;
+          }
+          phone.group.rotation.set(phi, theta, 0);
+          camera.position.set(0, 0.2, dist);
+          camera.lookAt(0, 0, 0);
+          renderer.render(scene, camera);
+        } catch (err) {
+          // 渲染异常不能让循环死亡（否则画面冻在首帧），上报并继续
+          if (!renderErrAt || performance.now() - renderErrAt > 3000) {
+            renderErrAt = performance.now();
+            opts.onRenderError && opts.onRenderError(err);
+          }
         }
-        phone.group.rotation.set(phi, theta, 0);
-        camera.position.set(0, 0.2, dist);
-        camera.lookAt(0, 0, 0);
-        renderer.render(scene, camera);
         requestAnimationFrame(loop);
       }
+      let renderErrAt = 0;
       requestAnimationFrame(loop);
 
       return {
@@ -360,8 +375,10 @@ const Devices3D = (() => {
         drawFrame(frame, meta) {
           // frame: VideoFrame（方帧，需裁黑边）或 ImageBitmap（截图，直接适配）
           const c = texCanvas;
-          if (meta && meta.frame && meta.content) {
-            const [fw, fh] = meta.frame, [cw, ch] = meta.content;
+          const fw = frame.displayWidth || (meta && meta.frame && meta.frame[0]) || frame.width;
+          const fh = frame.displayHeight || (meta && meta.frame && meta.frame[1]) || frame.height;
+          if (meta && meta.content && fw && fh) {
+            const [cw, ch] = meta.content;
             if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
             texCtx.drawImage(frame, (fw - cw) / 2, (fh - ch) / 2, cw, ch, 0, 0, cw, ch);
           } else {
@@ -381,12 +398,8 @@ const Devices3D = (() => {
 
   // ------------------------------------------------------------ 页面：选设备 → 全屏 3D 操作台
 
-  const CASE_COLORS = ["#2f3e5c", "#44444e", "#6b4632", "#2f5140", "#54437a", "#7a4a4a"];
-  function caseColorFor(id) {
-    const s = String(id);
-    let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-    return CASE_COLORS[h % CASE_COLORS.length];
-  }
+  const CASE_COLOR = "#f2f3f7";              // 白色手机壳
+  function caseColorFor() { return CASE_COLOR; }
 
   // 设备选择页
   async function render(view) {
@@ -473,6 +486,7 @@ const Devices3D = (() => {
       caseColor: caseColorFor(dev.id),
       get autoRotate() { return optsRef.autoRotate; },
       onOrbit() { optsRef.autoRotate = false; },
+      onRenderError(err) { stat.textContent = "渲染异常（已自动恢复）：" + (err.message || err); },
       // 屏幕 → 真实触控
       onScreenDown(uv) {
         if (!$("#dev3-ctrl", view).checked || !screenWH) return false;
