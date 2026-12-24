@@ -42,6 +42,20 @@ DB_PATH = os.path.join(DATA_DIR, "platform.db")
 SECRET_PATH = os.path.join(DATA_DIR, "secret.key")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
+# 大模型（OpenAI 兼容接口）：画布「AI 图片理解」节点用。
+# 密钥读取顺序：环境变量 LLM_API_KEY → platform/llm_key.txt（已 gitignore）→ 未配置
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3").rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "glm-5-3-flash-260828")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+if not LLM_API_KEY:
+    _key_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llm_key.txt")
+    if os.path.exists(_key_file):
+        try:
+            with open(_key_file, encoding="utf-8") as f:
+                LLM_API_KEY = f.read().strip()
+        except Exception:
+            pass
+
 TOKEN_TTL = 30 * 24 * 3600          # 登录态 30 天
 PBKDF2_ITERS = 120_000
 SCREEN_CACHE_TTL = 3.0              # 截图缓存有效期（秒）
@@ -109,6 +123,22 @@ def init_db():
         finished REAL,
         status TEXT NOT NULL,             -- running | ok | failed
         detail TEXT
+    );
+    CREATE TABLE IF NOT EXISTS flows(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        name TEXT NOT NULL,
+        flow TEXT NOT NULL,               -- v2 画布对象 { version:2, loops, nodes, edges }
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS user_data(
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        kind TEXT NOT NULL,               -- point | area | folders
+        scope TEXT NOT NULL,              -- 设备 ID（取点工具按设备隔离）
+        name TEXT NOT NULL,               -- 点位/区域名；folders 固定 __list__
+        data TEXT NOT NULL,               -- JSON
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(user_id, kind, scope, name)
     );
     CREATE TABLE IF NOT EXISTS op_logs(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -308,6 +338,15 @@ async def run_task_once(session: ClientSession, task) -> tuple:
             content = await mcp_call(session, dev["device_id"], dev["mcp_token"], "actions",
                                      {"actions": actions}, timeout=150)
             detail = content_text(content)[:1500]
+        elif task["kind"] == "flow":
+            conn = db()
+            row = conn.execute("SELECT flow FROM flows WHERE id=? AND user_id=?",
+                               (int(task["payload"]), task["user_id"])).fetchone()
+            conn.close()
+            if row is None:
+                return False, f"流程 #{task['payload']} 不存在"
+            ok, log = await run_flow_graph(session, dev, json.loads(row["flow"]))
+            return ok, "；".join(log)[:1500]
         else:
             return False, f"未知任务类型 {task['kind']}"
         return True, detail
@@ -682,10 +721,15 @@ async def api_task_create(request: web.Request):
     payload = body.get("payload", "")
     if not name:
         return json_err("任务名不能为空")
-    if kind not in ("recording", "actions"):
-        return json_err("kind 必须是 recording 或 actions")
+    if kind not in ("recording", "actions", "flow"):
+        return json_err("kind 必须是 recording、actions 或 flow")
     if kind == "recording" and not str(payload).strip():
         return json_err("录制回放任务需要录制名称")
+    if kind == "flow":
+        try:
+            int(payload)
+        except (TypeError, ValueError):
+            return json_err("流程任务需要流程 ID（在流程编排页保存后获得）")
     if kind == "actions":
         try:
             acts = payload if isinstance(payload, list) else json.loads(payload)
@@ -774,6 +818,414 @@ async def api_logs(request: web.Request):
     conn.close()
     return json_ok({"logs": [dict(r) for r in rows]})
 
+# ---------------------------------------------------------------- 流程画布执行引擎
+
+import re as _re
+
+def _screen_size_str(text: str):
+    """从 device_info（wm size）文本里解析分辨率，返回 (w, h) 或 None。"""
+    m = _re.search(r"(\d+)\s*[x×]\s*(\d+)", str(text))
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    return (w, h) if w > 0 and h > 0 else None
+
+def _flow_exit_edges(flow, node_id, handle="out"):
+    out = []
+    for e in flow.get("edges") or []:
+        if str(e.get("source")) == str(node_id) and (e.get("sourceHandle") or "out") == handle:
+            out.append(e)
+    return out
+
+def _norm(node, key, default=0.5):
+    try:
+        v = float(node.get(key, default))
+    except (TypeError, ValueError):
+        v = default
+    return min(1.0, max(0.0, v))
+
+def _resolve_pt(node, coord_keys, name_keys, W, H, points_map, log, areas_map=None):
+    """节点坐标解析：优先点位/区域引用（归一化；区域取中心），否则自带归一化坐标。
+    返回像素 (x, y)。name_keys 依次查点位名、区域名字段。"""
+    for nk in name_keys:
+        name = str(node.get(nk) or "").strip()
+        if not name:
+            continue
+        if name in points_map:
+            p = points_map[name]
+            log.append(f"点位「{name}」→ ({p.get('x')}, {p.get('y')})")
+            return round(_norm(p, "x") * W), round(_norm(p, "y") * H)
+        if areas_map and name in areas_map:
+            a = areas_map[name]
+            cx = _norm(a, "x") + _norm(a, "w") / 2
+            cy = _norm(a, "y") + _norm(a, "h") / 2
+            log.append(f"区域「{name}」中心 ({cx:.4f}, {cy:.4f})")
+            return round(cx * W), round(cy * H)
+    nx, ny = _norm(node, coord_keys[0]), _norm(node, coord_keys[1])
+    return round(nx * W), round(ny * H)
+
+async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str, mime: str = "image/jpeg") -> tuple:
+    """大模型图片理解：返回 (ok, answer_text)。走 OpenAI 兼容 chat/completions。"""
+    if not LLM_API_KEY:
+        return False, "未配置大模型密钥：请设置环境变量 LLM_API_KEY 或创建 platform/llm_key.txt"
+    body = {
+        "model": LLM_MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{jpeg_b64}"}},
+            {"type": "text", "text": prompt + "\n\n请只回答「是」或「否」，不要输出其他内容。"},
+        ]}],
+    }
+    try:
+        async with session.post(f"{LLM_BASE_URL}/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+                                timeout=ClientTimeout(total=60)) as resp:
+            data = await resp.json(content_type=None)
+    except Exception as e:
+        return False, f"大模型请求失败：{e}"
+    if resp.status != 200:
+        return False, f"大模型返回 {resp.status}：{str(data)[:200]}"
+    try:
+        answer = str(data["choices"][0]["message"]["content"]).strip()
+    except Exception:
+        return False, f"大模型响应格式异常：{str(data)[:200]}"
+    return True, answer
+
+async def run_flow_graph(session: ClientSession, dev, flow: dict) -> tuple:
+    """执行 v2 流程画布：从「开始」节点沿边走，判断节点走 是/否 出口。
+    返回 (ok, log_list)。"""
+    nodes = {str(n.get("id")): n for n in (flow.get("nodes") or []) if n.get("id")}
+    loops = max(1, min(999, int(flow.get("loops") or 1)))
+    start_id = next((nid for nid, n in nodes.items() if n.get("type") == "start"), None)
+    if not start_id:
+        return False, ["流程缺少「开始」节点"]
+
+    # 屏幕分辨率（执行坐标换算）
+    info = ""
+    try:
+        content = await mcp_call(session, dev["device_id"], dev["mcp_token"], "device_info", {}, timeout=25)
+        info = content_text(content)
+    except Exception as e:
+        return False, [f"获取设备信息失败：{e}"]
+    size = _screen_size_str(info)
+    if not size:
+        return False, [f"无法从设备信息解析分辨率：{info[:200]}"]
+    W, H = size
+
+    # 点位库 / 区域库（当前设备）
+    points_map, areas_map = {}, {}
+    conn = db()
+    rows = conn.execute("SELECT kind, name, data FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area')",
+                        (dev["user_id"], dev["device_id"])).fetchall()
+    conn.close()
+    for r in rows:
+        try:
+            data = json.loads(r["data"])
+        except Exception:
+            pass
+        if r["kind"] == "point":
+            points_map[r["name"]] = data
+        elif r["kind"] == "area":
+            areas_map[r["name"]] = data
+
+    log = [f"设备分辨率 {W}×{H}，整图循环 {loops} 次，点位 {len(points_map)} 个 / 区域 {len(areas_map)} 个"]
+
+    async def exec_node(n):
+        """执行单个节点，返回 ('next', handle) | ('abort', msg) | ('error', msg)。"""
+        t = n.get("type")
+        if t == "start":
+            return ("next", "out")
+        if t == "tap":
+            x, y = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "tap",
+                           {"x": x, "y": y}, timeout=30)
+            log.append(f"点击 ({x}, {y})")
+            return ("next", "out")
+        if t == "swipe":
+            x1, y1 = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
+            x2, y2 = _resolve_pt(n, ("endX", "endY"), ("endPoint", "endArea"), W, H, points_map, log, areas_map)
+            dur = max(50, min(10000, int(n.get("duration") or 400)))
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "swipe",
+                           {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration": dur}, timeout=30)
+            log.append(f"滑动 ({x1},{y1}) → ({x2},{y2}) {dur}ms")
+            return ("next", "out")
+        if t == "delay":
+            _ms = n.get("ms")
+            ms = max(0, min(600000, int(_ms if _ms is not None else 1000)))
+            if ms:
+                await asyncio.sleep(ms / 1000)
+            log.append(f"延时 {ms}ms")
+            return ("next", "out")
+        if t == "key":
+            key = str(n.get("key") or "back")
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "key", {"key": key}, timeout=30)
+            log.append(f"按键 {key}")
+            return ("next", "out")
+        if t == "open_app":
+            args = {}
+            if n.get("app"):
+                args["app"] = str(n["app"])
+            elif n.get("package"):
+                args["package"] = str(n["package"])
+            else:
+                return ("error", "打开应用节点未填写应用名")
+            args["screenshot"] = False
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "open_app", args, timeout=60)
+            log.append(f"打开应用 {args.get('app') or args.get('package')}")
+            return ("next", "out")
+        if t == "ai":
+            prompt = str(n.get("prompt") or "").strip()
+            if not prompt:
+                return ("error", "AI 图片理解节点未填写提示词")
+            retry = max(1, min(50, int(n.get("retryTimes") or 1)))
+            interval = max(500, min(60000, int(n.get("intervalMs") or 2000))) / 1000
+            yes = False
+            for i in range(retry):
+                try:
+                    shot = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                              quality=60, max_width=720)
+                except Exception as e:
+                    return ("error", f"AI 判断取截图失败：{e}")
+                import base64 as _b64
+                ok, answer = await llm_vision_judge(session, prompt, _b64.b64encode(shot["bytes"]).decode())
+                if not ok:
+                    return ("error", f"AI 判断失败：{answer}")
+                yes = answer.startswith(("是", "yes", "Yes", "YES", "对"))
+                log.append(f"AI 判断第 {i + 1} 次：「{prompt[:40]}」→ {answer[:60]}")
+                if yes:
+                    break
+                if i < retry - 1:
+                    await asyncio.sleep(interval)
+            return ("next", "yes" if yes else "no")
+        if t == "text":
+            keyword = str(n.get("keyword") or "").strip()
+            if not keyword:
+                return ("error", "文字判断节点未填写等待文字")
+            retry = max(1, min(200, int(n.get("retryTimes") or 15)))
+            interval = max(200, min(60000, int(n.get("intervalMs") or 2000))) / 1000
+            found = False
+            for i in range(retry):
+                try:
+                    await mcp_call(session, dev["device_id"], dev["mcp_token"], "find_element",
+                                   {"text": keyword}, timeout=30)
+                    found = True
+                    break
+                except RuntimeError as e:
+                    if "未找到匹配" not in str(e):
+                        return ("error", f"文字判断失败：{e}")
+                if i < retry - 1:
+                    await asyncio.sleep(interval)
+            if found:
+                log.append(f"等文字「{keyword}」出现（第 {i + 1} 次命中）→ 走「是」")
+                return ("next", "yes")
+            log.append(f"等文字「{keyword}」{retry} 次未出现 → 走「否」")
+            return ("next", "no")
+        return ("error", f"未知节点类型 {t}")
+
+    steps = 0
+    for lap in range(1, loops + 1):
+        if loops > 1:
+            log.append(f"—— 第 {lap}/{loops} 轮 ——")
+        cur, handle = start_id, "out"
+        while cur:
+            steps += 1
+            if steps > 500:
+                return False, log + ["步骤数超过 500，已中止"]
+            n = nodes.get(cur)
+            if n is None:
+                return False, log + [f"边指向不存在的节点 {cur}，已中止"]
+            kind, extra = await exec_node(n)
+            if kind == "error":
+                return False, log + [f"节点「{n.get('name') or n.get('type')}」执行失败：{extra}"]
+            if kind == "abort":
+                return True, log + [f"「{n.get('name') or n.get('type')}」不满足，流程中止"]
+            nxt = _flow_exit_edges(flow, cur, extra)
+            if not nxt:
+                if extra in ("yes", "no"):
+                    # 判断节点出口未连线 = 中止（与 clashofclans 语义一致）
+                    word = "满足" if extra == "yes" else "不满足"
+                    return True, log + [f"「{n.get('name') or n.get('type')}」{word}且该出口未连线，流程中止"]
+                break  # 普通节点无出边 = 本轮结束，继续下一轮循环
+            cur = str(nxt[0]["target"])
+    return True, log + [f"全部 {loops} 轮执行完成"]
+
+# ---------------------------------------------------------------- 取点工具接口
+
+async def api_points_get(request: web.Request):
+    user = require_user(request)
+    scope = request.query.get("device", "")
+    conn = db()
+    rows = conn.execute("SELECT kind, name, data FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area','folders')",
+                        (user["id"], scope)).fetchall()
+    conn.close()
+    points, areas, folders = {}, {}, []
+    for r in rows:
+        try:
+            data = json.loads(r["data"])
+        except Exception:
+            continue
+        if r["kind"] == "point":
+            points[r["name"]] = data
+        elif r["kind"] == "area":
+            areas[r["name"]] = data
+        elif r["kind"] == "folders" and r["name"] == "__list__":
+            folders = data if isinstance(data, list) else []
+    return json_ok({"points": points, "areas": areas, "folders": folders})
+
+async def api_points_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    scope = str(body.get("device", "")).strip()
+    if not scope:
+        return json_err("缺少设备标识")
+    now = time.time()
+    conn = db()
+    conn.execute("DELETE FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area','folders')",
+                 (user["id"], scope))
+    for name, p in (body.get("points") or {}).items():
+        conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)",
+                     (user["id"], "point", scope, str(name), json.dumps(p, ensure_ascii=False), now))
+    for name, a in (body.get("areas") or {}).items():
+        conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)",
+                     (user["id"], "area", scope, str(name), json.dumps(a, ensure_ascii=False), now))
+    folders = body.get("folders")
+    if isinstance(folders, list):
+        conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)",
+                     (user["id"], "folders", scope, "__list__", json.dumps(folders, ensure_ascii=False), now))
+    conn.commit()
+    conn.close()
+    return json_ok(message="已保存")
+
+# ---------------------------------------------------------------- 流程接口
+
+def _flow_row(r) -> dict:
+    try:
+        flow = json.loads(r["flow"])
+    except Exception:
+        flow = None
+    return {"id": r["id"], "name": r["name"], "flow": flow, "updatedAt": r["updated_at"]}
+
+async def api_flows(request: web.Request):
+    user = require_user(request)
+    conn = db()
+    rows = conn.execute("SELECT * FROM flows WHERE user_id=? ORDER BY id DESC", (user["id"],)).fetchall()
+    conn.close()
+    return json_ok({"flows": [_flow_row(r) for r in rows]})
+
+async def api_flow_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    name = str(body.get("name", "")).strip()
+    flow = body.get("flow")
+    if not name:
+        return json_err("流程名不能为空")
+    if not isinstance(flow, dict) or int(flow.get("version") or 0) != 2 \
+            or not isinstance(flow.get("nodes"), list) or not isinstance(flow.get("edges"), list):
+        return json_err("流程数据格式不合法（需要 v2 画布对象）")
+    now = time.time()
+    conn = db()
+    fid = body.get("id")
+    if fid:
+        cur = conn.execute("UPDATE flows SET name=?, flow=?, updated_at=? WHERE id=? AND user_id=?",
+                           (name, json.dumps(flow, ensure_ascii=False), now, int(fid), user["id"]))
+        if cur.rowcount == 0:
+            conn.close()
+            return json_err("流程不存在", 404)
+    else:
+        cur = conn.execute("INSERT INTO flows(user_id, name, flow, updated_at) VALUES(?,?,?,?)",
+                           (user["id"], name, json.dumps(flow, ensure_ascii=False), now))
+        fid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return json_ok({"id": fid}, message="流程已保存")
+
+async def api_flow_delete(request: web.Request):
+    user = require_user(request)
+    fid = int(request.match_info["flow_id"])
+    conn = db()
+    cur = conn.execute("DELETE FROM flows WHERE id=? AND user_id=?", (fid, user["id"]))
+    conn.commit()
+    conn.close()
+    return json_ok() if cur.rowcount else json_err("流程不存在", 404)
+
+async def api_flow_run(request: web.Request):
+    user = require_user(request)
+    fid = int(request.match_info["flow_id"])
+    body = await request.json()
+    conn = db()
+    row = conn.execute("SELECT * FROM flows WHERE id=? AND user_id=?", (fid, user["id"])).fetchone()
+    conn.close()
+    if row is None:
+        return json_err("流程不存在", 404)
+    dev = _owned_device(user, int(body.get("deviceId", 0)))
+    try:
+        flow = json.loads(row["flow"])
+        ok, log = await run_flow_graph(request.app["client"], dev, flow)
+    except Exception as e:
+        return json_ok({"success": False, "log": [f"执行异常：{e}"]})
+    log_op(user["id"], dev["device_id"], f"flow:{row['name']}",
+           "；".join(log)[:1500], ok=ok)
+    return json_ok({"success": ok, "log": log})
+
+# ---------------------------------------------------------------- 工具库（画布可调用的节点组合）
+
+def _tools_list(user_id):
+    conn = db()
+    rows = conn.execute("SELECT name, data, updated_at FROM user_data WHERE user_id=? AND kind='tool' AND scope=''"
+                        " ORDER BY updated_at DESC", (user_id,)).fetchall()
+    conn.close()
+    tools = []
+    for r in rows:
+        try:
+            frag = json.loads(r["data"])
+        except Exception:
+            continue
+        tools.append({"name": r["name"], "fragment": frag, "updatedAt": r["updated_at"]})
+    return tools
+
+async def api_tools(request: web.Request):
+    user = require_user(request)
+    return json_ok({"tools": _tools_list(user["id"])})
+
+async def api_tool_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    name = str(body.get("name", "")).strip()
+    frag = body.get("fragment")
+    if not name:
+        return json_err("工具名不能为空")
+    if not isinstance(frag, dict) or not isinstance(frag.get("nodes"), list) or not frag["nodes"]:
+        return json_err("工具内容必须是包含 nodes 的片段")
+    conn = db()
+    conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)"
+                 " ON CONFLICT(user_id, kind, scope, name) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                 (user["id"], "tool", "", name, json.dumps(frag, ensure_ascii=False), time.time()))
+    conn.commit()
+    conn.close()
+    return json_ok({"tools": _tools_list(user["id"])}, message="工具已保存")
+
+async def api_tool_rename(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    old, new = str(body.get("name", "")).strip(), str(body.get("newName", "")).strip()
+    if not old or not new:
+        return json_err("需要原名称与新名称")
+    conn = db()
+    conn.execute("UPDATE user_data SET name=?, updated_at=? WHERE user_id=? AND kind='tool' AND scope='' AND name=?",
+                 (new, time.time(), user["id"], old))
+    conn.commit()
+    conn.close()
+    return json_ok({"tools": _tools_list(user["id"])}, message="已重命名")
+
+async def api_tool_delete(request: web.Request):
+    user = require_user(request)
+    name = str(request.match_info["name"])
+    conn = db()
+    cur = conn.execute("DELETE FROM user_data WHERE user_id=? AND kind='tool' AND scope='' AND name=?",
+                       (user["id"], name))
+    conn.commit()
+    conn.close()
+    return json_ok({"tools": _tools_list(user["id"])}) if cur.rowcount else json_err("工具不存在", 404)
+
 # ---------------------------------------------------------------- 页面
 
 async def index_page(request: web.Request):
@@ -811,6 +1263,19 @@ def build_app() -> web.Application:
     app.router.add_delete("/api/tasks/{task_id}", api_task_delete)
     app.router.add_post("/api/tasks/{task_id}/run", api_task_run)
     app.router.add_get("/api/tasks/{task_id}/runs", api_task_runs)
+    # 取点工具
+    app.router.add_get("/api/points", api_points_get)
+    app.router.add_post("/api/points/save", api_points_save)
+    # 流程画布
+    app.router.add_get("/api/flows", api_flows)
+    app.router.add_post("/api/flows", api_flow_save)
+    app.router.add_delete("/api/flows/{flow_id}", api_flow_delete)
+    app.router.add_post("/api/flows/{flow_id}/run", api_flow_run)
+    # 工具库
+    app.router.add_get("/api/tools", api_tools)
+    app.router.add_post("/api/tools", api_tool_save)
+    app.router.add_post("/api/tools/rename", api_tool_rename)
+    app.router.add_delete("/api/tools/{name}", api_tool_delete)
     app.router.add_get("/api/logs", api_logs)
     # 静态与健康
     app.router.add_get("/health", health)

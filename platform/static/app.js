@@ -106,7 +106,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务" };
+const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具" };
 
 function enterApp() {
   $("#login-root").classList.add("hidden");
@@ -121,7 +121,7 @@ function route() {
   if (!ME) return;
   const view = $("#view");
   stopMonitor();
-  if (name === "login" || !PAGE_NAMES[name] && !["home", "workbench", "devices", "tasks"].includes(name)) {
+  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points"].includes(name)) {
     location.hash = "#/home";
     return;
   }
@@ -131,6 +131,8 @@ function route() {
   else if (name === "workbench") renderWorkbench(view);
   else if (name === "devices") renderDevices(view);
   else if (name === "tasks") renderTasks(view);
+  else if (name === "flows") renderFlows(view);
+  else if (name === "points") renderPoints(view);
 }
 
 // ---------------------------------------------------------------- 首页
@@ -293,8 +295,9 @@ async function renderWorkbench(view) {
   view.innerHTML = `
     <div class="wb-tabs">
       <div class="wb-tab active"><div class="t">实时监控</div><div class="d">远程连接 · 实时操作</div></div>
-      <div class="wb-tab" id="tab-tasks"><div class="t">脚本编排</div><div class="d">定时任务 · 运行历史</div></div>
-      <div class="wb-tab" data-soon="取点工具"><div class="t">取点工具</div><div class="d">App 内点选 · 坐标工具</div></div>
+      <div class="wb-tab" id="tab-flows"><div class="t">流程编排</div><div class="d">画布编排 · 工具库</div></div>
+      <div class="wb-tab" id="tab-points"><div class="t">取点工具</div><div class="d">截图取点 · 点位区域库</div></div>
+      <div class="wb-tab" id="tab-tasks"><div class="t">定时任务</div><div class="d">定时执行 · 运行历史</div></div>
     </div>
     <div class="wb-head">
       <div>
@@ -345,7 +348,8 @@ async function renderWorkbench(view) {
     </div>`;
 
   $("#tab-tasks").onclick = () => { location.hash = "#/tasks"; };
-  $$("[data-soon]", view).forEach(el => el.onclick = () => soon(el.dataset.soon));
+  $("#tab-flows").onclick = () => { location.hash = "#/flows"; };
+  $("#tab-points").onclick = () => { location.hash = "#/points"; };
   $$("#w-fps button").forEach(b => b.onclick = () => {
     MON.fps = +b.dataset.f;
     $$("#w-fps button").forEach(x => x.classList.toggle("active", x === b));
@@ -977,6 +981,7 @@ async function renderTasks(view) {
           <select id="t-kind">
             <option value="recording">录制回放（执行手机上已保存的录制）</option>
             <option value="actions">动作序列（JSON 步骤）</option>
+            <option value="flow">流程画布（执行平台「流程编排」里保存的流程）</option>
           </select></div>
         <div class="field"><label>调度</label>
           <div style="display:flex;gap:8px">
@@ -994,10 +999,14 @@ async function renderTasks(view) {
     <div class="panel"><h3>任务列表</h3><div id="task-list"><div class="empty-tip">加载中…</div></div></div>`;
 
   const payloadLabel = () => {
-    $("#t-payload-label").textContent = $("#t-kind").value === "recording"
+    const k = $("#t-kind").value;
+    $("#t-payload-label").textContent = k === "recording"
       ? "录制名称（手机「录制回放」里保存的名字）"
-      : "动作序列 JSON（例如 [{\"type\":\"key\",\"key\":\"back\"}]）";
-    $("#t-payload").placeholder = $("#t-kind").value === "recording" ? "例如 1111"
+      : k === "flow"
+        ? "流程 ID（流程编排页保存流程后，左侧列表链接 #/flows 可见，创建流程时响应里也有）"
+        : "动作序列 JSON（例如 [{\"type\":\"key\",\"key\":\"back\"}]）";
+    $("#t-payload").placeholder = k === "recording" ? "例如 1111"
+      : k === "flow" ? "例如 1（流程编排页创建的流程 ID）"
       : '[{"type":"tap","x":540,"y":1200},{"type":"wait","ms":1000}]';
   };
   $("#t-kind").onchange = payloadLabel;
@@ -1026,7 +1035,7 @@ async function renderTasks(view) {
         return `<tr>
           <td><b>${esc(t.name)}</b></td>
           <td>${esc(t.deviceName || t.deviceId)}</td>
-          <td>${t.kind === "recording" ? "录制回放" : "动作序列"}</td>
+          <td>${t.kind === "recording" ? "录制回放" : t.kind === "flow" ? "流程画布" : "动作序列"}</td>
           <td>${sch}</td>
           <td>${fmtTs(t.lastRun)}<br><span style="color:var(--muted);font-size:11px">下次 ${fmtTs(t.nextRun)}</span></td>
           <td><label class="switch"><input type="checkbox" data-en="${t.id}" ${t.enabled ? "checked" : ""}><span class="track"></span></label></td>
