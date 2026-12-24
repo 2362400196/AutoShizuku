@@ -77,6 +77,8 @@ public class StreamService extends Service {
     private static final AtomicLong lastPushAt = new AtomicLong();  // 最近一次成功推流（elapsedRealtime）
     private static volatile boolean drainAlive;                     // 编码输出泵线程是否存活
     private static volatile int rebuildCnt;                         // 编码器自动重建次数
+    private long framesAtLastRebuild;                               // 上次重建尝试时的已推帧数（投屏链路健康检测）
+    private int noProgressRebuilds;                                 // 连续重建后零帧增长次数（镜像死亡指标）
 
     private MediaProjection projection;
     private VirtualDisplay virtualDisplay;
@@ -191,6 +193,8 @@ public class StreamService extends Service {
     private void startCapture() {
         running = true;                       // 必须先于泵线程启动，否则 while(running) 竞态直接退出
         bitrate = BITRATE_INIT;               // 每次会话从初始档位开始自适应
+        framesAtLastRebuild = 0;
+        noProgressRebuilds = 0;
         DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
         DisplayMetrics dm = new DisplayMetrics();
@@ -332,7 +336,27 @@ public class StreamService extends Service {
                     Log.w(TAG, "encoder stalled " + stallMs + "ms, rebuilding (rebuilds="
                             + rebuildCnt + ", frames=" + framesPushed.get() + ")");
                     stallMs = 0;
-                    rebuildEncoder();
+                    // 链路健康检测：重建后若一帧都没推出去，说明投屏镜像已断（重建编码器救不了），
+                    // 连续 4 次即自动停流，避免每 15 秒空转重建数百次
+                    long cur = framesPushed.get();
+                    if (rebuildEncoder()) {
+                        if (cur <= framesAtLastRebuild) {
+                            noProgressRebuilds++;
+                        } else {
+                            noProgressRebuilds = 0;
+                        }
+                        framesAtLastRebuild = cur;
+                        if (noProgressRebuilds >= 4) {
+                            Log.e(TAG, "projection mirror dead (" + noProgressRebuilds
+                                    + " rebuilds with zero new frames), stopping stream");
+                            new Handler(getMainLooper()).post(() -> {
+                                if (!running) return;
+                                releaseAll();
+                                stopSelf();
+                            });
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -380,15 +404,16 @@ public class StreamService extends Service {
     }
 
     /** 重建编码器：新编码器 + 新输入面；VirtualDisplay 只 setSurface 换面，绝不重建虚拟屏
-     *  （重建虚拟屏会触发 HyperOS requestConsentForInvalidProjection 反复弹授权窗）。 */
+     *  （重建虚拟屏会触发 HyperOS requestConsentForInvalidProjection 反复弹授权窗）。
+     *  @return true = 本次实际执行了重建；false = 被节流跳过或重建失败 */
     private long lastRebuildAttemptAt;
 
-    private void rebuildEncoder() {
+    private boolean rebuildEncoder() {
         final long now = android.os.SystemClock.elapsedRealtime();
         synchronized (encoderLock) {
-            if (!running) return;
+            if (!running) return false;
             if (now - lastRebuildAttemptAt < 15_000 && rebuildCnt > 0) {
-                return;   // 刚重建过仍无输出（如熄屏镜像暂停），稍后再试，避免频繁重建
+                return false;   // 刚重建过仍无输出（如熄屏镜像暂停），稍后再试，避免频繁重建
             }
             lastRebuildAttemptAt = now;
             try {
@@ -424,9 +449,11 @@ public class StreamService extends Service {
                 }
                 rebuildCnt++;
                 Log.i(TAG, "encoder rebuilt #" + rebuildCnt + " (frame " + frameW + "x" + frameH + ")");
+                return true;
             } catch (Exception e) {
                 Log.w(TAG, "encoder rebuild failed", e);
                 new Handler(getMainLooper()).post(() -> { releaseAll(); stopSelf(); });
+                return false;
             }
         }
     }
