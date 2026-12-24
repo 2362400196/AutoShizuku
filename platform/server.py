@@ -997,6 +997,128 @@ async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
         return False, f"大模型响应格式异常：{str(data)[:200]}"
     return True, answer
 
+async def llm_text_call(session: ClientSession, messages: list, cfg: dict = None,
+                        timeout_s: int = 90) -> tuple:
+    """纯文本大模型对话：返回 (ok, answer_text)。cfg 同 llm_vision_judge。"""
+    cfg = cfg or {"baseUrl": LLM_BASE_URL, "model": LLM_MODEL, "apiKey": LLM_API_KEY}
+    if not cfg.get("apiKey"):
+        return False, "未配置大模型密钥：请到平台「设置」页填写 API Key"
+    body = {"model": cfg["model"], "messages": messages}
+    try:
+        async with session.post(f"{cfg['baseUrl']}/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
+                                timeout=ClientTimeout(total=timeout_s)) as resp:
+            data = await resp.json(content_type=None)
+    except Exception as e:
+        return False, f"大模型请求失败：{e}"
+    if resp.status != 200:
+        return False, f"大模型返回 {resp.status}：{str(data)[:200]}"
+    try:
+        answer = str(data["choices"][0]["message"]["content"]).strip()
+    except Exception:
+        return False, f"大模型响应格式异常：{str(data)[:200]}"
+    return True, answer
+
+# ---------------- AI 画布编排助手 ----------------
+
+ALLOWED_NODE_TYPES = {"start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot",
+                      "flow", "text", "ai", "ai_region", "ai_number", "loop", "key", "open_app",
+                      "find_tap", "wait_image", "var", "if_var", "stop"}
+
+FLOW_NODE_CATALOG = """可添加的节点类型与参数（坐标一律 0~1 归一化相对屏幕比例；时间单位毫秒）：
+- tap 点击：x,y；可选 times(连击次数默认1), intervalMs(连击间隔默认300), jitter(随机偏移px防检测), point(引用点位名)
+- long_press 长按：x,y；duration(默认800), jitter
+- swipe 滑动：x,y 起点；endX,endY 终点；duration(默认400)
+- delay 等待：ms(毫秒)；ms2 可选，填了则每轮随机 ms~ms2
+- input_text 输入文字：text；submit(是否追加回车)
+- key 按键：key(back/home/menu/volume_up/volume_down/power)
+- open_app 打开应用：app(包名)
+- screenshot 截图存档：无参数
+- text 等待屏幕出现文字：keyword；retryTimes(默认15), intervalMs(默认2000)
+- ai 整屏AI图片理解判断：prompt
+- ai_region 区域大模型理解：area(区域名), prompt, expected(期望内容,留空则只要是否回答)
+- ai_number 区域数字判断：area, prompt, op(gte/lte/eq), target
+- loop 循环：times(次数)
+- find_tap 找图点击：template(模板名), threshold(默认0.8), jitter
+- wait_image 等待画面出现：template(模板名), timeoutMs(默认10000), intervalMs
+- var 变量：name, action(set/add), value(数字或文本)
+- if_var 条件判断：name, op(gte/lte/eq/neq), value
+- stop 终止流程：无参数
+- flow 调用子流程：flowNames(子流程名字符串数组，运行时随机调用其一)"""
+
+FLOW_AI_SYSTEM = """你是安卓自动化流程画布的编排助手。用户用自然语言指挥你修改画布，你只输出一个 JSON 对象，不要输出任何其他文字或代码围栏。
+JSON 格式：
+{"ops":[
+  {"op":"add","tempId":"a1","type":"tap","name":"节点名","params":{"x":0.5,"y":0.5}},
+  {"op":"connect","from":"start","to":"a1","handle":"out"},
+  {"op":"set","id":"n3","params":{"ms":3000}},
+  {"op":"delete","id":"n5"}
+],"note":"一句话说明你做了什么，以及哪些参数需要用户自己补（如截屏取点）"}
+
+规则：
+1. add 用 tempId=a1/a2/a3… 引用；params 只填有意义的字段；start 节点已存在不要重复添加。
+2. 用户没给坐标时用合理默认值（点击 0.5,0.5；滑动 0.5,0.7 → 0.5,0.3），并在 note 里提醒用户到节点里截屏取点。
+3. 按用户说的步骤顺序用 connect 串成一条链；第一个新节点从 start 连出（用户指定从某节点开始则从那连）。
+4. 双出口节点的 handle：判断类（text/ai/ai_region/ai_number/if_var）是 yes/no；find_tap 是 found/missed；wait_image 是 found/timeout；loop 是 loop(循环体出口)/done(完成后出口)。用户说"不满足就重来"之类时用否出口连回相应节点。
+5. loop 循环体末尾要用 connect 把最后一个体内节点连回 loop 节点的 loop 出口。
+6. 用户提到已有节点时用画布里给出的节点 id 操作（set 改参数、delete 删除）。
+
+""" + FLOW_NODE_CATALOG
+
+def _extract_json(text: str):
+    """从模型回答中提取 JSON 对象（容忍代码围栏与前后杂讯）。"""
+    t = text.strip()
+    m = _re.search(r"```(?:json)?\s*(\{.*\})\s*```", t, _re.S)
+    if m:
+        t = m.group(1)
+    else:
+        s, e = t.find("{"), t.rfind("}")
+        if s >= 0 and e > s:
+            t = t[s:e + 1]
+    return json.loads(t)
+
+async def api_ai_flow_edit(request: web.Request):
+    """AI 画布编排：自然语言指令 + 画布现状 → 大模型输出操作序列（不落库，前端应用后由用户保存）。"""
+    user = require_user(request)
+    body = await request.json()
+    instruction = str(body.get("prompt") or "").strip()
+    graph = body.get("graph") or {}
+    if not instruction:
+        return json_err("请输入指令")
+    nodes = graph.get("nodes") or []
+    edges = graph.get("edges") or []
+    # 画布现状摘要（紧凑，省 token）
+    lines = []
+    for n in nodes:
+        brief = str(n.get("brief") or "").strip()
+        lines.append(f"id={n.get('id')} 类型={n.get('type')}" + (f" 名称={n.get('name')}" if n.get("name") else "")
+                     + (f" 参数摘要={brief}" if brief else ""))
+    conn_lines = [f"{e.get('source')}->{e.get('target')}" for e in edges]
+    canvas = "（空画布，只有 start 或什么都没有）" if not nodes else "\n".join(lines) + \
+             ("\n连线：" + " ".join(conn_lines) if conn_lines else "\n（暂无连线）")
+    cfg = _llm_config(user["id"])
+    ok, answer = await llm_text_call(request.app["client"], [
+        {"role": "system", "content": FLOW_AI_SYSTEM},
+        {"role": "user", "content": f"【画布现状】\n{canvas}\n\n【用户指令】\n{instruction}"},
+    ], cfg)
+    if not ok:
+        return json_err(answer)
+    try:
+        data = _extract_json(answer)
+        ops = data.get("ops")
+        assert isinstance(ops, list)
+    except Exception:
+        return json_err(f"大模型输出无法解析为操作序列：{answer[:300]}")
+    # 基本校验：只放行已知类型与已知 op
+    valid_ops = []
+    for op in ops:
+        if not isinstance(op, dict) or op.get("op") not in ("add", "connect", "set", "delete"):
+            continue
+        if op.get("op") == "add" and op.get("type") not in ALLOWED_NODE_TYPES:
+            continue
+        valid_ops.append(op)
+    return json_ok({"ops": valid_ops, "note": str(data.get("note") or "")[:200]})
+
 async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None,
                          _depth: int = 0) -> tuple:
     """执行 v2 流程画布：从「开始」节点沿边走，判断节点走 是/否 出口。
@@ -2094,6 +2216,7 @@ def build_app() -> web.Application:
     app.router.add_post("/api/settings/llm", api_settings_llm_save)
     app.router.add_post("/api/settings/llm/test", api_settings_llm_test)
     app.router.add_post("/api/ai-region/test", api_ai_region_test)
+    app.router.add_post("/api/ai/flow-edit", api_ai_flow_edit)
     app.router.add_get("/api/logs", api_logs)
     # 模板图库 / 执行记录 / 截图存档
     app.router.add_get("/api/templates", api_templates)

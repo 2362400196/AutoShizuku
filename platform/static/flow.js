@@ -631,6 +631,10 @@ function renderToolbar() {
     <button class="btn tiny" id="fl-save-tool">存为工具</button>
     <button class="btn tiny" id="fl-tools">工具库</button>
     <span class="pts-sep"></span>
+    <input type="text" id="fl-ai-input" class="fl-ai-input" autocomplete="off"
+           placeholder="AI 编排：如“加一个点击，等3秒，再向上滑动”" maxlength="300">
+    <button class="btn tiny ai" id="fl-ai-go" title="AI 根据你的指令自动添加节点并连线">🤖 AI 添加</button>
+    <span class="pts-sep"></span>
     <span class="fl-tb-label">整图循环</span>
     <input type="number" id="fl-loops" min="1" max="999" value="${FL.loops}" style="width:56px"> 次
     <span class="pts-sep"></span>
@@ -648,6 +652,8 @@ function renderToolbar() {
   $("#fl-save-tool").onclick = saveSelectionAsTool;
   $("#fl-tools").onclick = openToolLibrary;
   $("#fl-run").onclick = () => runFlowById(FL.curId);
+  $("#fl-ai-go").onclick = aiFlowEdit;
+  $("#fl-ai-input").addEventListener("keydown", e => { if (e.key === "Enter") aiFlowEdit(); });
   if (FL.runDevRow) $("#fl-run-dev").value = FL.runDevRow;
   $("#fl-run-dev").onchange = () => { FL.runDevRow = +$("#fl-run-dev").value || null; };
 }
@@ -1006,6 +1012,86 @@ function addNode(type) {
   }
   FL.sel = new Set([id]); updateSelection();
   markDirty(); redrawEdges();
+}
+
+// ---- AI 编排助手 ----
+async function aiFlowEdit() {
+  const inp = $("#fl-ai-input");
+  const text = (inp && inp.value || "").trim();
+  if (!text) { toast("先输入要让 AI 做什么，如“加一个点击，等3秒，再向上滑动”", true); return; }
+  const btn = $("#fl-ai-go");
+  btn.disabled = true; btn.textContent = "思考中…";
+  try {
+    const graph = {
+      nodes: FL.nodes.map(n => ({ id: n.id, type: n.nodeType, name: n.name || "", brief: nodeSummary(n) })),
+      edges: FL.edges.map(e => ({ source: e.source, target: e.target })),
+    };
+    const r = await api("/api/ai/flow-edit", { method: "POST", body: { prompt: text, graph }, timeout: 180000 });
+    const ops = r.ops || [];
+    if (!ops.length) { toast("AI 没有生成可执行的操作，请换种说法试试", true); return; }
+    const applied = applyAiOps(ops);
+    FL.sel = new Set(applied.newIds); updateSelection();
+    renderCanvas(); redrawEdges(); markDirty();
+    toast(`AI 已完成：${r.note || "操作已应用"}（新增 ${applied.added} 个节点）`);
+    if (inp) inp.value = "";
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; btn.textContent = "🤖 AI 添加"; }
+}
+
+/** 应用 AI 返回的操作序列：add/connect/set/delete。返回 {added, newIds} */
+function applyAiOps(ops) {
+  const idMap = {};                                  // tempId -> 真实节点 id
+  const nodeById = id => FL.nodes.find(n => n.id === id);
+  const resolve = ref => ref === "start"
+    ? (FL.nodes.find(n => n.nodeType === "start") || {}).id
+    : (idMap[ref] || String(ref));
+  let added = 0; const newIds = [];
+
+  // 1) 添加节点（先建齐，连线阶段统一布局）
+  for (const op of ops) {
+    if (op.op !== "add" || !TYPE_META[op.type]) continue;
+    if (op.type === "start" && FL.nodes.some(n => n.nodeType === "start")) continue;
+    const id = `n${FL.seq++}`;
+    idMap[op.tempId] = id;
+    const node = { id, nodeType: op.type, position: canvasCenterPos(),
+                   name: String(op.name || ""), ...defaultParams(op.type), ...(op.params || {}) };
+    FL.nodes.push(node); added++; newIds.push(id);
+  }
+
+  // 2) 连线 + 链式布局（新节点沿连线依次向右排开）
+  for (const op of ops) {
+    if (op.op !== "connect") continue;
+    const from = nodeById(resolve(op.from)), to = nodeById(resolve(op.to));
+    if (!from || !to || from === to) continue;
+    if (!to._aiPlaced && newIds.includes(to.id)) {
+      to.position = { x: from.position.x + 240, y: from.position.y };
+      to._aiPlaced = true;
+    }
+    const handle = op.handle || "out";
+    if (!FL.edges.some(e => e.source === from.id && e.target === to.id && (e.sourceHandle || "out") === handle))
+      FL.edges.push({ source: from.id, target: to.id, sourceHandle: handle });
+  }
+  // 从 start 之外没有任何连入的新节点也横向排开，避免叠在一起
+  newIds.forEach((nid, i) => {
+    const n = nodeById(nid);
+    if (!n._aiPlaced) { n.position = { x: canvasCenterPos().x + i * 240, y: canvasCenterPos().y + i * 90 }; }
+  });
+
+  // 3) 修改 / 删除已有节点
+  for (const op of ops) {
+    if (op.op === "set") {
+      const n = nodeById(resolve(op.id));
+      if (n && typeof op.params === "object" && op.params) Object.assign(n, op.params);
+    } else if (op.op === "delete") {
+      const n = nodeById(resolve(op.id));
+      if (n && n.nodeType !== "start") {
+        FL.nodes = FL.nodes.filter(x => x.id !== n.id);
+        FL.edges = FL.edges.filter(e => e.source !== n.id && e.target !== n.id);
+      }
+    }
+  }
+  FL.nodes.forEach(n => { delete n._aiPlaced; });
+  return { added, newIds };
 }
 
 // ---- 工具库 ----
