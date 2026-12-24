@@ -75,6 +75,11 @@
             android:name=".service.ClipboardSetter"
             android:exported="true" />
 
+        <!-- Agent 风险确认通知按钮（确认执行 / 取消） -->
+        <receiver
+            android:name=".agent.AgentConfirmReceiver"
+            android:exported="false" />
+
         <!-- 开机自启 -->
         <receiver
             android:name=".service.BootReceiver"

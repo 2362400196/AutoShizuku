@@ -93,6 +93,19 @@ public class McpServerService extends Service {
     }
 
     public static void start(Context context) {
+        start(context, false);
+    }
+
+    /**
+     * force=false：确保运行。服务已在跑则什么都不做——避免 McpFragment 等处
+     * 周期性 start() 把服务器重启、清掉所有 MCP 会话（v1.12.0 修复）。
+     * force=true：强制重启（端口/令牌/中继配置变更后调用）。
+     */
+    public static void start(Context context, boolean forceRestart) {
+        if (!forceRestart && instance != null && running
+                && instance.server != null) {
+            return;
+        }
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, McpServerService.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

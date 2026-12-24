@@ -29,6 +29,9 @@ public class UiTreeService extends AccessibilityService {
     private static final long SELF_HEAL_INTERVAL_MS = 30_000;
 
     private static volatile UiTreeService instance;
+    /** 窗口/内容变化纪元：每次窗口切换或内容变化 +1，用于感知层缓存失效（Phase 7） */
+    private static final java.util.concurrent.atomic.AtomicLong STATE_EPOCH =
+            new java.util.concurrent.atomic.AtomicLong(0);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private final Runnable selfHealLoop = new Runnable() {
@@ -50,6 +53,11 @@ public class UiTreeService extends AccessibilityService {
 
     public static boolean isConnected() {
         return instance != null;
+    }
+
+    /** 当前窗口/内容变化纪元（感知层缓存失效依据） */
+    public static long stateEpoch() {
+        return STATE_EPOCH.get();
     }
 
     /**
@@ -167,7 +175,12 @@ public class UiTreeService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 不需要监听事件，只按需主动读树
+        // 不逐事件处理，只 bump 纪元让感知层缓存失效（Phase 7 增量感知）
+        int type = event == null ? 0 : event.getEventType();
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            STATE_EPOCH.incrementAndGet();
+        }
     }
 
     @Override

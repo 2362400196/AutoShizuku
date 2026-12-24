@@ -130,7 +130,7 @@ public class McpFragment extends Fragment {
                 && !McpServerService.isKeepAliveActive()
                 && Settings.canDrawOverlays(ctx)) {
             // 用户刚授予悬浮窗权限：重启服务让后台保活悬浮窗生效
-            McpServerService.start(ctx);
+            McpServerService.start(ctx, true);
         }
         updateUi();
         // 从无障碍设置返回时，连接需要一点时间，延迟刷新一次状态
@@ -192,7 +192,7 @@ public class McpFragment extends Fragment {
         McpConfig.setToken(ctx, token);
         boolean running = McpServerService.isRunning();
         if (running) {
-            McpServerService.start(ctx);
+            McpServerService.start(ctx, true);
             toast("设置已保存，服务正在按新配置重启");
         } else {
             toast("设置已保存");
@@ -316,7 +316,7 @@ public class McpFragment extends Fragment {
         boolean relayEnabled = !url.isEmpty();
         McpConfig.setRelayEnabled(ctx, relayEnabled);
         if (McpServerService.isRunning()) {
-            McpServerService.start(ctx);   // 触发服务重启，按新配置连接中继
+            McpServerService.start(ctx, true);   // 触发服务重启，按新配置连接中继
             toast(relayEnabled ? "已保存，正在连接中继…" : "已停用中继");
         } else {
             toast(relayEnabled

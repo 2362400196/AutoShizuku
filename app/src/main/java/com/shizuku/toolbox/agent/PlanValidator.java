@@ -143,14 +143,17 @@ public final class PlanValidator {
         }
     }
 
-    /** 风险检查：未 confirmed 的计划里不允许执行高风险动作（返回需确认动作列表） */
+    /**
+     * 风险检查：未 confirmed 的计划里不允许执行高风险动作（返回需确认动作列表）。
+     * request_confirmation 豁免——它本身就是设备侧确认机制，执行到该步时弹通知等待授权。
+     */
     public static List<AgentModels.Action> unconfirmedHighRisk(AgentModels.ActionPlan plan) {
         List<AgentModels.Action> need = new ArrayList<>();
         if (plan.confirmed) {
             return need;
         }
         for (AgentModels.Action a : plan.actions) {
-            if ("high".equals(a.risk)) {
+            if ("high".equals(a.risk) && !"request_confirmation".equals(a.type)) {
                 need.add(a);
             }
         }

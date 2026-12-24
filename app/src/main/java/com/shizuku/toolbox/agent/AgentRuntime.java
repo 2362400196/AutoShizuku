@@ -29,12 +29,20 @@ public final class AgentRuntime {
     private final ConditionEvaluator evaluator;
     private final ActionDispatcher dispatcher;
     private final Verifier verifier;
+    private final android.content.Context appContext;
+
+    // 防重放：已提交计划的指纹（task_id|plan_id|actionsHash）→ 最近 50 条
+    private static final java.util.ArrayDeque<String> SEEN_PLANS = new java.util.ArrayDeque<>();
+    // 当前运行任务（agent_task_status 查询）
+    private static final AtomicReference<JSONObject> RUNNING = new AtomicReference<>(null);
 
     public AgentRuntime(Context appContext) {
+        this.appContext = appContext.getApplicationContext();
         this.perception = new PerceptionProvider(appContext);
         this.evaluator = new ConditionEvaluator(perception);
         this.dispatcher = new ActionDispatcher(appContext, evaluator);
         this.verifier = new Verifier(evaluator, perception);
+        AuditLog.init(appContext);
     }
 
     // ------------------------------------------------------------ 任务取消
@@ -44,6 +52,7 @@ public final class AgentRuntime {
         if (taskId == null || taskId.isEmpty()) {
             return false;
         }
+        AgentConfirmation.cancelAllForTask(taskId);   // 清掉等待中的确认
         AtomicBoolean f = CANCEL_FLAGS.get(taskId);
         return f != null && f.compareAndSet(false, true);
     }
@@ -54,12 +63,53 @@ public final class AgentRuntime {
         return f != null && !f.get();
     }
 
+    /** 当前运行任务状态（agent_task_status） */
+    public static JSONObject runningTask() {
+        JSONObject r = RUNNING.get();
+        return r == null ? new JSONObject() : r;
+    }
+
     public PerceptionProvider perception() {
         return perception;
     }
 
     public ConditionEvaluator evaluator() {
         return evaluator;
+    }
+
+    // ------------------------------------------------------------ 防重放
+
+    private static String planFingerprint(AgentModels.ActionPlan plan) {
+        StringBuilder sb = new StringBuilder(plan.taskId).append('|')
+                .append(plan.planId == null ? "" : plan.planId).append('|');
+        for (AgentModels.Action a : plan.actions) {
+            sb.append(a.id).append(':').append(a.type).append(':')
+                    .append(a.args.toString()).append(';');
+        }
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] d = md.digest(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                hex.append(String.format("%02x", d[i]));
+            }
+            return hex.toString();
+        } catch (Throwable t) {
+            return sb.toString();
+        }
+    }
+
+    private static boolean isDuplicate(String fingerprint) {
+        synchronized (SEEN_PLANS) {
+            if (SEEN_PLANS.contains(fingerprint)) {
+                return true;
+            }
+            SEEN_PLANS.addLast(fingerprint);
+            while (SEEN_PLANS.size() > 50) {
+                SEEN_PLANS.removeFirst();
+            }
+            return false;
+        }
     }
 
     // ------------------------------------------------------------ 主流程
@@ -84,6 +134,7 @@ public final class AgentRuntime {
             } catch (PlanValidator.ValidationException e) {
                 trace.finalStatus = "INVALID_PLAN";
                 trace.summary = e.getMessage();
+                AuditLog.write("plan_rejected", new JSONObject().put("reason", e.getMessage()));
                 JSONObject o = planResult(taskId, plan, "INVALID_PLAN", results, null);
                 o.put("error", e.getMessage());
                 return o;
@@ -105,6 +156,9 @@ public final class AgentRuntime {
                     pending.put(p);
                 }
                 trace.finalStatus = "NEED_CONFIRMATION";
+                AuditLog.write("need_confirmation", new JSONObject()
+                        .put("task_id", plan.taskId)
+                        .put("pending", needConfirm.size()));
                 JSONObject o = planResult(taskId, plan, "NEED_CONFIRMATION", results, null);
                 o.put("pending_confirmations", pending);
                 o.put("hint", "把计划原样重发并置 confirmed=true 可放行以上动作；"
@@ -117,6 +171,37 @@ public final class AgentRuntime {
             trace.steps.add(newStep("state", "snapshot", "SUCCESS",
                     s0.captureMs, 0, 0, 1, null, 1));
 
+            // 防重放：同指纹计划已提交过则拒绝（同一 action_id 重复提交不得触发重复副作用）
+            String fingerprint = planFingerprint(plan);
+            if (isDuplicate(fingerprint)) {
+                trace.finalStatus = "DUPLICATE_PLAN";
+                trace.summary = "计划指纹重复";
+                JSONObject o = planResult(taskId, plan, "DUPLICATE_PLAN", results, null);
+                o.put("error", "相同 task_id + plan_id + 动作序列的计划已提交过，"
+                        + "防重放保护拒绝执行。若是重试请新的 plan_id；若确需重放请改任一动作参数。");
+                return o;
+            }
+
+            JSONObject runInfo = new JSONObject();
+            try {
+                runInfo.put("task_id", taskId);
+                runInfo.put("goal", plan.goal);
+                runInfo.put("total_steps", plan.actions.size());
+                runInfo.put("step_index", 0);
+                runInfo.put("current_type", "");
+            } catch (Exception ignored) {
+            }
+            RUNNING.set(runInfo);
+            JSONObject auditStart = new JSONObject();
+            try {
+                auditStart.put("task_id", taskId).put("plan_id", plan.planId)
+                        .put("goal", plan.goal)
+                        .put("actions", plan.actions.size())
+                        .put("confirmed", plan.confirmed);
+            } catch (Exception ignored) {
+            }
+            AuditLog.write("task_start", auditStart);
+
             // ---- 动作循环
             for (int i = 0; i < plan.actions.size(); i++) {
                 if (cancelled.getAsBoolean()) {
@@ -126,6 +211,42 @@ public final class AgentRuntime {
                 }
                 AgentModels.Action a = plan.actions.get(i);
                 TraceRecorder.Step step = new TraceRecorder.Step(a.id, a.type);
+                try {
+                    runInfo.put("step_index", i + 1).put("current_type", a.type)
+                            .put("current_id", a.id);
+                } catch (Exception ignored) {
+                }
+
+                // request_confirmation：设备侧确认流（通知按钮 / agent_confirm_task）
+                if ("request_confirmation".equals(a.type)) {
+                    String reason = a.reason == null || a.reason.isEmpty()
+                            ? a.argString("reason", "") : a.reason;
+                    String summary = a.summary == null || a.summary.isEmpty()
+                            ? a.argString("summary", "") : a.summary;
+                    long timeout = Math.min(Math.max(a.timeoutMs, 10_000L), 120_000L);
+                    String verdict = AgentConfirmation.await(appContext, taskId, a.id,
+                            reason, summary, timeout, cancelled);
+                    if ("granted".equals(verdict)) {
+                        dr2Success(step);
+                        JSONObject ok = AgentModels.result(taskId, a, "SUCCESS",
+                                System.currentTimeMillis(), 0, null, null);
+                        results.put(ok);
+                        AuditLog.write("confirmation_granted", confirmationPayload(taskId, a, reason));
+                        continue;
+                    }
+                    String st = "timeout".equals(verdict) ? "NEED_CONFIRMATION" : "CANCELLED";
+                    step.status = st;
+                    step.error = "timeout".equals(verdict)
+                            ? "用户未在 " + timeout + "ms 内确认，计划停止" : "用户取消了确认";
+                    trace.steps.add(step);
+                    results.put(AgentModels.result(taskId, a, st,
+                            System.currentTimeMillis(), timeout, null, step.error));
+                    AuditLog.write("confirmation_" + ("timeout".equals(verdict) ? "timeout" : "denied"),
+                            confirmationPayload(taskId, a, reason));
+                    finalStatus = st;
+                    finalError = a.id + "：" + step.error;
+                    break;
+                }
 
                 // 前置条件：立即求值，不等待
                 if (a.precondition != null && !a.precondition.isEmpty()) {
@@ -179,6 +300,7 @@ public final class AgentRuntime {
                     images.add(dr.imageBase64);
                 }
                 results.put(actionResult);
+                AuditLog.write("action", auditPayload(taskId, a, dr.status, dr.error, dr.durationMs));
 
                 if (!"SUCCESS".equals(dr.status)) {
                     // 失败策略：停止并给出重规划依据（方案 Phase 5）
@@ -221,13 +343,20 @@ public final class AgentRuntime {
             }
         } finally {
             CANCEL_FLAGS.remove(taskId);
-            if ("TASK_CANCELLED".equals(finalStatus)) {
-                trace.finalStatus = finalStatus;
-            } else {
-                trace.finalStatus = finalStatus;
-            }
+            RUNNING.set(null);
+            trace.finalStatus = finalStatus;
             trace.summary = finalError == null ? "" : finalError;
             TraceRecorder.finish(trace);
+            JSONObject auditEnd = new JSONObject();
+            try {
+                auditEnd.put("task_id", taskId).put("final_status", finalStatus)
+                        .put("total_ms", System.currentTimeMillis() - trace.startedAt);
+                if (finalError != null) {
+                    auditEnd.put("error", finalError);
+                }
+            } catch (Exception ignored) {
+            }
+            AuditLog.write("task_end", auditEnd);
         }
 
         JSONObject out = planResult(taskId, plan, finalStatus, results, null);
@@ -267,6 +396,39 @@ public final class AgentRuntime {
         s.error = error;
         s.attempts = attempts;
         return s;
+    }
+
+    private static void dr2Success(TraceRecorder.Step step) {
+        step.status = "SUCCESS";
+    }
+
+    private static JSONObject confirmationPayload(String taskId, AgentModels.Action a, String reason) {
+        JSONObject p = new JSONObject();
+        try {
+            p.put("task_id", taskId).put("action_id", a.id).put("reason", reason);
+        } catch (Exception ignored) {
+        }
+        return p;
+    }
+
+    /** 审计动作载荷：input_text 内容脱敏 */
+    private static JSONObject auditPayload(String taskId, AgentModels.Action a,
+                                           String status, String error, long durationMs) {
+        JSONObject p = new JSONObject();
+        try {
+            p.put("task_id", taskId).put("action_id", a.id).put("type", a.type)
+                    .put("status", status).put("duration_ms", durationMs);
+            if ("input_text".equals(a.type)) {
+                p.put("text", AuditLog.maskText(a.argString("text", "")));
+            } else {
+                p.put("args", a.args);
+            }
+            if (error != null && !error.isEmpty()) {
+                p.put("error", error);
+            }
+        } catch (Exception ignored) {
+        }
+        return p;
     }
 
     private static JSONObject planResult(String taskId, AgentModels.ActionPlan plan,

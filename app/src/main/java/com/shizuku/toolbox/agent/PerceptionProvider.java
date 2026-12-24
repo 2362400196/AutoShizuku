@@ -19,8 +19,63 @@ public final class PerceptionProvider {
     private final Context appContext;
     private static final AtomicLong STATE_VERSION = new AtomicLong(0);
 
+    // Phase 7：短 TTL 快照缓存，窗口/内容变化（纪元）时失效
+    private static final long CACHE_TTL_MS = 300;
+    private PerceptionProvider.Snapshot cache;
+    private long cacheAt;
+    private long cacheEpoch = -1;
+    /** state_version → state_hash 历史（变更检测 since_version 用） */
+    private final java.util.Map<Long, String> hashHistory =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     public PerceptionProvider(Context appContext) {
         this.appContext = appContext.getApplicationContext();
+    }
+
+    /**
+     * 采集轻量快照（不截图）。a11y 直读毫秒级完成；
+     * 300ms 内且窗口纪元未变时复用缓存，避免同一轮 precondition/verify 重复走树。
+     */
+    public synchronized Snapshot snapshotLight() {
+        long now = android.os.SystemClock.uptimeMillis();
+        long epoch = com.shizuku.toolbox.service.UiTreeService.stateEpoch();
+        if (cache != null && now - cacheAt < CACHE_TTL_MS && epoch == cacheEpoch) {
+            // 缓存命中：版本号仍递增，供观察引用，但内容复用
+            Snapshot s = cache;
+            s.stateVersion = nextVersion();
+            return s;
+        }
+        Snapshot s = buildSnapshot();
+        cache = s;
+        cacheAt = now;
+        cacheEpoch = epoch;
+        hashHistory.put(s.stateVersion, s.stateHash);
+        if (hashHistory.size() > 30) {
+            for (Long k : hashHistory.keySet()) {
+                hashHistory.remove(k);
+                break;
+            }
+        }
+        return s;
+    }
+
+    /**
+     * 自 since_version 以来页面内容（前台包名 + 可见文本）是否变化。
+     * 版本不在历史里时返回 true（保守：当作已变化）。
+     */
+    public boolean changedSince(long sinceVersion) {
+        String old = hashHistory.get(sinceVersion);
+        if (old == null) {
+            return true;
+        }
+        PerceptionProvider.Snapshot cur = snapshotLight();
+        return !old.equals(cur.stateHash);
+    }
+
+    /** 强制绕过缓存重新采集（动作执行后验证前可用） */
+    public synchronized Snapshot snapshotFresh() {
+        cache = null;
+        return snapshotLight();
     }
 
     /** 每次取快照递增状态版本，供 plan.based_on_state_version / 观察结果引用 */
@@ -38,6 +93,8 @@ public final class PerceptionProvider {
         public List<String> editableTexts = new ArrayList<>();     // 输入框当前内容
         public int nodeCount;
         public long captureMs;
+        /** 页面内容指纹：前台包名 + 可见文本（Phase 7 变更检测） */
+        public String stateHash = "";
 
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
@@ -60,6 +117,9 @@ public final class PerceptionProvider {
                     o.put("editable_texts", eds);
                 }
                 o.put("node_count", nodeCount);
+                if (!stateHash.isEmpty()) {
+                    o.put("state_hash", stateHash);
+                }
             } catch (Exception ignored) {
             }
             return o;
@@ -93,8 +153,8 @@ public final class PerceptionProvider {
         }
     }
 
-    /** 采集轻量快照（不截图）。a11y 直读毫秒级完成。 */
-    public Snapshot snapshotLight() {
+    /** 实际采集（绕过缓存层，由 snapshotLight 调用） */
+    private Snapshot buildSnapshot() {
         long t0 = android.os.SystemClock.uptimeMillis();
         Snapshot s = new Snapshot();
         s.stateVersion = nextVersion();
@@ -114,6 +174,7 @@ public final class PerceptionProvider {
             root.recycle();
         }
         s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+        s.stateHash = stateHash(s);
         return s;
     }
 
@@ -228,5 +289,24 @@ public final class PerceptionProvider {
     private static String clip(String s, int max) {
         if (s == null) return "";
         return s.length() <= max ? s : s.substring(0, max) + "…";
+    }
+
+    /** 页面指纹：前台包名 + 可见文本拼接哈希 */
+    private static String stateHash(Snapshot s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            md.update(s.foregroundPackage.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            for (String t : s.visibleTexts) {
+                md.update(('|' + t).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            byte[] d = md.digest();
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format("%02x", d[i]));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
     }
 }
