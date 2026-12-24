@@ -1152,10 +1152,10 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         # 截图是横的而解析出来是竖的 → 当前在横屏，交换宽高（input tap 用旋转后坐标系）。
         try:
             frame, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
-                                          quality=40, max_width=320, timeout=20)
+                                          quality=40, max_width=320)
             import io as _io2
             from PIL import Image as _Image2
-            iw, ih = _Image2.open(_io2.BytesIO(frame)).size
+            iw, ih = _Image2.open(_io2.BytesIO(frame["bytes"])).size
             if iw > ih:
                 W, H = H, W
                 landscape_swapped = True
