@@ -56,9 +56,16 @@ public class PluginsFragment extends Fragment {
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** 版本检查等 API 请求：短超时 */
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
+            .build();
+    /** APK 下载：46MB 大文件，放宽超时避免网络稍慢就 timeout */
+    private final OkHttpClient downloadHttp = new OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
             .build();
 
     private LinearLayout llCards;
@@ -387,7 +394,7 @@ public class PluginsFragment extends Fragment {
                 }
                 out = new File(dir, fileName);
                 Request req = new Request.Builder().url(url).build();
-                okhttp3.Call call = http.newCall(req);
+                okhttp3.Call call = downloadHttp.newCall(req);
                 downloadCall = call;
                 try (Response resp = call.execute();
                      ResponseBody body = resp.body();
@@ -443,7 +450,11 @@ public class PluginsFragment extends Fragment {
                     return;
                 }
                 if (fErr != null) {
-                    showOutputDialog("下载失败", fErr + "\n\n文件未落盘，可点击「下载 APK」重试。");
+                    String friendly = fErr != null && fErr.toLowerCase().contains("timeout")
+                            ? "网络超时：GitHub 连接太慢或不稳定（插件包约 46MB）。\n建议换 Wi-Fi 或稍后重试；如果多次失败，可从浏览器打开\n"
+                              + "github.com/2362400196/AutoShizuku/releases 手动下载。"
+                            : fErr;
+                    showOutputDialog("下载失败", friendly + "\n\n文件未落盘，可点击「下载 APK」重试。");
                     return;
                 }
                 android.util.Log.i("PluginsFragment", "下载完成，调起安装器：" + fOut.getAbsolutePath());
