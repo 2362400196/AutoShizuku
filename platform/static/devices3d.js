@@ -50,22 +50,25 @@ const Devices3D = (() => {
   }
 
   // ------------------------------------------------------------ 实时流客户端
-  // WebCodecs 硬解；不支持时自动降级为截图轮询（2fps）。返回 { close() }。
+  // WebCodecs 硬解。opts.fallback=true（默认）时断流降级为截图轮询；
+  // fallback=false 时不降级：断流报「未投屏」，屏幕保持黑屏，每 5s 重试连接。
   // cb: { onMeta(meta), onFrame(frameOrBitmap), onState(text, isErr) }
-  function openStream(devId, cb) {
-    let closed = false, ws = null, decoder = null, poll = null;
+  function openStream(devId, cb, opts = {}) {
+    const fallbackShot = opts.fallback !== false;
+    let closed = false, ws = null, decoder = null, poll = null, retryTm = null;
     const handle = {
       close() {
         closed = true;
         if (poll) { clearInterval(poll); poll = null; }
+        if (retryTm) { clearTimeout(retryTm); retryTm = null; }
         if (ws) { try { ws.onclose = null; ws.onerror = null; ws.close(); } catch (e) { /* ignore */ } ws = null; }
         if (decoder) { try { decoder.close(); } catch (e) { /* ignore */ } decoder = null; }
       }
     };
 
-    // 截图降级
+    // 截图降级（仅卡片/兼容模式）
     function shoot() {
-      if (poll || closed) return;
+      if (poll || closed || !fallbackShot) return;
       let busy = false;
       poll = setInterval(async () => {
         if (closed || busy) return;
@@ -84,50 +87,63 @@ const Devices3D = (() => {
 
     if (!(window.VideoDecoder && window.EncodedVideoChunk)) { shoot(); return handle; }
 
-    const proto = location.protocol === "https:" ? "wss://" : "ws://";
-    try { ws = new WebSocket(`${proto}${location.host}/api/devices/${devId}/video`); }
-    catch (e) { shoot(); return handle; }
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = ev => {
+    function connect() {
       if (closed) return;
-      if (typeof ev.data === "string") {
-        let msg = null; try { msg = JSON.parse(ev.data); } catch (e) { return; }
-        if (msg.type === "video-meta") cb.onMeta(msg);
-        else if (msg.type === "error") cb.onState(msg.message || "实时流不可用", true);
-        return;
-      }
-      const u8 = new Uint8Array(ev.data);
-      if (u8.length < 14 || u8[0] !== 2) return;
-      const dv = new DataView(ev.data);
-      const kind = u8[1];
-      const pts = Number(dv.getBigUint64(2));
-      const len = dv.getUint32(10);
-      const payload = u8.subarray(14, 14 + len);
-      if (kind === 1) {
-        try {
-          const nals = splitNals(payload);
-          const sps = nals.find(n => (n[0] & 0x1f) === 7);
-          const pps = nals.find(n => (n[0] & 0x1f) === 8);
-          if (!sps || !pps) throw new Error("缺 SPS/PPS");
-          const codec = "avc1." + [sps[1], sps[2], sps[3]]
-            .map(b => b.toString(16).padStart(2, "0")).join("");
-          decoder = new VideoDecoder({
-            output: frame => { if (closed) frame.close(); else cb.onFrame(frame); },
-            error: () => { decoder = null; shoot(); }
-          });
-          decoder.configure({ codec, description: buildAvcDescription(sps, pps), optimizeForLatency: true });
-          cb.onState("H.264 实时流（WebCodecs 硬解码）");
-        } catch (e) { shoot(); }
-        return;
-      }
-      if (decoder && decoder.state === "configured") {
-        try { decoder.decode(new EncodedVideoChunk({
-          type: kind === 2 ? "key" : "delta", timestamp: pts, data: annexbToAvcc(payload) })); }
-        catch (e) { /* 单包失败忽略 */ }
-      }
-    };
-    ws.onerror = () => { if (!closed) { ws.onclose = null; ws.close(); decoder = null; shoot(); } };
-    ws.onclose = () => { if (!closed) { decoder = null; shoot(); } };
+      const proto = location.protocol === "https:" ? "wss://" : "ws://";
+      let ws2;
+      try { ws2 = new WebSocket(`${proto}${location.host}/api/devices/${devId}/video`); }
+      catch (e) { onLost(); return; }
+      ws = ws2;
+      ws2.binaryType = "arraybuffer";
+      ws2.onmessage = ev => {
+        if (closed) return;
+        if (typeof ev.data === "string") {
+          let msg = null; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+          if (msg.type === "video-meta") cb.onMeta(msg);
+          else if (msg.type === "error") cb.onState(msg.message || "实时流不可用", true);
+          return;
+        }
+        const u8 = new Uint8Array(ev.data);
+        if (u8.length < 14 || u8[0] !== 2) return;
+        const dv = new DataView(ev.data);
+        const kind = u8[1];
+        const pts = Number(dv.getBigUint64(2));
+        const len = dv.getUint32(10);
+        const payload = u8.subarray(14, 14 + len);
+        if (kind === 1) {
+          try {
+            const nals = splitNals(payload);
+            const sps = nals.find(n => (n[0] & 0x1f) === 7);
+            const pps = nals.find(n => (n[0] & 0x1f) === 8);
+            if (!sps || !pps) throw new Error("缺 SPS/PPS");
+            const codec = "avc1." + [sps[1], sps[2], sps[3]]
+              .map(b => b.toString(16).padStart(2, "0")).join("");
+            decoder = new VideoDecoder({
+              output: frame => { if (closed) frame.close(); else cb.onFrame(frame); },
+              error: () => { decoder = null; shoot(); }
+            });
+            decoder.configure({ codec, description: buildAvcDescription(sps, pps), optimizeForLatency: true });
+            cb.onState("实时投屏 · H.264 硬解码");
+          } catch (e) { if (fallbackShot) shoot(); }
+          return;
+        }
+        if (decoder && decoder.state === "configured") {
+          try { decoder.decode(new EncodedVideoChunk({
+            type: kind === 2 ? "key" : "delta", timestamp: pts, data: annexbToAvcc(payload) })); }
+          catch (e) { /* 单包失败忽略 */ }
+        }
+      };
+      ws2.onerror = () => { try { ws2.close(); } catch (e) { /* ignore */ } };
+      ws2.onclose = () => onLost();
+    }
+    function onLost() {
+      if (closed) return;
+      decoder = null; ws = null;
+      if (fallbackShot) { shoot(); return; }
+      cb.onState("未投屏 · 等待手机端开启实时投屏…");
+      if (!retryTm) retryTm = setTimeout(() => { retryTm = null; connect(); }, 5000);
+    }
+    connect();
     return handle;
   }
 
@@ -231,10 +247,12 @@ const Devices3D = (() => {
       const fill = new THREE.DirectionalLight(0xbfd4ff, 0.6); fill.position.set(-5, 2, 2); scene.add(fill);
       const rim = new THREE.DirectionalLight(0x7ea4e8, 1.0); rim.position.set(-1, 3, -6); scene.add(rim);
 
-      // 屏幕贴图（外部向 texCanvas 画帧）
+      // 屏幕贴图（外部向 texCanvas 画帧）；初始为息屏黑
       const texCanvas = document.createElement("canvas");
       texCanvas.width = 540; texCanvas.height = 1170;
       const texCtx = texCanvas.getContext("2d");
+      texCtx.fillStyle = "#05060a";
+      texCtx.fillRect(0, 0, texCanvas.width, texCanvas.height);
       const tex = new THREE.CanvasTexture(texCanvas);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
@@ -360,7 +378,8 @@ const Devices3D = (() => {
     });
   }
 
-  // ------------------------------------------------------------ 页面
+
+  // ------------------------------------------------------------ 页面：选设备 → 全屏 3D 操作台
 
   const CASE_COLORS = ["#2f3e5c", "#44444e", "#6b4632", "#2f5140", "#54437a", "#7a4a4a"];
   function caseColorFor(id) {
@@ -369,124 +388,58 @@ const Devices3D = (() => {
     return CASE_COLORS[h % CASE_COLORS.length];
   }
 
-  async function loadShot(devId) {
-    try {
-      const resp = await fetch(`/api/devices/${devId}/screen?q=45&w=540`, { credentials: "same-origin" });
-      if (!resp.ok) return null;
-      return await createImageBitmap(await resp.blob());
-    } catch (e) { return null; }
-  }
-
-  function paintIdle(v, dev, online, shot) {
-    const c = v.texCanvas, x = v.texCtx;
-    c.width = 540; c.height = Math.round(540 * 2.16);
-    x.fillStyle = "#07090d"; x.fillRect(0, 0, c.width, c.height);
-    x.fillStyle = "#39435c"; x.font = "600 34px system-ui"; x.textAlign = "center";
-    x.fillText(dev.name || dev.deviceId, c.width / 2, c.height / 2 - 26);
-    x.fillStyle = online ? "#5b84c4" : "#5c5c66";
-    x.font = "26px system-ui";
-    x.fillText(online ? (shot ? "" : "在线 · 点击进入操作台") : "设备离线", c.width / 2, c.height / 2 + 20);
-    if (shot) {
-      const ar = shot.width / shot.height;
-      const dh = c.height - 120, dw = dh * ar;
-      x.drawImage(shot, (c.width - dw) / 2, 60, dw, dh);
-    }
-    v.tex.needsUpdate = true;
-  }
-
-  let seq = 0;
-
+  // 设备选择页
   async function render(view) {
     let devices = [];
     try { devices = (await api("/api/devices")).devices; } catch (e) { /* ignore */ }
 
     view.innerHTML = `
       <div class="page-title">我的设备</div>
-      <div class="page-sub">每台设备是一台 3D 数字孪生手机 —— 点击进入操作台：拖动旋转、滚轮缩放，点屏幕即真实触控</div>
-      <div class="dev3-grid" id="dev3-grid"></div>
+      <div class="page-sub">选择一台设备进入 3D 操作台：整个屏幕就是这台手机，屏幕上实时显示投屏画面，直接点屏幕即可真实操作</div>
+      <div class="dev3-pick" id="dev3-pick"></div>
       <div class="dev3-foot">
-        <span>没看到你的设备？手机开启云端中继后去绑定。</span>
+        <span>没有你的设备？手机开启云端中继后去绑定。</span>
         <button class="btn orange" id="dev3-bind">＋ 绑定新设备</button>
       </div>`;
-
     $("#dev3-bind").onclick = () => { location.hash = "#/devices"; };
-    const grid = $("#dev3-grid");
+    const pick = $("#dev3-pick");
 
     if (!devices.length) {
-      grid.innerHTML = `<div class="dev3-empty">还没有绑定设备<br>绑定一台手机，它就会出现在这里</div>`;
+      pick.innerHTML = `<div class="dev3-empty">还没有绑定设备<br>绑定一台手机，它就会出现在这里</div>`;
       return;
     }
-
-    for (const dev of devices) {
-      const card = document.createElement("div");
-      card.className = "dev3-card";
-      card.innerHTML = `
-        <div class="dev3-stage" data-dev="${dev.id}"></div>
-        <div class="dev3-meta">
-          <div class="dev3-name"><span class="dot ${dev.online ? "on" : "off"}"></span>${esc(dev.name || dev.deviceId)}</div>
-          <div class="dev3-acts">
-            <button class="btn small" data-info="${dev.id}">信息</button>
-            <button class="btn small danger" data-un="${dev.id}">解绑</button>
-          </div>
-        </div>`;
-      grid.appendChild(card);
-
-      $("button[data-un]", card).onclick = async e => {
-        e.stopPropagation();
-        if (!(await uiConfirm("确定解绑该设备？"))) return;
-        await api(`/api/devices/${dev.id}`, { method: "DELETE" });
-        toast("已解绑"); render(view);
+    pick.innerHTML = devices.map(d => `
+      <button class="dev3-pick-card ${d.online ? "" : "off"}" data-dev="${d.id}">
+        <span class="dev3-pick-phone"></span>
+        <span class="dev3-pick-info">
+          <b>${esc(d.name || d.deviceId)}</b>
+          <span class="dot ${d.online ? "on" : "off"}"></span>
+          <em>${d.online ? "在线 · 点击进入" : "离线"}</em>
+        </span>
+      </button>`).join("");
+    $$(".dev3-pick-card", pick).forEach(el => {
+      el.onclick = () => {
+        const dev = devices.find(d => String(d.id) === el.dataset.dev);
+        if (dev) renderConsole(view, dev);
       };
-      $("button[data-info]", card).onclick = async e => {
-        e.stopPropagation();
-        try {
-          const r = await api(`/api/devices/${dev.id}/info`);
-          showModal("设备信息", `<pre style="white-space:pre-wrap;font-size:12px;color:#555">${esc(r.info)}</pre>`);
-        } catch (err) { toast(err.message, true); }
-      };
-
-      // 3D 卡片
-      const stage = $(".dev3-stage", card);
-      const idn = ++seq;
-      const v = await createViewer(stage, {
-        autoRotate: true, interactive: false,
-        caseColor: caseColorFor(dev.id),
-        onScreenDown: () => false
-      }).catch(() => null);
-      if (!v) { stage.innerHTML = `<div class="dev3-fallback">3D 不可用</div>`; continue; }
-
-      (async () => {
-        const shot = dev.online ? await loadShot(dev.id) : null;
-        if (stage.dataset.dev !== String(dev.id)) return;   // 卡片已被重绘
-        paintIdle(v, dev, dev.online, shot);
-      })();
-
-      // 点击卡片手机 → 打开操作台（轻点才算，避免与自转混淆）
-      let downAt = 0, downX = 0, downY = 0;
-      stage.addEventListener("pointerdown", e => { downAt = Date.now(); downX = e.clientX; downY = e.clientY; });
-      stage.addEventListener("pointerup", e => {
-        if (Date.now() - downAt < 400 && Math.hypot(e.clientX - downX, e.clientY - downY) < 8) {
-          openConsole(dev, view);
-        }
-      });
-    }
+    });
   }
 
-  // ------------------------------------------------------------ 3D 操作台（弹到居中的大手机）
-  function openConsole(dev, view) {
-    if ($("#dev3-ov")) return;
-    const ov = document.createElement("div");
-    ov.id = "dev3-ov";
-    ov.innerHTML = `
-      <div class="dev3-ov-box">
-        <div class="dev3-ov-head">
-          <div><b>${esc(dev.name || dev.deviceId)}</b>
-            <span class="dot ${dev.online ? "on" : "off"}"></span></div>
-          <button class="btn small" id="dev3-close">关闭</button>
-        </div>
-        <div class="dev3-stage-big" id="dev3-big"></div>
-        <div class="dev3-ov-bar">
-          <button class="btn small orange" id="dev3-live">▶ 实时画面</button>
+  // 全屏 3D 操作台：整个工作区就是这台手机的 3D 场景
+  function renderConsole(view, dev) {
+    let v = null, stream = null;
+    let meta = null, screenWH = null, aspect = 0.462;
+    let touch = null, gotFrame = false;
+    const optsRef = { autoRotate: true };
+
+    view.innerHTML = `
+      <div class="dev3-fs">
+        <div class="dev3-fs-top">
+          <button class="btn small" id="dev3-back">← 切换设备</button>
+          <b class="dev3-fs-name">${esc(dev.name || dev.deviceId)}</b>
+          <span class="dot ${dev.online ? "on" : "off"}"></span>
+          <span class="dev3-stat" id="dev3-stat">${dev.online ? "连接投屏…" : "设备离线"}</span>
+          <span class="grow"></span>
           <label class="switch"><input type="checkbox" id="dev3-ctrl" checked><span class="track"></span></label>
           <span class="lbl">远程控制</span>
           <span class="dev3-keys">
@@ -496,36 +449,33 @@ const Devices3D = (() => {
             <button class="key-btn" data-key="volume_up">音量+</button>
             <button class="key-btn" data-key="volume_down">音量-</button>
           </span>
-          <span class="dev3-stat" id="dev3-stat">${dev.online ? "加载画面…" : "设备离线"}</span>
-          <span class="dev3-hint">拖动旋转 · 滚轮缩放 · 双击复位 · 点屏幕＝触屏操作</span>
+          <button class="btn small" id="dev3-full">⛶ 全屏</button>
         </div>
+        <div class="dev3-fs-stage" id="dev3-stage"></div>
+        <div class="dev3-fs-tip">拖动旋转 · 滚轮缩放 · 双击复位 · <b>点屏幕＝真实触控手机</b>（未投屏时屏幕为息屏黑）</div>
       </div>`;
-    document.body.appendChild(ov);
-    requestAnimationFrame(() => ov.classList.add("show"));
 
-    const close = () => {
-      ov.classList.remove("show");
+    const stat = $("#dev3-stat", view);
+    $("#dev3-back", view).onclick = () => {
       if (stream) stream.close();
-      stream = null;
       if (v) v.dispose();
-      setTimeout(() => ov.remove(), 200);
+      render(view);
     };
-    $("#dev3-close", ov).onclick = close;
-    ov.addEventListener("pointerdown", e => { if (e.target === ov) close(); });
-    document.addEventListener("keydown", function escClose(e) {
-      if (e.key === "Escape") { close(); document.removeEventListener("keydown", escClose); }
-    });
+    $$(".dev3-keys .key-btn", view).forEach(b => b.onclick = () => sendKey(dev.id, b.dataset.key));
+    $("#dev3-full", view).onclick = () => {
+      const stage = $("#dev3-stage", view);
+      if (document.fullscreenElement) document.exitFullscreen();
+      else stage.requestFullscreen && stage.requestFullscreen().catch(() => toast("全屏失败", true));
+    };
 
-    let v = null, stream = null;
-    let meta = null, screenWH = null, aspect = 0.462;
-    let touch = null;
-
-    createViewer($("#dev3-big", ov), {
-      interactive: true, autoRotate: false,
+    createViewer($("#dev3-stage", view), {
+      interactive: true,
       caseColor: caseColorFor(dev.id),
-      getScreenWH: () => screenWH,
+      get autoRotate() { return optsRef.autoRotate; },
+      onOrbit() { optsRef.autoRotate = false; },
+      // 屏幕 → 真实触控
       onScreenDown(uv) {
-        if (!$("#dev3-ctrl", ov).checked || !screenWH) return false;
+        if (!$("#dev3-ctrl", view).checked || !screenWH) return false;
         touch = {
           x0: uv.x, y0: uv.y, t0: Date.now(),
           s0: { x: uv.x * screenWH[0], y: (1 - uv.y) * screenWH[1] }
@@ -536,6 +486,7 @@ const Devices3D = (() => {
       async onScreenUp(uv) {
         if (!touch) return;
         const t = touch; touch = null;
+        if (!screenWH) return;
         const s1 = uv ? { x: uv.x * screenWH[0], y: (1 - uv.y) * screenWH[1] } : t.s0;
         const dist = Math.hypot(s1.x - t.s0.x, s1.y - t.s0.y);
         const pressMs = Date.now() - t.t0;
@@ -555,60 +506,37 @@ const Devices3D = (() => {
           }
         } catch (e) { toast(e.message, true); }
       }
-    }).then(async viewer => {
-      if (!viewer) { $("#dev3-stat", ov).textContent = "WebGL 不可用"; return; }
+    }).then(viewer => {
+      if (!viewer) { stat.textContent = "WebGL 不可用，请换 Chrome / Edge"; return; }
       v = viewer;
-
-      // 初始贴图：最近截图（在线时）
-      if (dev.online) {
-        const shot = await loadShot(dev.id);
-        if (shot) {
-          screenWH = [shot.width, shot.height];
-          aspect = shot.width / shot.height;
-          v.setAspect(aspect);
-          v.drawFrame(shot, null); shot.close();
-        }
-      } else {
-        $("#dev3-stat", ov).textContent = "设备离线，实时画面不可用";
-        $("#dev3-live", ov).disabled = true;
-      }
-
-      // 实时画面
-      $("#dev3-live", ov).onclick = () => {
-        if (stream) {                       // 再点 = 停止
-          stream.close(); stream = null;
-          $("#dev3-live", ov).textContent = "▶ 实时画面";
-          $("#dev3-stat", ov).textContent = "实时画面已停止";
-          return;
-        }
-        if (!dev.online) { toast("设备离线", true); return; }
-        $("#dev3-live", ov).textContent = "■ 停止实时";
-        stream = openStream(dev.id, {
-          onMeta(m) {
-            meta = m; screenWH = m.screen;
-            const a = m.content[0] / m.content[1];
-            if (Math.abs(a - aspect) > 0.02) { aspect = a; v.setAspect(a); }
-            $("#dev3-stat", ov).textContent = `实时流 ${m.screen[0]}×${m.screen[1]}`;
-          },
-          onFrame(frame) { v.drawFrame(frame, meta); frame.close && frame.close(); },
-          onState(text, isErr) { $("#dev3-stat", ov).textContent = text; }
-        });
-      };
-
-      // 侧键
-      $$(".dev3-keys .key-btn", ov).forEach(b => b.onclick = () => sendKey(dev.id, b.dataset.key));
-
+      openLive();
       // 帧率统计
       const statTimer = setInterval(() => {
-        if (!v || !ov.isConnected) { clearInterval(statTimer); return; }
-        if (stream) {
-          const el = $("#dev3-stat", ov);
-          if (el && el.textContent.startsWith("实时流")) {
-            el.textContent = `实时流 ${screenWH ? screenWH[0] + "×" + screenWH[1] : ""} · ${v.frames} 帧`;
-          }
+        if (!v || !$("#dev3-stage", view).isConnected) { clearInterval(statTimer); return; }
+        if (stream && gotFrame) {
+          stat.textContent = `实时投屏 ${screenWH ? screenWH[0] + "×" + screenWH[1] : ""} · ${v.frames} 帧`;
         }
       }, 1000);
-    }).catch(e => { toast("3D 加载失败：" + e.message, true); close(); });
+    }).catch(e => { stat.textContent = "3D 加载失败：" + e.message; });
+
+    // 自动接入实时流：投屏开启即显示画面，未投屏保持息屏黑
+    function openLive() {
+      if (!dev.online) { stat.textContent = "设备离线，无法投屏"; return; }
+      stream = openStream(dev.id, {
+        onMeta(m) {
+          meta = m; screenWH = m.screen;
+          const a = m.content[0] / m.content[1];
+          if (Math.abs(a - aspect) > 0.02) { aspect = a; v.setAspect(a); }
+        },
+        onFrame(frame) {
+          gotFrame = true;
+          optsRef.autoRotate = false;
+          v.drawFrame(frame, meta);
+          frame.close && frame.close();
+        },
+        onState(text, isErr) { stat.textContent = text; }
+      }, { fallback: false });   // 不降级截图：没投屏就是息屏黑，5s 自动重连
+    }
   }
 
   return { render };
