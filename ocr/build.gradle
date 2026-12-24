@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.shizuku.ocrplugin'
+    compileSdk 33
+    buildToolsVersion '33.0.2'
+
+    defaultConfig {
+        applicationId 'com.shizuku.ocrplugin'
+        minSdk 26
+        targetSdk 33
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    buildFeatures {
+        aidl true
+        buildConfig true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+dependencies {
+    implementation project(':ocr-api')
+    // ML Kit OCR（中文，bundled 离线模型，无 GMS 依赖）—— 模型体积 ~44MB 在本插件内
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+}

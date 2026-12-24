@@ -11,7 +11,7 @@
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配
 - **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消
 - **轨迹库（技能层）**：计划执行成功自动录制轨迹；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；支持失败自动复位重试（auto_reset_retry）
-- **离线 OCR 视觉定位**：`ocr_find` 内置 ML Kit 中文模型（bundled，无需联网/GMS），截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化
+- **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本）
 - **应用管理**：查看全部应用（含系统应用）、强制停止、停用/启用、授予/撤销权限
@@ -27,7 +27,7 @@
 | `key` | 系统按键（back/home/recents/数字 keycode 等） |
 | `text_input` | 输入文本（支持中文），可回车提交 |
 | `find_element` | 【需要无障碍】按文字/描述查找控件并返回中心坐标 |
-| `ocr_find` | 【离线 OCR】截屏识别文字并返回像素坐标，`click=true` 一步找+点，适合无控件树的应用 |
+| `ocr_find` | 【离线 OCR·依赖 ShizukuOCR 插件】截屏识别文字并返回像素坐标，`click=true` 一步找+点，适合无控件树的应用 |
 | `ui_dump` | 导出控件树（无障碍开启时毫秒级直读） |
 | `device_info` | 分辨率、密度、前台应用 |
 | `actions` | 一次调用批量执行多步操作并附带截图 |
@@ -57,8 +57,9 @@
 
 1. 安装 [Shizuku](https://shizuku.rikka.app/download/) 并启动（无线调试或 root）
 2. 安装 AutoShizuku，在「概览」页完成 Shizuku 授权
-3. 打开「MCP」页，点击「启动服务」，页面会显示局域网地址和访问令牌
-4. 在 MCP 客户端中添加配置：
+3. （可选，OCR 功能需要）安装 **ShizukuOCR 插件**（`ocr` 模块产物），并在系统设置中为其开启「自启动」——MIUI/HyperOS 会拦截未开自启动的跨应用服务绑定；插件进程存活期间（打开过一次）绑定不受此限制
+4. 打开「MCP」页，点击「启动服务」，页面会显示局域网地址和访问令牌
+5. 在 MCP 客户端中添加配置：
 
 ```json
 {
@@ -85,10 +86,12 @@
 ## 构建
 
 ```bash
-./gradlew assembleDebug
+./gradlew :app:assembleDebug :ocr:assembleDebug
 ```
 
 要求：Android Studio / JDK 17，compileSdk 33，minSdk 26。
+
+产物：`app`（主 App，~6MB）与 `ocr`（ShizukuOCR 插件，~47MB，含 ML Kit 中文模型）；`ocr-api` 为两者共享的 AIDL 契约模块。
 
 ## License
 

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 蓝色圆角底 -->
+    <path
+        android:fillColor="#1976D2"
+        android:pathData="M24,0 h60 a24,24 0 0 1 24,24 v60 a24,24 0 0 1 -24,24 h-60 a24,24 0 0 1 -24,-24 v-60 a24,24 0 0 1 24,-24 z" />
+    <!-- 放大镜外圈 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M47,24 m-19,0 a19,19 0 1,0 38,0 a19,19 0 1,0 -38,0 M47,30 m-13,0 a13,13 0 1,1 26,0 a13,13 0 1,1 -26,0" />
+    <!-- 镜柄 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M58,55 L65,48 L84,67 L77,74 Z" />
+    <!-- 文字示意条 -->
+    <path
+        android:fillColor="#90CAF9"
+        android:pathData="M28,84 h30 a3,3 0 0 1 0,6 h-30 a3,3 0 0 1 0,-6 z M28,94 h20 a3,3 0 0 1 0,6 h-20 a3,3 0 0 1 0,-6 z" />
+</vector>

@@ -103,7 +103,7 @@ public final class McpCore {
                     + "② 技能/计划失败时严禁直接报告放弃：返回体自带 current_state（真实前台与可见文本），必须基于它重新规划续作，一次失败不等于任务失败；"
                     + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑，无需云端干预。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
-                    + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（设备端离线 OCR 视觉定位，text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
+                    + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。";
 
@@ -209,7 +209,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"ocr_find\","
-            + "  \"description\": \"【OCR 视觉定位·无需控件树】截屏后用设备端离线 OCR（ML Kit 中文）全屏识别，按关键词返回文字块的像素坐标，可直接 tap。适用于无障碍拿不到控件树的应用（微信等）——控件树为空时用它替代 find_element。click=true 时找到后立即点击首个匹配中心（找+点一步完成）。\","
+            + "  \"description\": \"【OCR 视觉定位·无需控件树】截屏后由独立插件 App（ShizukuOCR）的离线中文 OCR 全屏识别，按关键词返回文字块的像素坐标，可直接 tap。适用于无障碍拿不到控件树的应用（微信等）——控件树为空时用它替代 find_element。click=true 时找到后立即点击首个匹配中心（找+点一步完成）。插件未安装时本工具会返回安装提示。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1587,7 +1587,7 @@ public final class McpCore {
         Bitmap bmp = screenshotSync();
         JSONArray lines;
         try {
-            lines = OcrHelper.recognize(bmp);
+            lines = OcrHelper.recognize(appContext, bmp);
         } finally {
             bmp.recycle();
         }
