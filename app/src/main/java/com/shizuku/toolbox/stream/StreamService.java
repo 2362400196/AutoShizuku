@@ -1,11 +1,14 @@
 package com.shizuku.toolbox.stream;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -18,6 +21,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
@@ -25,6 +29,7 @@ import android.view.Surface;
 
 import androidx.annotation.Nullable;
 
+import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.service.McpServerService;
 
 import org.json.JSONArray;
@@ -85,6 +90,7 @@ public class StreamService extends Service {
     private Surface encoderSurface;
     private MediaCodec encoder;
     private final Object encoderLock = new Object();
+    private PowerManager powerManager;
     private int frameW;
     private int frameH;
     private static volatile long bitrate = BITRATE_INIT;
@@ -98,6 +104,16 @@ public class StreamService extends Service {
     private long calmMs;
     private volatile int curSrcW;
     private volatile int curSrcH;
+    private volatile boolean screenOff;             // 熄屏期间镜像暂停是正常现象，不参与"镜像死亡"判定
+    private BroadcastReceiver screenReceiver;
+    private boolean receiverRegistered;
+    private static volatile int savedConsentCode;   // 首次授权结果缓存：HyperOS 锁屏回收投影后，亮屏可复用令牌静默恢复
+    private static volatile Intent savedConsentData;
+    private volatile boolean pendingRestart;        // 投影被系统回收后等待亮屏自动重建
+    private final java.util.concurrent.atomic.AtomicBoolean confirming =
+            new java.util.concurrent.atomic.AtomicBoolean(false);   // 弹窗自动确认并发守卫
+    private MediaProjection.Callback projCallback;
+    private DisplayManager.DisplayListener displayListener;
 
     public static boolean isRunning() {
         return running;
@@ -151,6 +167,7 @@ public class StreamService extends Service {
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
+        powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
     }
 
     @Override
@@ -172,6 +189,8 @@ public class StreamService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        savedConsentCode = resultCode;
+        savedConsentData = resultData;
         try {
             MediaProjectionManager pm = (MediaProjectionManager)
                     getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -195,6 +214,48 @@ public class StreamService extends Service {
         bitrate = BITRATE_INIT;               // 每次会话从初始档位开始自适应
         framesAtLastRebuild = 0;
         noProgressRebuilds = 0;
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        screenOff = pm != null && !pm.isInteractive();
+        // 亮灭屏监听：熄屏时虚拟屏镜像自动暂停（零输出属正常），亮屏时镜像恢复——
+        // 若恢复失败（部分 ROM 亮屏后不再向虚拟屏送帧），延迟检查后重建编码器踢活；
+        // 若投影被系统锁屏回收（pendingRestart），亮屏后用缓存授权静默恢复
+        if (screenReceiver == null) {
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                boolean off = Intent.ACTION_SCREEN_OFF.equals(intent.getAction());
+                screenOff = off;
+                if (!off && running) {
+                    if (pendingRestart) {
+                        pendingRestart = false;
+                        new Handler(getMainLooper()).postDelayed(
+                                StreamService.this::tryRestartFromConsent, 1500);
+                        return;
+                    }
+                    if (displayHandler != null) {
+                        displayHandler.postDelayed(() -> {
+                            if (!running) return;
+                            long ago = getLastPushAgoMs();
+                            if (ago < 0 || ago > 4000) {
+                                Log.w(TAG, "screen on but no frames for " + ago + "ms, kicking encoder");
+                                noProgressRebuilds = 0;
+                                framesAtLastRebuild = 0;
+                                rebuildEncoder();
+                            }
+                        }, 1500);
+                    }
+                }
+            }
+        };
+        if (!receiverRegistered) {
+            // 只注册一次（startCapture 可能因投影恢复被再次调用）
+            receiverRegistered = true;
+            IntentFilter sf = new IntentFilter();
+            sf.addAction(Intent.ACTION_SCREEN_OFF);
+            sf.addAction(Intent.ACTION_SCREEN_ON);
+            registerReceiver(screenReceiver, sf);
+        }
+        }
         DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         Display d = dpm.getDisplay(Display.DEFAULT_DISPLAY);
         DisplayMetrics dm = new DisplayMetrics();
@@ -244,42 +305,45 @@ public class StreamService extends Service {
 
         // 旋转/分辨率变化：镜像内容在方屏内自动重排，这里只重发元信息（JSON），
         // 绝不重建虚拟屏（HyperOS 会因频繁重建而循环弹授权窗）
-        dpm.registerDisplayListener(new DisplayManager.DisplayListener() {
-            @Override
-            public void onDisplayAdded(int displayId) { }
+        if (displayListener == null) {
+            displayListener = new DisplayManager.DisplayListener() {
+                @Override
+                public void onDisplayAdded(int displayId) { }
 
-            @Override
-            public void onDisplayRemoved(int displayId) { }
+                @Override
+                public void onDisplayRemoved(int displayId) { }
 
-            @Override
-            public void onDisplayChanged(int displayId) {
-                if (displayId != Display.DEFAULT_DISPLAY || projection == null) {
-                    return;
+                @Override
+                public void onDisplayChanged(int displayId) {
+                    if (displayId != Display.DEFAULT_DISPLAY || projection == null) {
+                        return;
+                    }
+                    Display nd = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (nd == null) {
+                        return;
+                    }
+                    android.graphics.Point p = new android.graphics.Point();
+                    nd.getRealSize(p);
+                    if (p.x > 0 && p.y > 0 && (p.x != curSrcW || p.y != curSrcH)) {
+                        curSrcW = p.x;
+                        curSrcH = p.y;
+                        sendMeta();
+                    }
                 }
-                Display nd = dpm.getDisplay(Display.DEFAULT_DISPLAY);
-                if (nd == null) {
-                    return;
-                }
-                android.graphics.Point p = new android.graphics.Point();
-                nd.getRealSize(p);
-                if (p.x > 0 && p.y > 0 && (p.x != curSrcW || p.y != curSrcH)) {
-                    curSrcW = p.x;
-                    curSrcH = p.y;
-                    sendMeta();
-                }
-            }
-        }, displayHandler);
+            };
+            dpm.registerDisplayListener(displayListener, displayHandler);
+        }
 
-        projection.registerCallback(new MediaProjection.Callback() {
-            @Override
-            public void onStop() {
-                // 用户从系统通知/状态栏停止投屏
-                new Handler(getMainLooper()).post(() -> {
-                    releaseAll();
-                    stopSelf();
-                });
-            }
-        }, displayHandler);
+        if (projCallback == null) {
+            projCallback = new MediaProjection.Callback() {
+                @Override
+                public void onStop() {
+                    // 投影会话被停止：用户主动（通知栏/状态栏）或 HyperOS 锁屏自动回收。
+                    new Handler(getMainLooper()).post(StreamService.this::onProjectionLost);
+                }
+            };
+            projection.registerCallback(projCallback, displayHandler);
+        }
 
         sendMeta();
         displayHandler.postDelayed(this::adaptTick, ADAPT_PERIOD_MS);
@@ -351,13 +415,19 @@ public class StreamService extends Service {
                 continue;
             }
             if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                // 熄屏/锁屏：镜像暂停、编码器零输出是预期行为，不重建也不计入死亡判定。
+                // 直接查电源状态（SCREEN_OFF 广播在 MIUI 上可能延迟或合并，不可靠）
+                if (powerManager == null || !powerManager.isInteractive()) {
+                    continue;
+                }
                 stallMs += 20;
                 if (stallMs >= 8000) {
                     Log.w(TAG, "encoder stalled " + stallMs + "ms, rebuilding (rebuilds="
                             + rebuildCnt + ", frames=" + framesPushed.get() + ")");
                     stallMs = 0;
-                    // 链路健康检测：重建后若一帧都没推出去，说明投屏镜像已断（重建编码器救不了），
-                    // 连续 4 次即自动停流，避免每 15 秒空转重建数百次
+                    // 无进展计数只用于拉长重建间隔：静止画面（静态桌面/锁屏）本来就几乎零帧，
+                    // 镜像并未死亡 —— 绝不因"零帧"自动停流（画面一动流就没了，等于自杀）。
+                    // 重建间隔 15s→30s→45s→60s 递增，真实断流的重建成本被压到最低。
                     long cur = framesPushed.get();
                     if (rebuildEncoder()) {
                         if (cur <= framesAtLastRebuild) {
@@ -366,16 +436,6 @@ public class StreamService extends Service {
                             noProgressRebuilds = 0;
                         }
                         framesAtLastRebuild = cur;
-                        if (noProgressRebuilds >= 4) {
-                            Log.e(TAG, "projection mirror dead (" + noProgressRebuilds
-                                    + " rebuilds with zero new frames), stopping stream");
-                            new Handler(getMainLooper()).post(() -> {
-                                if (!running) return;
-                                releaseAll();
-                                stopSelf();
-                            });
-                            break;
-                        }
                     }
                 }
                 continue;
@@ -432,7 +492,9 @@ public class StreamService extends Service {
         final long now = android.os.SystemClock.elapsedRealtime();
         synchronized (encoderLock) {
             if (!running) return false;
-            if (now - lastRebuildAttemptAt < 15_000 && rebuildCnt > 0) {
+            // 重建间隔随无进展次数递增（静止画面零帧属正常，别频繁空转）
+            long throttle = Math.min(60_000L, 15_000L * (noProgressRebuilds + 1));
+            if (now - lastRebuildAttemptAt < throttle && rebuildCnt > 0) {
                 return false;   // 刚重建过仍无输出（如熄屏镜像暂停），稍后再试，避免频繁重建
             }
             lastRebuildAttemptAt = now;
@@ -623,6 +685,10 @@ public class StreamService extends Service {
                 }
             } catch (Throwable ignored) { }
         }
+        if (projCallback != null && projection != null) {
+            try { projection.unregisterCallback(projCallback); } catch (Throwable ignored) { }
+        }
+        projCallback = null;
         try {
             if (projection != null) {
                 projection.stop();
@@ -633,12 +699,210 @@ public class StreamService extends Service {
             drainThread.quitSafely();
             drainThread = null;
         }
+        if (displayListener != null) {
+            try {
+                DisplayManager dpm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+                if (dpm != null) dpm.unregisterDisplayListener(displayListener);
+            } catch (Throwable ignored) { }
+            displayListener = null;
+        }
         if (displayThread != null) {
             displayThread.quitSafely();
             displayThread = null;
             displayHandler = null;
         }
         Log.i(TAG, "H264 live stream stopped, packets pushed: " + framesPushed.get());
+    }
+
+    /** 投影会话终止（系统回调）：区分"用户主动停止"与"锁屏被系统回收"。
+     *  不用 screenOff 广播标志（回收回调可能先于广播派发，有竞态），直接查电源状态。 */
+    private void onProjectionLost() {
+        if (!running) {
+            return;
+        }
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        boolean interactive = pm != null && pm.isInteractive();
+        releaseAll();
+        if (!interactive) {
+            // HyperOS 锁屏自动回收投影：保持前台服务与缓存授权，亮屏后静默恢复
+            pendingRestart = true;
+            startRestoreWatcher();
+            Log.w(TAG, "projection reclaimed at lock, will restore on unlock (consent cached)");
+            updateNotification("实时流待恢复 · 点亮手机自动恢复");
+        } else {
+            // 亮屏状态下被停止 = 用户主动撤销，正常退出
+            Log.i(TAG, "projection stopped by user, stream closed");
+            stopSelf();
+        }
+    }
+
+    /** 用缓存的首授权令牌静默重建投影（Android 13+ 令牌可复用，无需再次弹窗）。 */
+    private void tryRestartFromConsent() {
+        if (running) {
+            return;
+        }
+        Intent data = savedConsentData;
+        if (data == null) {
+            Log.w(TAG, "no cached consent, giving up restore");
+            stopSelf();
+            return;
+        }
+        try {
+            MediaProjectionManager pm =
+                    (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+            projection = pm.getMediaProjection(savedConsentCode, data);
+            startCapture();
+            Log.i(TAG, "projection restored from cached consent, stream resumed");
+            startAutoConfirmWatcher();
+        } catch (Throwable t) {
+            Log.w(TAG, "restore projection failed", t);
+            projection = null;
+            stopSelf();
+        }
+    }
+
+    /**
+     * HyperOS 复用缓存授权后仍可能延迟弹确认框（约 20-30s 后出现，远程场景无人点击，
+     * 不确认手机 UI 会被弹窗挡住、流也可能被回收）。启动周期轮询：检测到「录制或投放」
+     * 授权弹窗时，用 Shizuku root 注入按用户此前已授权过的「共享整个屏幕」流程代点：
+     * 应用范围下拉 → 整个屏幕 → 下一步 → 共享屏幕。节点文本定位，不硬编码坐标。
+     */
+    private void startAutoConfirmWatcher() {
+        final Handler h = new Handler(getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!running) {
+                    return;
+                }
+                new Thread(() -> {
+                    // 并发守卫：上一轮确认还没走完就跳过（避免两轮点按互相干扰）
+                    if (!confirming.compareAndSet(false, true)) {
+                        return;
+                    }
+                    try {
+                        String xml = dumpUi();
+                        boolean dialog = xml != null && xml.contains("投放");
+                        // 流健康自愈：亮屏 + 授权弹窗不在 + 超过 60s 零推帧 → 会话卡死，重新走恢复
+                        if (!dialog && running && getLastPushAgoMs() > 60_000
+                                && powerManager != null && powerManager.isInteractive()) {
+                            Log.w(TAG, "stream unhealthy (no frames "
+                                    + getLastPushAgoMs() + "ms), re-restoring projection");
+                            new Handler(getMainLooper()).post(() -> {
+                                releaseAll();
+                                pendingRestart = true;
+                                tryRestartFromConsent();
+                            });
+                            return;
+                        }
+                        if (!dialog) {
+                            return;
+                        }
+                        Log.w(TAG, "consent dialog detected, auto-confirming via shell input");
+                        int[] v = findNode(xml, "共享");
+                        if (v != null) { tap(v[0], v[1]); Thread.sleep(1000); }
+
+                        xml = dumpUi();
+                        v = findNode(xml, "共享整个屏幕");
+                        if (v != null) { tap(v[0], v[1]); Thread.sleep(1000); }
+
+                        xml = dumpUi();
+                        v = findNode(xml, "下一步");
+                        if (v != null) { tap(v[0], v[1]); Thread.sleep(1400); }
+
+                        xml = dumpUi();
+                        v = findNode(xml, "共享屏幕");
+                        if (v != null) { tap(v[0], v[1]); Thread.sleep(300); }
+                        Log.i(TAG, "auto-confirm done");
+                    } catch (Throwable t) {
+                        Log.w(TAG, "auto-confirm failed", t);
+                    } finally {
+                        confirming.set(false);
+                    }
+                }).start();
+                h.postDelayed(this, 8000);
+            }
+        }, 6000);
+    }
+
+    /** Shizuku root 通道执行命令（与远程控制点击同一链路）。 */
+    private void shellExec(String cmd) {
+        try {
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            ShellManager.get(this).exec(cmd, 15, r -> latch.countDown());
+            latch.await(20, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "shellExec failed: " + cmd, t);
+        }
+    }
+
+    /** uiautomator dump 全文（Shizuku root），失败返回 null。 */
+    private String dumpUi() {
+        try {
+            shellExec("rm -f /sdcard/as_ui.xml");
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicReference<String> out =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            ShellManager.get(this).exec(
+                    "uiautomator dump /sdcard/as_ui.xml >/dev/null 2>&1 && cat /sdcard/as_ui.xml", 20, r -> {
+                        out.set(r == null ? null : r.output);
+                        latch.countDown();
+                    });
+            latch.await(25, java.util.concurrent.TimeUnit.SECONDS);
+            String s = out.get();
+            return (s != null && s.contains("hierarchy")) ? s : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 在 uiautomator XML 里找首个含指定文本的节点，返回中心点坐标；无则 null。 */
+    private static int[] findNode(String xml, String text) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "text=\"[^\"]*" + java.util.regex.Pattern.quote(text) + "[^\"]*\"[^>]*bounds=\"\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]\"")
+                .matcher(xml);
+        if (m.find()) {
+            int l = Integer.parseInt(m.group(1)), t = Integer.parseInt(m.group(2));
+            int r = Integer.parseInt(m.group(3)), b = Integer.parseInt(m.group(4));
+            return new int[]{(l + r) / 2, (t + b) / 2};
+        }
+        return null;
+    }
+
+    private void tap(int x, int y) {
+        Log.i(TAG, "auto-confirm tap " + x + "," + y);
+        shellExec("input tap " + x + " " + y);
+    }
+
+    /** 恢复看门狗：MIUI 对后台应用会延迟/合并 SCREEN_ON 广播，改为主线程轮询
+     *  电源+锁屏状态（1.5s 一次），亮屏且解锁后立即静默恢复推流。 */
+    private void startRestoreWatcher() {
+        final Handler h = new Handler(getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!pendingRestart || running) {
+                    return;
+                }
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                boolean awake = pm != null && pm.isInteractive();
+                boolean locked = km != null && km.isKeyguardLocked();
+                if (awake && !locked) {
+                    pendingRestart = false;
+                    tryRestartFromConsent();
+                    return;
+                }
+                h.postDelayed(this, 1500);
+            }
+        }, 1500);
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.notify(NOTIFICATION_ID, buildNotification(text));
+        }
     }
 
     private Notification buildNotification(String text) {
@@ -663,6 +927,11 @@ public class StreamService extends Service {
     @Override
     public void onDestroy() {
         releaseAll();
+        if (screenReceiver != null) {
+            try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) { }
+            screenReceiver = null;
+            receiverRegistered = false;
+        }
         super.onDestroy();
     }
 }

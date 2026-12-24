@@ -333,6 +333,7 @@ const Devices3D = (() => {
       el.addEventListener("pointerleave", () => { hover = false; });
 
       let frames = 0;
+      let lastInfo = null;
       function loop() {
         if (disposed || !el.isConnected) {   // 页面已切换 → 释放
           ro.disconnect(); renderer.dispose(); disposed = true;
@@ -362,8 +363,9 @@ const Devices3D = (() => {
       requestAnimationFrame(loop);
 
       return {
-        THREE, tex, texCtx, texCanvas,
+        THREE, tex, texCtx, texCanvas, renderer, scene,
         get frames() { return frames; },
+        get lastInfo() { return lastInfo; },
         setAspect(aspect, caseColor) {
           scene.remove(phone.group);
           phone.group.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.material !== phone.screen.material) o.material.dispose(); });
@@ -374,6 +376,10 @@ const Devices3D = (() => {
         },
         drawFrame(frame, meta) {
           // frame: VideoFrame（方帧，需裁黑边）或 ImageBitmap（截图，直接适配）
+          if (frame && frame.displayWidth !== undefined) {
+            lastInfo = { dw: frame.displayWidth, dh: frame.displayHeight,
+              cw: frame.croppedWidth, chh: frame.croppedHeight, fmt: frame.format };
+          }
           const c = texCanvas;
           const fw = frame.displayWidth || (meta && meta.frame && meta.frame[0]) || frame.width;
           const fh = frame.displayHeight || (meta && meta.frame && meta.frame[1]) || frame.height;
@@ -523,12 +529,20 @@ const Devices3D = (() => {
     }).then(viewer => {
       if (!viewer) { stat.textContent = "WebGL 不可用，请换 Chrome / Edge"; return; }
       v = viewer;
+      window.__dev3 = viewer;   // 诊断钩子
       openLive();
-      // 帧率统计
+      // 帧率统计 + 全黑检测（全黑基本 = 手机息屏，镜像暂停无帧）
       const statTimer = setInterval(() => {
         if (!v || !$("#dev3-stage", view).isConnected) { clearInterval(statTimer); return; }
         if (stream && gotFrame) {
-          stat.textContent = `实时投屏 ${screenWH ? screenWH[0] + "×" + screenWH[1] : ""} · ${v.frames} 帧`;
+          let dark = false;
+          try {
+            const t = v.texCanvas;
+            const d = v.texCtx.getImageData(t.width >> 1, (t.height * 3) >> 2, 4, 4).data;
+            dark = !d.some(x => x > 14);
+          } catch (e) { /* ignore */ }
+          stat.textContent = `实时投屏 ${screenWH ? screenWH[0] + "×" + screenWH[1] : ""} · ${v.frames} 帧`
+            + (dark ? " · 画面全黑（手机可能已息屏，点亮手机即恢复）" : "");
         }
       }, 1000);
     }).catch(e => { stat.textContent = "3D 加载失败：" + e.message; });
