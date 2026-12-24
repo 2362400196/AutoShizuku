@@ -353,3 +353,15 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .btn.tiny.danger { color: #c0392b; }
 .btn.tiny.danger:hover { border-color: #c0392b; }
 @media (max-width: 1100px) { .fl-wrap { grid-template-columns: 1fr; } }
+
+/* ---------------- 平台设置（大模型配置） ---------------- */
+.llm-source { font-size: 12px; font-weight: 500; color: var(--accent); margin-left: 8px; }
+.field-tip { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
+.llm-btns { display: flex; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+.btn.danger-ghost { color: #c0392b; border-color: #f0c9c4; background: transparent; }
+.btn.danger-ghost:hover { background: #fdf3f2; }
+.llm-test-result { font-size: 13px; margin-top: 10px; line-height: 1.6; word-break: break-all; }
+.llm-test-result.ok { color: #1e8e4e; }
+.llm-test-result.fail { color: #c0392b; }
+.llm-help { font-size: 12px; color: var(--muted); margin-top: 12px; line-height: 1.7;
+  border-top: 1px dashed var(--line); padding-top: 10px; }

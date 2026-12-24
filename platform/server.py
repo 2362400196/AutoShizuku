@@ -56,6 +56,30 @@ if not LLM_API_KEY:
         except Exception:
             pass
 
+def _llm_config(user_id: int) -> dict:
+    """用户的网页端大模型配置（设置页保存）；未配置的字段回退到服务端全局配置。"""
+    cfg = {"baseUrl": LLM_BASE_URL, "model": LLM_MODEL, "apiKey": LLM_API_KEY, "source": "server"}
+    conn = db()
+    row = conn.execute("SELECT data FROM user_data WHERE user_id=? AND kind='llm' AND scope='' AND name='__config__'",
+                       (user_id,)).fetchone()
+    conn.close()
+    if row:
+        try:
+            saved = json.loads(row["data"])
+            if isinstance(saved, dict):
+                if saved.get("baseUrl"):
+                    cfg["baseUrl"] = str(saved["baseUrl"]).rstrip("/")
+                    cfg["source"] = "user"
+                if saved.get("model"):
+                    cfg["model"] = str(saved["model"])
+                    cfg["source"] = "user"
+                if saved.get("apiKey"):
+                    cfg["apiKey"] = str(saved["apiKey"])
+                    cfg["source"] = "user"
+        except Exception:
+            pass
+    return cfg
+
 TOKEN_TTL = 30 * 24 * 3600          # 登录态 30 天
 PBKDF2_ITERS = 120_000
 SCREEN_CACHE_TTL = 3.0              # 截图缓存有效期（秒）
@@ -352,7 +376,8 @@ async def run_task_once(session: ClientSession, task) -> tuple:
             conn.close()
             if row is None:
                 return False, f"流程 #{task['payload']} 不存在"
-            ok, log = await run_flow_graph(session, dev, json.loads(row["flow"]))
+            ok, log = await run_flow_graph(session, dev, json.loads(row["flow"]),
+                                           llm_cfg=_llm_config(task["user_id"]))
             return ok, "；".join(log)[:1500]
         else:
             return False, f"未知任务类型 {task['kind']}"
@@ -873,20 +898,23 @@ def _resolve_pt(node, coord_keys, name_keys, W, H, points_map, log, areas_map=No
     nx, ny = _norm(node, coord_keys[0]), _norm(node, coord_keys[1])
     return round(nx * W), round(ny * H)
 
-async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str, mime: str = "image/jpeg") -> tuple:
-    """大模型图片理解：返回 (ok, answer_text)。走 OpenAI 兼容 chat/completions。"""
-    if not LLM_API_KEY:
-        return False, "未配置大模型密钥：请设置环境变量 LLM_API_KEY 或创建 platform/llm_key.txt"
+async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
+                           mime: str = "image/jpeg", cfg: dict = None) -> tuple:
+    """大模型图片理解：返回 (ok, answer_text)。走 OpenAI 兼容 chat/completions。
+    cfg 为用户网页端配置（_llm_config 产出），缺省用服务端全局配置。"""
+    cfg = cfg or {"baseUrl": LLM_BASE_URL, "model": LLM_MODEL, "apiKey": LLM_API_KEY}
+    if not cfg.get("apiKey"):
+        return False, "未配置大模型密钥：请到平台「设置」页填写 API Key"
     body = {
-        "model": LLM_MODEL,
+        "model": cfg["model"],
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{jpeg_b64}"}},
             {"type": "text", "text": prompt + "\n\n请只回答「是」或「否」，不要输出其他内容。"},
         ]}],
     }
     try:
-        async with session.post(f"{LLM_BASE_URL}/chat/completions", json=body,
-                                headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+        async with session.post(f"{cfg['baseUrl']}/chat/completions", json=body,
+                                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
                                 timeout=ClientTimeout(total=60)) as resp:
             data = await resp.json(content_type=None)
     except Exception as e:
@@ -899,9 +927,9 @@ async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str, m
         return False, f"大模型响应格式异常：{str(data)[:200]}"
     return True, answer
 
-async def run_flow_graph(session: ClientSession, dev, flow: dict) -> tuple:
+async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None) -> tuple:
     """执行 v2 流程画布：从「开始」节点沿边走，判断节点走 是/否 出口。
-    返回 (ok, log_list)。"""
+    llm_cfg 为当前用户的网页端大模型配置。返回 (ok, log_list)。"""
     nodes = {str(n.get("id")): n for n in (flow.get("nodes") or []) if n.get("id")}
     loops = max(1, min(999, int(flow.get("loops") or 1)))
     start_id = next((nid for nid, n in nodes.items() if n.get("type") == "start"), None)
@@ -995,7 +1023,8 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict) -> tuple:
                 except Exception as e:
                     return ("error", f"AI 判断取截图失败：{e}")
                 import base64 as _b64
-                ok, answer = await llm_vision_judge(session, prompt, _b64.b64encode(shot["bytes"]).decode())
+                ok, answer = await llm_vision_judge(session, prompt, _b64.b64encode(shot["bytes"]).decode(),
+                                                    cfg=llm_cfg)
                 if not ok:
                     return ("error", f"AI 判断失败：{answer}")
                 yes = answer.startswith(("是", "yes", "Yes", "YES", "对"))
@@ -1168,7 +1197,8 @@ async def api_flow_run(request: web.Request):
     dev = _owned_device(user, int(body.get("deviceId", 0)))
     try:
         flow = json.loads(row["flow"])
-        ok, log = await run_flow_graph(request.app["client"], dev, flow)
+        ok, log = await run_flow_graph(request.app["client"], dev, flow,
+                                       llm_cfg=_llm_config(user["id"]))
     except Exception as e:
         return json_ok({"success": False, "log": [f"执行异常：{e}"]})
     log_op(user["id"], dev["device_id"], f"flow:{row['name']}",
@@ -1327,6 +1357,87 @@ async def api_record_run(request: web.Request):
     log_op(user["id"], dev["device_id"], f"record:{name}", detail, ok=True)
     return json_ok({"success": True, "log": [detail]})
 
+# ---------------------------------------------------------------- 网页端设置（每个用户的大模型配置）
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return key[:2] + "…" + key[-2:]
+    return key[:6] + "…" + key[-4:]
+
+async def api_settings_llm_get(request: web.Request):
+    user = require_user(request)
+    cfg = _llm_config(user["id"])
+    return json_ok({"baseUrl": cfg["baseUrl"], "model": cfg["model"],
+                    "hasKey": bool(cfg["apiKey"]), "keyMasked": _mask_key(cfg["apiKey"]),
+                    "source": cfg["source"]})
+
+async def api_settings_llm_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    base = str(body.get("baseUrl") or "").strip().rstrip("/")
+    model = str(body.get("model") or "").strip()
+    key = str(body.get("apiKey") or "").strip()
+    clear_key = bool(body.get("clearKey"))
+    if base and not base.startswith(("http://", "https://")):
+        return json_err("接口地址必须以 http:// 或 https:// 开头")
+    if not base and not model and not key and not clear_key:
+        return json_err("没有需要保存的内容")
+    conn = db()
+    row = conn.execute("SELECT data FROM user_data WHERE user_id=? AND kind='llm' AND scope='' AND name='__config__'",
+                       (user["id"],)).fetchone()
+    saved = {}
+    if row:
+        try:
+            saved = json.loads(row["data"])
+        except Exception:
+            saved = {}
+    if base:
+        saved["baseUrl"] = base
+    if model:
+        saved["model"] = model
+    if key:
+        saved["apiKey"] = key
+    if clear_key:
+        saved.pop("apiKey", None)
+    conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)"
+                 " ON CONFLICT(user_id, kind, scope, name) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                 (user["id"], "llm", "", "__config__", json.dumps(saved, ensure_ascii=False), time.time()))
+    conn.commit()
+    conn.close()
+    log_op(user["id"], "", "settings:llm",
+           f"更新大模型配置（模型={saved.get('model') or '默认'}，Key={'已设置' if saved.get('apiKey') else '未设置'}）")
+    return json_ok(message="大模型配置已保存")
+
+async def api_settings_llm_test(request: web.Request):
+    """测试连接：优先用表单里正在填写的值，留空则用已保存/默认配置。"""
+    user = require_user(request)
+    body = await request.json()
+    cfg = _llm_config(user["id"])
+    base = str(body.get("baseUrl") or "").strip().rstrip("/") or cfg["baseUrl"]
+    model = str(body.get("model") or "").strip() or cfg["model"]
+    key = str(body.get("apiKey") or "").strip() or cfg["apiKey"]
+    if not base.startswith(("http://", "https://")):
+        return json_ok({"success": False, "message": "接口地址必须以 http:// 或 https:// 开头"})
+    if not key:
+        return json_ok({"success": False, "message": "未填写 API Key"})
+    req = {"model": model, "messages": [{"role": "user", "content": "请只回复两个字母：OK"}]}
+    try:
+        async with request.app["client"].post(f"{base}/chat/completions", json=req,
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=ClientTimeout(total=30)) as resp:
+            data = await resp.json(content_type=None)
+    except Exception as e:
+        return json_ok({"success": False, "message": f"连接失败：{e}"})
+    if resp.status != 200:
+        return json_ok({"success": False, "message": f"接口返回 {resp.status}：{str(data)[:150]}"})
+    try:
+        answer = str(data["choices"][0]["message"]["content"]).strip()
+    except Exception:
+        return json_ok({"success": False, "message": f"响应格式异常：{str(data)[:150]}"})
+    return json_ok({"success": True, "message": f"连接成功，模型 {model} 回复：{answer[:60]}"})
+
 # ---------------------------------------------------------------- 页面
 
 async def index_page(request: web.Request):
@@ -1381,6 +1492,10 @@ def build_app() -> web.Application:
     app.router.add_post("/api/tools", api_tool_save)
     app.router.add_post("/api/tools/rename", api_tool_rename)
     app.router.add_delete("/api/tools/{name}", api_tool_delete)
+    # 网页端设置
+    app.router.add_get("/api/settings/llm", api_settings_llm_get)
+    app.router.add_post("/api/settings/llm", api_settings_llm_save)
+    app.router.add_post("/api/settings/llm/test", api_settings_llm_test)
     app.router.add_get("/api/logs", api_logs)
     # 静态与健康
     app.router.add_get("/health", health)

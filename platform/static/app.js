@@ -106,7 +106,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具" };
+const PAGE_NAMES = { home: "开始使用", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", settings: "平台设置" };
 
 function enterApp() {
   $("#login-root").classList.add("hidden");
@@ -121,7 +121,7 @@ function route() {
   if (!ME) return;
   const view = $("#view");
   stopMonitor();
-  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points"].includes(name)) {
+  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points", "settings"].includes(name)) {
     location.hash = "#/home";
     return;
   }
@@ -133,6 +133,7 @@ function route() {
   else if (name === "tasks") renderTasks(view);
   else if (name === "flows") renderFlows(view);
   else if (name === "points") renderPoints(view);
+  else if (name === "settings") renderSettings(view);
 }
 
 // ---------------------------------------------------------------- 首页
@@ -1247,6 +1248,91 @@ async function renderTasks(view) {
   };
 
   await loadDevices();
+  await load();
+}
+
+// ---------------------------------------------------------------- 平台设置（每个用户的大模型配置）
+
+async function renderSettings(view) {
+  view.innerHTML = `
+    <div class="page-title">平台设置</div>
+    <div class="page-sub">大模型（AI 图片理解）按账号独立配置，流程画布的 AI 判断节点会使用这里的配置</div>
+    <div class="panel"><h3>大模型配置 <span class="llm-source" id="llm-source"></span></h3>
+      <div class="form-grid">
+        <div class="field"><label>接口地址（OpenAI 兼容 Base URL）</label>
+          <input id="llm-base" placeholder="https://ark.cn-beijing.volces.com/api/v3"></div>
+        <div class="field"><label>模型名称</label>
+          <input id="llm-model" placeholder="glm-5-3-flash-260828"></div>
+        <div class="field"><label>API Key</label>
+          <input id="llm-key" type="password" autocomplete="off" placeholder="">
+          <div class="field-tip">留空表示不修改已保存的 Key；支持任何 OpenAI 兼容接口（火山方舟、GLM、DeepSeek 等）</div></div>
+      </div>
+      <div class="llm-btns">
+        <button class="btn primary" id="llm-save">保存配置</button>
+        <button class="btn" id="llm-test">测试连接</button>
+        <button class="btn danger-ghost" id="llm-clear">清除密钥</button>
+      </div>
+      <div class="llm-test-result" id="llm-test-result"></div>
+      <div class="llm-help">说明：AI 判断节点执行时会截屏发给该模型并要求回答「是/否」以决定流程走向。
+        未配置时使用服务端默认配置；配置后以当前账号的配置为准。密钥保存在平台数据库中，仅本人可用。</div>
+    </div>`;
+
+  const keyInput = $("#llm-key");
+  const resultBox = $("#llm-test-result");
+
+  async function load() {
+    try {
+      const r = await api("/api/settings/llm");
+      $("#llm-base").value = r.baseUrl || "";
+      $("#llm-model").value = r.model || "";
+      keyInput.placeholder = r.hasKey ? `已保存：${r.keyMasked}（留空则不修改）` : "尚未配置 API Key";
+      $("#llm-source").textContent = r.source === "user" ? "当前使用：我的配置" : "当前使用：服务端默认配置";
+    } catch (e) { toast(e.message, true); }
+  }
+
+  $("#llm-save").onclick = async () => {
+    try {
+      const r = await api("/api/settings/llm", { method: "POST", body: {
+        baseUrl: $("#llm-base").value.trim(),
+        model: $("#llm-model").value.trim(),
+        apiKey: keyInput.value.trim(),
+      }});
+      keyInput.value = "";
+      resultBox.textContent = "";
+      toast(r.message || "已保存");
+      await load();
+    } catch (e) { toast(e.message, true); }
+  };
+
+  $("#llm-test").onclick = async () => {
+    const btn = $("#llm-test");
+    btn.disabled = true; btn.textContent = "测试中…";
+    resultBox.textContent = ""; resultBox.className = "llm-test-result";
+    try {
+      const r = await api("/api/settings/llm/test", { method: "POST", body: {
+        baseUrl: $("#llm-base").value.trim(),
+        model: $("#llm-model").value.trim(),
+        apiKey: keyInput.value.trim(),
+      }});
+      resultBox.textContent = r.message || "";
+      resultBox.classList.add(r.success ? "ok" : "fail");
+    } catch (e) {
+      resultBox.textContent = e.message;
+      resultBox.classList.add("fail");
+    } finally {
+      btn.disabled = false; btn.textContent = "测试连接";
+    }
+  };
+
+  $("#llm-clear").onclick = async () => {
+    if (!confirm("确定清除已保存的 API Key？清除后回退到服务端默认配置。")) return;
+    try {
+      await api("/api/settings/llm", { method: "POST", body: { clearKey: true } });
+      toast("密钥已清除");
+      await load();
+    } catch (e) { toast(e.message, true); }
+  };
+
   await load();
 }
 
