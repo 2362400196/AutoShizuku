@@ -1124,6 +1124,9 @@ async function openNodeEditor(id) {
   const n = FL.nodes.find(x => x.id === id);
   if (!n) return;
   const devOpts = DEVICES.map(d => `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}</option>`).join("");
+  const airDef = FL.runDevRow || (DEVICES.find(d => d.online) || {}).id;
+  const airOpts = DEVICES.map(d =>
+    `<option value="${d.id}" ${d.id === airDef ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("");
   const body = `
     <div class="fl-edit">
       <div class="field"><label>节点名称（可选，留空显示参数摘要）</label>
@@ -1141,6 +1144,17 @@ async function openNodeEditor(id) {
         </div>
       </div>` : ""}
       ${nodeFieldsHtml(n)}
+      ${n.nodeType === "ai_region" ? `
+      <div class="ne-airtest">
+        <div class="ne-pick-bar">
+          <select id="ne-airdev" style="max-width:150px">${airOpts}</select>
+          <button class="btn tiny orange" id="ne-airtest">▶ 测试识别</button>
+        </div>
+        <div class="ne-airresult" id="ne-airresult" style="display:none">
+          <div class="ne-airrow"><img id="ne-airimg" alt="区域截图"><div class="ne-airans" id="ne-airans"></div></div>
+          <div class="ne-airmeta" id="ne-airmeta"></div>
+        </div>
+      </div>` : ""}
       ${isDecision(n.nodeType) ? `<div class="ne-decision-hint">判断节点按「次数 × 间隔」轮询：满足走「是」出口，全部不满足走「否」出口（「否」未连线 = 中止）</div>` : ""}
       ${n.nodeType === "text" ? `<div class="ne-decision-hint">文字识别走手机无障碍服务（需在手机上开启「AutoShizuku · 界面读取」）</div>` : ""}
       ${n.nodeType === "ai" ? `<div class="ne-decision-hint">AI 图片理解：截整屏发给大模型判断，回答「是」走「是」出口。大模型在平台「设置」页配置。</div>` : ""}
@@ -1153,6 +1167,45 @@ async function openNodeEditor(id) {
     </div>`);
 
   $("#ne-cancel").onclick = closeFlModal;
+
+  // 大模型理解：测试识别（用弹窗里当前填的区域+提示词，即时截屏裁剪发给大模型）
+  if ($("#ne-airtest")) {
+    $("#ne-airtest").onclick = async () => {
+      const btn = $("#ne-airtest");
+      const rowId = +$("#ne-airdev").value;
+      const area = $("#ne-f-area")?.value || "";
+      const prompt = $("#ne-f-prompt")?.value.trim() || "";
+      if (!rowId) { toast("请选择测试设备", true); return; }
+      if (!area) { toast("请先选择识别区域（取点工具里框选的）", true); return; }
+      if (!prompt) { toast("请先填写提示词", true); return; }
+      btn.disabled = true; btn.textContent = "识别中…";
+      const box = $("#ne-airresult");
+      box.style.display = "none";
+      try {
+        const r = await api("/api/ai-region/test", { method: "POST", body: { deviceId: rowId, area, prompt } });
+        box.style.display = "block";
+        box.classList.toggle("fail", !r.success);
+        if (r.success) {
+          $("#ne-airimg").src = r.image || "";
+          $("#ne-airans").textContent = r.answer || "（模型没有返回内容）";
+          $("#ne-airmeta").textContent = `模型：${r.model || "—"} · 区域「${area}」· 以上为模型对该区域画面的识别回答`;
+        } else {
+          $("#ne-airimg").removeAttribute("src");
+          $("#ne-airans").textContent = r.message || "测试失败";
+          $("#ne-airmeta").textContent = "";
+        }
+      } catch (e) {
+        box.style.display = "block";
+        box.classList.add("fail");
+        $("#ne-airimg").removeAttribute("src");
+        $("#ne-airans").textContent = "测试失败：" + e.message;
+        $("#ne-airmeta").textContent = "";
+      } finally {
+        btn.disabled = false; btn.textContent = "▶ 测试识别";
+      }
+    };
+  }
+
   $("#ne-ok").onclick = () => {
     n.name = $("#ne-name").value.trim();
     readNodeFields(n);

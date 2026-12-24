@@ -1497,6 +1497,49 @@ async def api_settings_llm_test(request: web.Request):
         return json_ok({"success": False, "message": f"响应格式异常：{str(data)[:150]}"})
     return json_ok({"success": True, "message": f"连接成功，模型 {model} 回复：{answer[:60]}"})
 
+async def api_ai_region_test(request: web.Request):
+    """大模型理解节点测试：即时截屏 → 裁剪所选区域 → 发给大模型，返回回答与裁剪图预览。"""
+    user = require_user(request)
+    body = await request.json()
+    dev = _owned_device(user, int(body.get("deviceId", 0)))
+    area_name = str(body.get("area") or "").strip()
+    prompt = str(body.get("prompt") or "").strip()
+    if not area_name:
+        return json_err("请先选择识别区域")
+    if not prompt:
+        return json_err("请先填写提示词")
+    conn = db()
+    row = conn.execute("SELECT data FROM user_data WHERE user_id=? AND kind='area' AND scope=? AND name=?",
+                       (user["id"], dev["device_id"], area_name)).fetchone()
+    conn.close()
+    if row is None:
+        return json_err(f"区域「{area_name}」不存在（当前设备的区域库）")
+    try:
+        a = json.loads(row["data"])
+    except Exception:
+        return json_err(f"区域「{area_name}」数据损坏")
+    ax, ay, aw, ah = _norm(a, "x"), _norm(a, "y"), _norm(a, "w"), _norm(a, "h")
+    if aw <= 0 or ah <= 0:
+        return json_err(f"区域「{area_name}」尺寸无效")
+    try:
+        shot, _ = await fetch_screen(request.app["client"], dev["device_id"], dev["mcp_token"],
+                                     quality=85, max_width=1080)
+    except Exception as e:
+        return json_ok({"success": False, "message": f"取截图失败：{e}"})
+    crop = _crop_jpeg(shot["bytes"], ax, ay, aw, ah)
+    import base64 as _b64
+    crop_b64 = _b64.b64encode(crop).decode()
+    cfg = _llm_config(user["id"])
+    ok, answer = await llm_vision_judge(request.app["client"], prompt, crop_b64,
+                                        cfg=cfg, require_yes_no=False)
+    log_op(user["id"], dev["device_id"], "ai_region:test",
+           f"区域「{area_name}」{prompt[:60]} → {answer[:120]}", ok=ok)
+    if not ok:
+        return json_ok({"success": False, "message": answer})
+    return json_ok({"success": True, "answer": answer, "model": cfg["model"],
+                    "image": f"data:image/jpeg;base64,{crop_b64}",
+                    "cropSize": None})
+
 # ---------------------------------------------------------------- 页面
 
 async def index_page(request: web.Request):
@@ -1555,6 +1598,7 @@ def build_app() -> web.Application:
     app.router.add_get("/api/settings/llm", api_settings_llm_get)
     app.router.add_post("/api/settings/llm", api_settings_llm_save)
     app.router.add_post("/api/settings/llm/test", api_settings_llm_test)
+    app.router.add_post("/api/ai-region/test", api_ai_region_test)
     app.router.add_get("/api/logs", api_logs)
     # 静态与健康
     app.router.add_get("/health", health)
