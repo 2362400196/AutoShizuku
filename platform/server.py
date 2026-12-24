@@ -985,11 +985,51 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
 
     log = [f"设备分辨率 {W}×{H}，整图循环 {loops} 次，点位 {len(points_map)} 个 / 区域 {len(areas_map)} 个"]
 
-    async def exec_node(n):
+    # 循环节点状态：node_id -> 已执行圈数
+    loop_state = {}
+    _loop_body_cache = {}
+
+    def loop_body_set(loop_id: str) -> set:
+        """循环体节点集合：从「循环」出口可达、且不经过循环节点本身的所有节点。"""
+        if loop_id in _loop_body_cache:
+            return _loop_body_cache[loop_id]
+        seen = set()
+        stack = [str(e.get("target")) for e in _flow_exit_edges(flow, loop_id, "loop")]
+        while stack:
+            x = str(stack.pop())
+            if not x or x == str(loop_id) or x in seen or x not in nodes:
+                continue
+            seen.add(x)
+            for e in (flow.get("edges") or []):
+                if str(e.get("source")) == x:
+                    stack.append(str(e.get("target")))
+        _loop_body_cache[loop_id] = seen
+        return seen
+
+    async def exec_node(n, prev_id=None):
         """执行单个节点，返回 ('next', handle) | ('abort', msg) | ('error', msg)。"""
         t = n.get("type")
         if t == "start":
             return ("next", "out")
+        if t == "loop":
+            nid = str(n.get("id"))
+            times = max(1, min(9999, int(n.get("times") or 3)))
+            body = loop_body_set(nid)
+            if not body:
+                return ("error", "循环节点「循环」出口未连接循环体")
+            prev_in_body = prev_id is not None and str(prev_id) in body
+            if prev_in_body:
+                cnt = loop_state.get(nid, 1) + 1
+                if cnt > times:
+                    loop_state.pop(nid, None)
+                    log.append(f"循环「{n.get('name') or nid}」已执行 {times} 次 → 走「完成」")
+                    return ("next", "done")
+                loop_state[nid] = cnt
+                log.append(f"—— 循环第 {cnt}/{times} 次 ——")
+                return ("next", "loop")
+            loop_state[nid] = 1
+            log.append(f"开始循环「{n.get('name') or nid}」（共 {times} 次）")
+            return ("next", "loop")
         if t == "tap":
             x, y = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
             await mcp_call(session, dev["device_id"], dev["mcp_token"], "tap",
@@ -1119,29 +1159,32 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         return ("error", f"未知节点类型 {t}")
 
     steps = 0
+    _exit_words = {"yes": "满足", "no": "不满足", "loop": "循环", "done": "完成"}
     for lap in range(1, loops + 1):
         if loops > 1:
             log.append(f"—— 第 {lap}/{loops} 轮 ——")
-        cur, handle = start_id, "out"
+        cur, handle, prev = start_id, "out", None
         while cur:
             steps += 1
-            if steps > 500:
-                return False, log + ["步骤数超过 500，已中止"]
+            if steps > 1000:
+                return False, log + ["步骤数超过 1000，已中止"]
             n = nodes.get(cur)
             if n is None:
                 return False, log + [f"边指向不存在的节点 {cur}，已中止"]
-            kind, extra = await exec_node(n)
+            kind, extra = await exec_node(n, prev_id=prev)
             if kind == "error":
                 return False, log + [f"节点「{n.get('name') or n.get('type')}」执行失败：{extra}"]
             if kind == "abort":
                 return True, log + [f"「{n.get('name') or n.get('type')}」不满足，流程中止"]
             nxt = _flow_exit_edges(flow, cur, extra)
             if not nxt:
-                if extra in ("yes", "no"):
-                    # 判断节点出口未连线 = 中止（与 clashofclans 语义一致）
-                    word = "满足" if extra == "yes" else "不满足"
+                if extra in _exit_words:
+                    word = _exit_words[extra]
+                    if extra == "loop":
+                        return False, log + [f"循环节点「{n.get('name') or n.get('type')}」的「循环」出口未连线，已中止"]
                     return True, log + [f"「{n.get('name') or n.get('type')}」{word}且该出口未连线，流程中止"]
                 break  # 普通节点无出边 = 本轮结束，继续下一轮循环
+            prev = cur
             cur = str(nxt[0]["target"])
     return True, log + [f"全部 {loops} 轮执行完成"]
 

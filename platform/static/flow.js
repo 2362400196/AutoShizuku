@@ -11,10 +11,24 @@ const TYPE_META = {
   text:       { label: "文字识别",   color: "#d9534f" },
   ai:         { label: "AI图片理解", color: "#13a8a8" },
   ai_region:  { label: "大模型理解", color: "#4a90d9" },
+  loop:       { label: "循环",       color: "#c2185b" },
   key:        { label: "按键",       color: "#7c5cd6" },
   open_app:   { label: "打开应用",   color: "#3aa76d" },
 };
 const DECISION_TYPES = ["text", "ai", "ai_region"];
+
+/** 节点出口手柄配置：id / 标签 / 颜色 / 纵向位置比例 */
+function nodeHandles(t) {
+  if (t === "loop") return [
+    { id: "loop", label: "循环", color: "#e0912f", y: 0.32 },
+    { id: "done", label: "完成", color: "#4a90d9", y: 0.72 },
+  ];
+  if (isDecision(t)) return [
+    { id: "yes", label: "是", color: "#3aa76d", y: 0.32 },
+    { id: "no",  label: "否", color: "#d9534f", y: 0.72 },
+  ];
+  return [{ id: "out", label: "", color: "#b9b3ac", y: 0.5 }];
+}
 const KEY_LABELS = { back: "返回", home: "主页", recents: "最近任务", volume_up: "音量+", volume_down: "音量-" };
 const NODE_W = 196;
 
@@ -49,6 +63,7 @@ function nodeSummary(d) {
     const exp = String(d.expected || "").trim();
     return `理解·区域「${d.area || "未选"}」·${p ? p.slice(0, 14) : "未填提示词"}${exp ? `·期望「${exp.slice(0, 8)}」` : ""}`;
   }
+  if (d.nodeType === "loop") return `循环 ${d.times || 3} 次（循环体末尾连回本节点）`;
   return "";
 }
 
@@ -61,6 +76,7 @@ function defaultParams(type) {
   if (type === "text") return { keyword: "", retryTimes: 15, intervalMs: 2000 };
   if (type === "ai") return { prompt: "", retryTimes: 1, intervalMs: 2000 };
   if (type === "ai_region") return { area: "", prompt: "", expected: "", retryTimes: 1, intervalMs: 2000 };
+  if (type === "loop") return { times: 3 };
   return {};
 }
 
@@ -538,7 +554,7 @@ function renderFlowListActive() {
 }
 
 // ---- 工具条 ----
-const ADD_MENU = ["start", "tap", "swipe", "delay", "text", "ai", "ai_region", "key", "open_app"];
+const ADD_MENU = ["start", "tap", "swipe", "delay", "text", "ai", "ai_region", "loop", "key", "open_app"];
 
 function renderToolbar() {
   const tb = $("#fl-toolbar");
@@ -599,6 +615,7 @@ function validateFlow() {
     if (n.nodeType === "ai" && !String(n.prompt || "").trim()) return `节点「${label}」未填写 AI 提示词`;
     if (n.nodeType === "ai_region" && !String(n.area || "").trim()) return `节点「${label}」未选择识别区域（先到取点工具框选）`;
     if (n.nodeType === "ai_region" && !String(n.prompt || "").trim()) return `节点「${label}」未填写提示词`;
+    if (n.nodeType === "loop" && (!(+n.times > 0))) return `节点「${label}」循环次数无效`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
   }
   return null;
@@ -662,9 +679,8 @@ function buildNodeEl(n) {
       ${sub ? `<div class="fl-node-sub" title="${esc(sub)}">${esc(sub)}</div>` : ""}
     </div>
     <span class="fl-handle in" data-handle="in"></span>
-    ${isDecision(n.nodeType)
-      ? `<span class="fl-handle out yes" data-handle="yes"></span><span class="fl-handle out no" data-handle="no"></span>`
-      : `<span class="fl-handle out" data-handle="out"></span>`}`;
+    ${nodeHandles(n.nodeType).map(h =>
+      `<span class="fl-handle out ${h.id}" data-handle="${h.id}" title="${h.label || ""}"></span>`).join("")}`;
   return el;
 }
 
@@ -674,15 +690,16 @@ function handlePos(nodeId, handle) {
   if (!el || !n) return null;
   const h = el.offsetHeight || 58;
   if (handle === "in") return { x: n.position.x, y: n.position.y + h / 2 };
-  const yOff = handle === "yes" ? h * 0.32 : handle === "no" ? h * 0.72 : h / 2;
-  return { x: n.position.x + NODE_W, y: n.position.y + yOff };
+  const conf = nodeHandles(n.nodeType).find(x => x.id === handle) || { y: 0.5 };
+  return { x: n.position.x + NODE_W, y: n.position.y + h * conf.y };
 }
 
 function redrawEdges(tempLine) {
   const svg = $("#fl-edges");
   if (!svg) return;
   let html = "";
-  const colorOf = h => h === "yes" ? "#3aa76d" : h === "no" ? "#d9534f" : "#b9b3ac";
+  const colorOf = h => (nodeHandles("loop").concat(nodeHandles("text")).find(x => x.id === h) || { color: "#b9b3ac" }).color;
+  const labelOf = h => (nodeHandles("loop").concat(nodeHandles("text")).find(x => x.id === h) || { label: "" }).label;
   for (const e of FL.edges) {
     const a = handlePos(e.source, e.sourceHandle || "out");
     const b = handlePos(e.target, "in");
@@ -692,10 +709,12 @@ function redrawEdges(tempLine) {
       <path d="M${a.x},${a.y} C${a.x + 70},${a.y} ${b.x - 70},${b.y} ${b.x},${b.y}" stroke="${c}" class="edge-line"/>
       <path d="M${a.x},${a.y} C${a.x + 70},${a.y} ${b.x - 70},${b.y} ${b.x},${b.y}" stroke="transparent" class="edge-hit" data-del-edge="1"/>
     </g>`;
-    if (e.sourceHandle === "yes" || e.sourceHandle === "no") {
+    const lbl = labelOf(e.sourceHandle || "out");
+    if (lbl) {
       const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2 - 10;
-      html += `<g class="fl-edge-label" data-del-edge="1" data-e="${e.source}::${e.sourceHandle}"><rect x="${mx - 13}" y="${my - 10}" width="26" height="18" rx="9"/>
-        <text x="${mx}" y="${my + 3}">${e.sourceHandle === "yes" ? "是" : "否"}</text></g>`;
+      const w = lbl.length > 1 ? 36 : 26;
+      html += `<g class="fl-edge-label" data-del-edge="1" data-e="${e.source}::${e.sourceHandle}"><rect x="${mx - w / 2}" y="${my - 10}" width="${w}" height="18" rx="9"/>
+        <text x="${mx}" y="${my + 3}">${lbl}</text></g>`;
     }
   }
   if (tempLine) html += tempLine;
@@ -1159,6 +1178,7 @@ async function openNodeEditor(id) {
       ${n.nodeType === "text" ? `<div class="ne-decision-hint">文字识别走手机无障碍服务（需在手机上开启「AutoShizuku · 界面读取」）</div>` : ""}
       ${n.nodeType === "ai" ? `<div class="ne-decision-hint">AI 图片理解：截整屏发给大模型判断，回答「是」走「是」出口。大模型在平台「设置」页配置。</div>` : ""}
       ${n.nodeType === "ai_region" ? `<div class="ne-decision-hint">大模型理解：只截取所选区域的画面发给大模型（识别更准、更快）。填「期望内容」按回答匹配走出口，不填则要求模型回答是/否。大模型在平台「设置」页按账号配置。</div>` : ""}
+      ${n.nodeType === "loop" ? `<div class="ne-decision-hint">循环节点：「循环」出口 → 循环体，循环体最后连回本节点；转够次数走「完成」出口继续后面步骤。循环体里的 AI/文字判断「否」连回本节点 = 不达标继续循环，「是」连到后续步骤 = 达标提前结束（跳出循环）。</div>` : ""}
     </div>`;
   openFlModal(`编辑节点 · ${typeLabel(n.nodeType)}`, body + `
     <div style="text-align:right;margin-top:14px">
@@ -1347,6 +1367,11 @@ function nodeFieldsHtml(n) {
       <div class="field"><label>轮询次数</label><input id="ne-f-retry" type="number" min="1" max="50" value="${n.retryTimes ?? 1}"></div>
       <div class="field"><label>间隔(ms)</label><input id="ne-f-interval" type="number" step="500" min="500" max="60000" value="${n.intervalMs ?? 2000}"></div>
     </div>`;
+  if (n.nodeType === "loop") return `
+    <div class="field"><label>循环次数（循环体执行几遍后走「完成」出口）</label>
+      <input id="ne-f-times" type="number" min="1" max="9999" value="${n.times ?? 3}"></div>
+    <div class="field-tip">用法：把「循环」出口连到循环体第一步；循环体最后一个节点再连回本节点。
+      循环体里的判断节点（文字/AI/大模型理解）可以在中途提前结束循环——比如判断「是」直接连后面的步骤3，「否」连回本节点继续下一圈。</div>`;
   return "";
 }
 
@@ -1378,6 +1403,8 @@ function readNodeFields(n) {
     n.expected = g("expected").value.trim();
     n.retryTimes = Math.max(1, Math.round(+g("retry").value || 1));
     n.intervalMs = Math.max(500, Math.round(+g("interval").value || 2000));
+  } else if (n.nodeType === "loop") {
+    n.times = Math.max(1, Math.round(+g("times").value || 3));
   }
 }
 

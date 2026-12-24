@@ -377,3 +377,5 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
   background: #f4f9f4; border: 1px solid #cfe6d4; border-radius: 8px; padding: 8px 10px; color: #1e6e3c; }
 .ne-airresult.fail .ne-airans { background: #fdf3f2; border-color: #f0c9c4; color: #c0392b; }
 .ne-airmeta { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.fl-handle.out.loop { top: 32%; background: #e0912f; }
+.fl-handle.out.done { top: 72%; background: #4a90d9; }
