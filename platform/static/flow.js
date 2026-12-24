@@ -66,7 +66,13 @@ function nodeSummary(d) {
   }
   if (d.nodeType === "input_text") return `输入「${(d.text || "").slice(0, 14) || "（未填）"}」${d.submit ? "并回车" : ""}`;
   if (d.nodeType === "screenshot") return "截图存档（保存到服务器）";
-  if (d.nodeType === "flow") return `子流程「${d.flowName || "未选择"}」`;
+  if (d.nodeType === "flow") {
+    const names = (Array.isArray(d.flowNames) && d.flowNames.length ? d.flowNames : (d.flowName ? [d.flowName] : []));
+    if (!names.length) return "子流程（未选择）";
+    return names.length > 1
+      ? `随机子流程 ${names.length} 选 1：${names.map(x => `「${x}」`).join("")}`
+      : `子流程「${names[0]}」`;
+  }
   if (d.nodeType === "key") return `按键 ${KEY_LABELS[d.key] || d.key || ""}`;
   if (d.nodeType === "open_app") return `打开 ${d.app || "（未填）"}`;
   if (d.nodeType === "text") return `等文字「${d.keyword || ""}」出现 · 最多 ${d.retryTimes || 15} 次`;
@@ -94,7 +100,7 @@ function defaultParams(type) {
   if (type === "delay") return { ms: 1000, ms2: 0 };
   if (type === "input_text") return { text: "", submit: false };
   if (type === "screenshot") return {};
-  if (type === "flow") return { flowName: "" };
+  if (type === "flow") return { flowName: "", flowNames: [] };
   if (type === "key") return { key: "back" };
   if (type === "open_app") return { app: "" };
   if (type === "text") return { keyword: "", retryTimes: 15, intervalMs: 2000 };
@@ -645,7 +651,7 @@ function validateFlow() {
     if (n.nodeType === "loop" && (!(+n.times > 0))) return `节点「${label}」循环次数无效`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
     if (n.nodeType === "input_text" && !String(n.text || "").trim()) return `节点「${label}」未填写要输入的文字`;
-    if (n.nodeType === "flow" && !String(n.flowName || "").trim()) return `节点「${label}」未选择要调用的流程`;
+    if (n.nodeType === "flow" && !(Array.isArray(n.flowNames) && n.flowNames.length) && !String(n.flowName || "").trim()) return `节点「${label}」未选择要调用的流程`;
   }
   return null;
 }
@@ -1411,11 +1417,14 @@ function nodeFieldsHtml(n) {
   if (n.nodeType === "screenshot") return `
     <div class="field-tip">执行到这里时截一张全屏图（1080 宽 JPEG），保存到服务器 data/screenshots/ 下，执行日志里会写明文件路径。适合留证据、跑完查看结果。</div>`;
   if (n.nodeType === "flow") return `
-    <div class="field"><label>要调用的流程（当前账号的流程库）</label>
-      <select id="ne-f-flowname">${(FL.list || [{ id: 0, name: n.flowName || "" }])
-        .filter(f => f.id !== FL.curId)
-        .map(f => `<option value="${esc(f.name)}" ${n.flowName === f.name ? "selected" : ""}>${esc(f.name)}</option>`).join("")}</select></div>
-    <div class="field-tip">执行到这里会完整运行选中的流程（含其内部判断/循环），再回到当前画布继续往下。最深嵌套 3 层，保存前记得选。</div>`;
+    <div class="field"><label>要调用的流程（勾选多个 = 执行时随机挑一个）</label>
+      <div class="ne-flowlist" id="ne-flows">${(FL.list || [{ id: 0, name: n.flowName || "" }])
+        .filter(f => f.id !== FL.curId).map(f => `
+        <label><input type="checkbox" value="${esc(f.name)}"
+          ${(n.flowNames || []).includes(f.name) || n.flowName === f.name ? "checked" : ""}> ${esc(f.name)}</label>`).join("")
+        || "当前账号还没有其他流程，先新建一个"}</div></div>
+    <div class="field-tip">执行到这里会完整运行选中的流程（含其内部判断/循环），再回到当前画布继续往下。
+      勾选多个时每次执行随机调用其中一个——比如 A/B/C 三个打资源子流程随机开打。最深嵌套 3 层，保存前至少勾一个。</div>`;
   if (n.nodeType === "key") return `
     <div class="field"><label>按键</label><select id="ne-f-key">${Object.entries(KEY_LABELS).map(([k, v]) =>
       `<option value="${k}" ${n.key === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>`;
@@ -1500,7 +1509,8 @@ function readNodeFields(n) {
     n.submit = !!g("submit")?.checked;
   }
   else if (n.nodeType === "flow") {
-    n.flowName = g("flowname")?.value || "";
+    n.flowNames = ($$("#ne-flows input:checked") || []).map(c => c.value);
+    n.flowName = n.flowNames[0] || "";
   }
   else if (n.nodeType === "key") n.key = g("key").value;
   else if (n.nodeType === "open_app") n.app = g("app").value.trim();

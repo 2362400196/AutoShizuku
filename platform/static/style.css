@@ -379,3 +379,7 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .ne-airmeta { font-size: 12px; color: var(--muted); margin-top: 6px; }
 .fl-handle.out.loop { top: 32%; background: #e0912f; }
 .fl-handle.out.done { top: 72%; background: #4a90d9; }
+
+/* ---------------- 子流程多选列表 ---------------- */
+.ne-flowlist { max-height: 160px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; }
+.ne-flowlist label { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 13px; cursor: pointer; }

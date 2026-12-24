@@ -1146,9 +1146,20 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         if t == "flow":
             if _depth >= 3:
                 return ("error", "子流程嵌套超过 3 层，已中止")
-            fname = str(n.get("flowName") or "").strip()
-            if not fname:
+            # 支持随机多选：flowNames 列表非空时随机挑一个；兼容旧的单选 flowName
+            names = [str(x).strip() for x in (n.get("flowNames") or []) if str(x).strip()]
+            if not names:
+                _f1 = str(n.get("flowName") or "").strip()
+                if _f1:
+                    names = [_f1]
+            if not names:
                 return ("error", "子流程节点未选择流程")
+            if len(names) == 1:
+                fname = names[0]
+            else:
+                import random as _rnd
+                fname = _rnd.choice(names)
+                log.append(f"随机子流程（{len(names)} 选 1：{'/'.join(names)}）→ 选中「{fname}」")
             c2 = db()
             row2 = c2.execute("SELECT flow FROM flows WHERE user_id=? AND name=?",
                               (dev["user_id"], fname)).fetchone()
