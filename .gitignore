@@ -24,3 +24,5 @@ platform/data/
 # LLM key (do not commit)
 platform/llm_key.txt
 *.png
+*.jpg
+*.jpeg
