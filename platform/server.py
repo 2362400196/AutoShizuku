@@ -857,8 +857,13 @@ async def api_logs(request: web.Request):
 import re as _re
 
 def _screen_size_str(text: str):
-    """从 device_info（wm size）文本里解析分辨率，返回 (w, h) 或 None。"""
-    m = _re.search(r"(\d+)\s*[x×]\s*(\d+)", str(text))
+    """从 device_info 文本解析当前坐标系分辨率，返回 (w, h) 或 None。
+    优先取 app 端上报的 cur_display=WxH（随旋转变化，input tap 用此坐标系）；
+    缺失时回退 wm size 的 Physical size（恒为竖屏物理口径，横屏会错位）。"""
+    text = str(text)
+    m = _re.search(r"cur_display=(\d+)\s*[x×]\s*(\d+)", text)
+    if not m:
+        m = _re.search(r"(\d+)\s*[x×]\s*(\d+)", text)
     if not m:
         return None
     w, h = int(m.group(1)), int(m.group(2))
@@ -1141,6 +1146,21 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
     if not size:
         return False, [f"无法从设备信息解析分辨率：{info[:200]}"]
     W, H = size
+    landscape_swapped = False
+    if "cur_display=" not in info and W < H:
+        # 旧版 app 只报物理尺寸（恒为竖屏口径）。取一张低清截屏看方向：
+        # 截图是横的而解析出来是竖的 → 当前在横屏，交换宽高（input tap 用旋转后坐标系）。
+        try:
+            frame, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                          quality=40, max_width=320, timeout=20)
+            import io as _io2
+            from PIL import Image as _Image2
+            iw, ih = _Image2.open(_io2.BytesIO(frame)).size
+            if iw > ih:
+                W, H = H, W
+                landscape_swapped = True
+        except Exception:
+            pass  # 截屏失败则保持物理尺寸口径
 
     # 点位库 / 区域库 / 模板图库（当前设备）
     points_map, areas_map, tpl_map = {}, {}, {}
@@ -1164,6 +1184,8 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
                 pass
 
     log = [f"设备分辨率 {W}×{H}，整图循环 {loops} 次，点位 {len(points_map)} 个 / 区域 {len(areas_map)} 个 / 模板 {len(tpl_map)} 个"]
+    if "cur_display=" not in info and landscape_swapped:
+        log.append("检测到横屏运行（截图方向），坐标系已按 90° 旋转换算")
 
     # 流程级变量（var / if_var 节点用，整个 run 期间共享；子流程各自独立）
     vars = {}

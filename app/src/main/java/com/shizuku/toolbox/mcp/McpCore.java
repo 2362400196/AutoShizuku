@@ -724,7 +724,21 @@ public final class McpCore {
         String a11y = UiTreeService.isConnected()
                 ? "已启用（ui_dump / find_element 可用）"
                 : "未启用（请在系统设置 → 无障碍 中开启「AutoShizuku · 界面读取」）";
+        // 当前旋转后的实际显示尺寸：input tap/swipe 用此坐标系（wm size 恒为物理竖屏口径）
+        String disp = "";
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    appContext.getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.graphics.Point p = new android.graphics.Point();
+            d.getRealSize(p);
+            if (p.x > 0 && p.y > 0) {
+                disp = "\n-- display --\n  cur_display=" + p.x + "x" + p.y + " rot=" + d.getRotation();
+            }
+        } catch (Exception ignored) {
+        }
         return textContent((out.isEmpty() ? "（无输出）" : out)
+                + disp
                 + "\n-- accessibility --\n  无障碍服务: " + a11y);
     }
 
