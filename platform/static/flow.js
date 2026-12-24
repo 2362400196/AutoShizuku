@@ -938,7 +938,15 @@ async function saveSelectionAsTool() {
 async function openToolLibrary() {
   let tools = [];
   try { tools = (await api("/api/tools")).tools; } catch (e) { toast(e.message, true); return; }
+  // 网页录制库（当前运行设备的 deviceId）
+  const row = FL.runDevRow || (DEVICES[0] && DEVICES[0].id);
+  const devObj = DEVICES.find(d => d.id === row);
+  let records = [];
+  if (devObj) {
+    try { records = (await api(`/api/records?device=${encodeURIComponent(devObj.deviceId)}`)).records || []; } catch (e) { /* ignore */ }
+  }
   openFlModal("工具库", `
+    <div style="margin-bottom:6px"><b>工具</b></div>
     <div class="tpl-list" id="tpl-list">${tools.length ? tools.map(t => `
       <div class="tpl-item" data-name="${esc(t.name)}">
         <div class="tpl-info">
@@ -952,7 +960,19 @@ async function openToolLibrary() {
         </div>
       </div>`).join("") : `<div class="empty-tip">工具库还是空的：在画布里选中节点后点「存为工具」</div>`}
     </div>
-    <div class="tpl-tip">工具 = 画布节点组合（点击/滑动/文字识别/AI理解/延时…）。插入后自动接在选中节点的连线上。</div>`);
+    <div class="tpl-tip">工具 = 画布节点组合（点击/滑动/文字识别/AI理解/延时…）。插入后自动接在选中节点的连线上。</div>
+    <div style="margin:14px 0 6px"><b>网页录制</b><span class="tpl-meta" style="margin-left:8px">设备：${esc(devObj ? (devObj.name || devObj.deviceId) : "无")}</span></div>
+    <div class="tpl-list" id="rec-list">${records.length ? records.map(r => `
+      <div class="tpl-item">
+        <div class="tpl-info"><span class="tpl-name">${esc(r.name)}</span>
+          <span class="tpl-meta">${r.stepsCount} 步</span></div>
+        <div class="tpl-actions">
+          <button class="btn tiny orange" data-recins="${esc(r.name)}">插入画布</button>
+          <button class="btn tiny danger" data-recdel2="${esc(r.name)}">删除</button>
+        </div>
+      </div>`).join("") : `<div class="empty-tip">这台设备还没有网页录制：去「工作台 → 实时监控」点「● 开始录制」，操作画面后保存</div>`}
+    </div>
+    <div class="tpl-tip">网页录制插入后变成一条可编辑的节点链（等待→延时、点击→点击节点、滑动→滑动节点、按键→按键节点），坐标自动换算，可在画布上随意改。</div>`);
   $$("#tpl-list [data-insert]").forEach(b => b.onclick = () => {
     const t = tools.find(x => x.name === b.dataset.insert);
     if (t) { insertToolFragment(t.fragment, t.name); closeFlModal(); }
@@ -966,8 +986,67 @@ async function openToolLibrary() {
   $$("#tpl-list [data-tpldel]").forEach(b => b.onclick = async () => {
     if (!confirm(`删除工具「${b.dataset.tpldel}」？`)) return;
     await api(`/api/tools/${encodeURIComponent(b.dataset.tpldel)}`, { method: "DELETE" });
-    openToolLibrary();
+    toast("已删除"); openToolLibrary();
   });
+  // 网页录制：插入画布 / 删除
+  $$("#rec-list [data-recins]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.recins;
+    if (!devObj) { toast("未识别设备", true); return; }
+    try {
+      const doc = await getRecordDoc(devObj.deviceId, name);
+      insertRecording(doc, name);
+      closeFlModal();
+    } catch (e) { toast(e.message, true); }
+  });
+  $$("#rec-list [data-recdel2]").forEach(b => b.onclick = async () => {
+    if (!confirm(`删除录制「${b.dataset.recdel2}」？`)) return;
+    if (!devObj) return;
+    await api(`/api/records/${encodeURIComponent(devObj.deviceId)}/${encodeURIComponent(b.dataset.recdel2)}`, { method: "DELETE" });
+    toast("已删除"); openToolLibrary();
+  });
+}
+
+/** 拉取一条网页录制的完整步骤（GET /api/records?device=X&name=Y） */
+async function getRecordDoc(deviceId, name) {
+  const r = await api(`/api/records?device=${encodeURIComponent(deviceId)}&name=${encodeURIComponent(name)}`);
+  if (!r || !Array.isArray(r.steps)) throw new Error(r?.message || "录制不存在");
+  return r;
+}
+
+/** 把网页录制转成画布节点链并插入（等待→延时、点击/长按→点击、滑动→滑动、按键→按键） */
+function insertRecording(doc, name) {
+  const steps = Array.isArray(doc?.steps) ? doc.steps : [];
+  if (!steps.length) { toast("录制没有任何步骤", true); return; }
+  const scr = Array.isArray(doc.screen) && doc.screen[0] > 0 ? doc.screen : null;
+  const nx = v => scr ? +(v / scr[0]).toFixed(4) : +(v || 0).toFixed(4);
+  const ny = v => scr ? +(v / scr[1]).toFixed(4) : +(v || 0).toFixed(4);
+  const nodes = [], edges = [];
+  let px = 0, py = 0, prev = null;
+  const push = (type, params) => {
+    const id = `rec${nodes.length}`;
+    const node = { id, type, position: { x: px, y: py }, ...params };
+    // 一列往下排，每 5 个换一列
+    py += 110;
+    if ((nodes.length + 1) % 5 === 0) { py = 0; px += 260; }
+    if (prev) edges.push({ source: prev, target: id, sourceHandle: "out" });
+    prev = id;
+    nodes.push(node);
+  };
+  for (const s of steps) {
+    if (s.type === "wait") {
+      if ((s.ms || 0) >= 200) push("delay", { ms: Math.min(s.ms, 60000) });
+    } else if (s.type === "tap" || s.type === "long_press") {
+      push("tap", { x: nx(s.x), y: ny(s.y), point: "", area: "", ...(s.type === "long_press" ? {} : {}) });
+    } else if (s.type === "swipe") {
+      push("swipe", { x: nx(s.x1), y: ny(s.y1), endX: nx(s.x2), endY: ny(s.y2),
+        duration: Math.min(Math.max(s.duration || 400, 50), 10000), point: "", area: "", endPoint: "", endArea: "" });
+    } else if (s.type === "key") {
+      push("key", { key: s.key || "back" });
+    }
+  }
+  if (!nodes.length) { toast("录制里没有可转换的步骤", true); return; }
+  insertToolFragment({ nodes, edges }, name || "网页录制");
+  toast(`已插入「${name || "网页录制"}」：${nodes.length} 个节点，可在画布上直接编辑`);
 }
 
 async function insertToolFragment(frag, name) {

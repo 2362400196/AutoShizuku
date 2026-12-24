@@ -338,6 +338,13 @@ async def run_task_once(session: ClientSession, task) -> tuple:
             content = await mcp_call(session, dev["device_id"], dev["mcp_token"], "actions",
                                      {"actions": actions}, timeout=150)
             detail = content_text(content)[:1500]
+        elif task["kind"] == "record":
+            doc = _load_record(task["user_id"], dev["device_id"], task["payload"])
+            if doc is None:
+                return False, f"网页录制「{task['payload']}」不存在（请确认录制保存时的设备）"
+            content = await mcp_call(session, dev["device_id"], dev["mcp_token"], "actions",
+                                     {"actions": doc.get("steps", [])}, timeout=150)
+            detail = content_text(content)[:1500]
         elif task["kind"] == "flow":
             conn = db()
             row = conn.execute("SELECT flow FROM flows WHERE id=? AND user_id=?",
@@ -721,10 +728,12 @@ async def api_task_create(request: web.Request):
     payload = body.get("payload", "")
     if not name:
         return json_err("任务名不能为空")
-    if kind not in ("recording", "actions", "flow"):
-        return json_err("kind 必须是 recording、actions 或 flow")
+    if kind not in ("recording", "actions", "flow", "record"):
+        return json_err("kind 必须是 recording、actions、flow 或 record")
     if kind == "recording" and not str(payload).strip():
         return json_err("录制回放任务需要录制名称")
+    if kind == "record" and not str(payload).strip():
+        return json_err("网页录制任务需要录制名称")
     if kind == "flow":
         try:
             int(payload)
@@ -1226,6 +1235,98 @@ async def api_tool_delete(request: web.Request):
     conn.close()
     return json_ok({"tools": _tools_list(user["id"])}) if cur.rowcount else json_err("工具不存在", 404)
 
+# ---------------------------------------------------------------- 网页录制库（监控页录制的步骤序列）
+
+def _load_record(user_id, device_id, name):
+    conn = db()
+    row = conn.execute("SELECT data FROM user_data WHERE user_id=? AND kind='record' AND scope=? AND name=?",
+                       (user_id, device_id, name)).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["data"])
+    except Exception:
+        return None
+
+def _records_list(user_id, device_id):
+    conn = db()
+    rows = conn.execute("SELECT name, data, updated_at FROM user_data WHERE user_id=? AND kind='record' AND scope=?"
+                        " ORDER BY updated_at DESC", (user_id, device_id)).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        try:
+            doc = json.loads(r["data"])
+        except Exception:
+            continue
+        out.append({"name": r["name"], "screen": doc.get("screen"),
+                    "stepsCount": len(doc.get("steps") or []), "updatedAt": r["updated_at"]})
+    return out
+
+async def api_records(request: web.Request):
+    user = require_user(request)
+    device_id = request.query.get("device", "").strip()
+    name = request.query.get("name", "").strip()
+    if name:
+        doc = _load_record(user["id"], device_id, name)
+        if doc is None:
+            return json_err("录制不存在", 404)
+        return json_ok({"name": name, "screen": doc.get("screen"), "steps": doc.get("steps") or []})
+    return json_ok({"records": _records_list(user["id"], device_id)})
+
+async def api_record_save(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    name = str(body.get("name", "")).strip()
+    device_id = str(body.get("device", "")).strip()
+    doc = body.get("doc")
+    if not name or not device_id:
+        return json_err("需要录制名称与设备标识")
+    if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list) or not doc["steps"]:
+        return json_err("录制内容必须包含非空 steps 数组")
+    conn = db()
+    conn.execute("INSERT INTO user_data(user_id, kind, scope, name, data, updated_at) VALUES(?,?,?,?,?,?)"
+                 " ON CONFLICT(user_id, kind, scope, name) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                 (user["id"], "record", device_id, name, json.dumps(doc, ensure_ascii=False), time.time()))
+    conn.commit()
+    conn.close()
+    return json_ok({"records": _records_list(user["id"], device_id)}, message="录制已保存")
+
+async def api_record_delete(request: web.Request):
+    user = require_user(request)
+    device_id = str(request.match_info["device"])
+    name = str(request.match_info["name"])
+    conn = db()
+    cur = conn.execute("DELETE FROM user_data WHERE user_id=? AND kind='record' AND scope=? AND name=?",
+                       (user["id"], device_id, name))
+    conn.commit()
+    conn.close()
+    return json_ok({"records": _records_list(user["id"], device_id)}) if cur.rowcount else json_err("录制不存在", 404)
+
+async def api_record_run(request: web.Request):
+    """立即回放一条网页录制：把保存的步骤原样交给手机 actions 工具执行。"""
+    user = require_user(request)
+    body = await request.json()
+    dev = _owned_device(user, int(body.get("deviceId", 0)))
+    name = str(body.get("name", "")).strip()
+    loops = max(1, min(50, int(body.get("loops") or 1)))
+    doc = _load_record(user["id"], dev["device_id"], name)
+    if doc is None:
+        return json_err("录制不存在", 404)
+    steps = doc.get("steps") or []
+    if not steps:
+        return json_err("录制没有任何步骤")
+    actions = (steps * loops) if loops > 1 else steps
+    try:
+        content = await mcp_call(request.app["client"], dev["device_id"], dev["mcp_token"],
+                                 "actions", {"actions": actions}, timeout=150)
+        detail = content_text(content)[:1500]
+    except Exception as e:
+        return json_ok({"success": False, "log": [f"执行失败：{e}"]})
+    log_op(user["id"], dev["device_id"], f"record:{name}", detail, ok=True)
+    return json_ok({"success": True, "log": [detail]})
+
 # ---------------------------------------------------------------- 页面
 
 async def index_page(request: web.Request):
@@ -1266,6 +1367,10 @@ def build_app() -> web.Application:
     # 取点工具
     app.router.add_get("/api/points", api_points_get)
     app.router.add_post("/api/points/save", api_points_save)
+    app.router.add_get("/api/records", api_records)
+    app.router.add_post("/api/records/save", api_record_save)
+    app.router.add_delete("/api/records/{device}/{name}", api_record_delete)
+    app.router.add_post("/api/records/run", api_record_run)
     # 流程画布
     app.router.add_get("/api/flows", api_flows)
     app.router.add_post("/api/flows", api_flow_save)

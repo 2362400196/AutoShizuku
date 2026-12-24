@@ -268,10 +268,27 @@ async function renderDevices(view) {
 const MON = { mode: "idle", device: null, ws: null, decoder: null, frames: 0,
   vmeta: null, timer: null, stats: null, busy: false, probe: 0, lastSig: "", fps: 30 };
 
+// 网页录制：录制开启时，监控画面上的每次点击/滑动/长按/按键都记为步骤（移植自 clashofclans 监控录制）
+const REC = { on: false, steps: [], startAt: 0, lastAt: 0, screen: null, dev: null };
+
+/** 记录一步（间隔 >= 600ms 自动插入 wait，单段最长 5s 防回放傻等） */
+function recStep(step) {
+  if (!REC.on) return;
+  const now = Date.now();
+  if (REC.lastAt && now - REC.lastAt >= 600) {
+    REC.steps.push({ type: "wait", ms: Math.min(now - REC.lastAt, 5000) });
+  }
+  REC.lastAt = now;
+  REC.steps.push(step);
+  const btn = $("#btn-rec");
+  if (btn) btn.textContent = `■ 录制中（${REC.steps.length} 步）`;
+}
+
 function stopMonitor() {
   clearInterval(MON.timer); MON.timer = null;
   clearInterval(MON.stats); MON.stats = null;
   MON.busy = false;
+  if (REC.on) stopRecording(false);
   if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
   if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
   const v = $("#mirror-video");
@@ -291,6 +308,7 @@ function stopMonitor() {
 async function renderWorkbench(view) {
   let devices = [];
   try { devices = (await api("/api/devices")).devices; } catch (e) { /* ignore */ }
+  window.__wbDevices = devices;
   const online = devices.filter(d => d.online);
   view.innerHTML = `
     <div class="wb-tabs">
@@ -306,6 +324,8 @@ async function renderWorkbench(view) {
       </div>
       <div class="wb-actions">
         <button class="btn orange" id="btn-mon">▶ 开始监控</button>
+        <button class="btn" id="btn-rec">● 开始录制</button>
+        <button class="btn" id="btn-rec-lib">录像库</button>
         <button class="btn" id="btn-shot">截一帧</button>
       </div>
     </div>
@@ -372,6 +392,22 @@ async function renderWorkbench(view) {
     if (MON.mode === "video") { toast("实时流已开启，画面即为实时帧"); return; }
     await grabFrame(devId, true);
   };
+  $("#btn-rec").onclick = () => {
+    const devId = $("#w-dev").value;
+    if (!REC.on) {
+      if (!devId) { toast("请先绑定设备", true); return; }
+      if (MON.mode === "idle") { toast("请先开始监控：录制记录的是监控画面上的操作", true); return; }
+      REC.on = true; REC.steps = []; REC.startAt = Date.now(); REC.lastAt = 0;
+      REC.dev = devId;
+      REC.screen = MON.vmeta ? MON.vmeta.screen : null;
+      $("#btn-rec").textContent = "■ 录制中（0 步）";
+      $("#btn-rec").classList.add("orange");
+      toast("开始录制：画面上的每次点击/滑动/长按/按键都会被记录");
+    } else {
+      stopRecording(true);
+    }
+  };
+  $("#btn-rec-lib").onclick = () => openRecPanel();
   $$("#side-keys .key-btn").forEach(b => b.onclick = () => sendKey($("#w-dev").value, b.dataset.key));
 
   const img = $("#mirror-img");
@@ -447,9 +483,15 @@ async function renderWorkbench(view) {
     try {
       if (dist < 15 && pressMs < 600) {
         await control(devId, "tap", { x: p1.x, y: p1.y });
+        recStep({ type: "tap", x: p1.x, y: p1.y });
         toast(`已点击 (${p1.x}, ${p1.y})`);
+      } else if (dist < 15) {
+        await control(devId, "long_press", { x: p1.x, y: p1.y, duration: pressMs });
+        recStep({ type: "long_press", x: p1.x, y: p1.y, duration: pressMs });
+        toast(`已长按 (${p1.x}, ${p1.y}) ${pressMs}ms`);
       } else if (dist >= 15) {
         await control(devId, "swipe", { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: 400 });
+        recStep({ type: "swipe", x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, duration: 400 });
         toast(`已滑动 (${p1.x},${p1.y}) → (${p2.x},${p2.y})`);
       }
     } catch (err) { toast(err.message, true); }
@@ -963,8 +1005,108 @@ async function sendKey(devRowId, key) {
   if (!devRowId) { toast("请先绑定设备", true); return; }
   try {
     await control(devRowId, "key", { key });
+    recStep({ type: "key", key });
     toast(`已发送 ${key}`);
   } catch (e) { toast(e.message, true); }
+}
+
+// ---------------------------------------------------------------- 网页录制面板
+
+function recStepText(s) {
+  if (s.type === "wait") return `等待 ${s.ms}ms`;
+  if (s.type === "key") return `按键 ${s.key}`;
+  if (s.type === "long_press") return `长按 (${s.x}, ${s.y}) · ${s.duration}ms`;
+  if (s.type === "swipe") return `滑动 (${s.x1},${s.y1}) → (${s.x2},${s.y2}) · ${s.duration}ms`;
+  return `点击 (${s.x}, ${s.y})`;
+}
+
+/** 停止录制并（可选）打开录制面板 */
+function stopRecording(openPanel) {
+  if (!REC.on) return;
+  REC.on = false;
+  const btn = $("#btn-rec");
+  if (btn) { btn.textContent = "● 开始录制"; btn.classList.remove("orange"); }
+  toast(`录制结束，共 ${REC.steps.length} 步${REC.steps.length ? "，可保存" : ""}`);
+  if (openPanel && REC.steps.length) openRecPanel();
+}
+
+/** 录制面板：当前步骤列表（可删）+ 保存 + 已保存录制（运行/删除） */
+function openRecPanel(devRowId) {
+  const rowId = devRowId || REC.dev || $("#w-dev")?.value;
+  const dev = (window.__wbDevices || []).find(d => String(d.id) === String(rowId));
+  const devStr = dev ? dev.deviceId : "";
+  const listHtml = () => REC.steps.length ? REC.steps.map((s, i) => `
+    <div class="tpl-item"><div class="tpl-info"><span class="tpl-name">${i + 1}. ${recStepText(s)}</span></div>
+      <div class="tpl-actions"><button class="btn tiny danger" data-recdel="${i}">删除</button></div></div>`).join("")
+    : `<div class="empty-tip">还没有步骤：点「开始录制」后在监控画面上操作</div>`;
+  const savedHtml = recs => recs.length ? recs.map(r => `
+    <div class="tpl-item" data-rname="${esc(r.name)}">
+      <div class="tpl-info"><span class="tpl-name">${esc(r.name)}</span>
+        <span class="tpl-meta">${r.stepsCount} 步</span></div>
+      <div class="tpl-actions">
+        <button class="btn tiny orange" data-recrun="${esc(r.name)}">运行</button>
+        <button class="btn tiny danger" data-recdel="${esc(r.name)}">删除</button>
+      </div></div>`).join("")
+    : `<div class="empty-tip">这台设备还没有保存的录制。保存后的录制可以在「流程编排」画布里插入编辑。</div>`;
+  showModal("屏幕录制", `
+    <div style="margin-bottom:8px"><b>本次录制</b><span class="tpl-meta" style="margin-left:8px">${REC.on ? "录制中" : `${REC.steps.length} 步`}</span></div>
+    <div class="tpl-list" id="rec-cur">${listHtml()}</div>
+    <div style="display:flex;gap:8px;margin:10px 0 4px">
+      <button class="btn tiny" id="rec-clear" ${REC.steps.length ? "" : "disabled"}>清空</button>
+      <button class="btn tiny" id="rec-save" ${REC.steps.length ? "" : "disabled"}>保存录制</button>
+      ${REC.on ? `<button class="btn tiny orange" id="rec-stop">停止录制</button>` : ""}
+    </div>
+    <div style="margin:14px 0 8px"><b>已保存录制</b>${devStr ? "" : `<span class="tpl-meta" style="margin-left:8px">（未识别设备）</span>`}</div>
+    <div class="tpl-list" id="rec-saved"><div class="empty-tip">加载中…</div></div>
+    <div class="tpl-tip">录制保存的是屏幕物理坐标，回放/定时任务请在同一台设备上执行；插入流程画布后会自动换算成归一化坐标。</div>`);
+
+  const renderSaved = async () => {
+    if (!devStr) { $("#rec-saved").innerHTML = `<div class="empty-tip">未识别设备</div>`; return; }
+    try {
+      const r = await api(`/api/records?device=${encodeURIComponent(devStr)}`);
+      $("#rec-saved").innerHTML = savedHtml(r.records || []);
+    } catch (e) { $("#rec-saved").innerHTML = `<div class="empty-tip">${esc(e.message)}</div>`; }
+    $$("#rec-saved [data-recrun]").forEach(b => b.onclick = async () => {
+      try {
+        const r = await api("/api/records/run", { method: "POST", body: { deviceId: +rowId, name: b.dataset.recrun } });
+        toast(r.success ? `「${b.dataset.recrun}」执行完成` : `执行失败：${(r.log || [""])[0]}`, !r.success);
+      } catch (e) { toast(e.message, true); }
+    });
+    $$("#rec-saved [data-recdel]").forEach(b => b.onclick = async () => {
+      if (!confirm(`删除录制「${b.dataset.recdel}」？`)) return;
+      await api(`/api/records/${encodeURIComponent(devStr)}/${encodeURIComponent(b.dataset.recdel)}`, { method: "DELETE" });
+      toast("已删除"); renderSaved();
+    });
+  };
+  renderSaved();
+
+  $$("#rec-cur [data-recdel]").forEach(b => b.onclick = () => {
+    REC.steps.splice(+b.dataset.recdel, 1);
+    b.closest(".tpl-item").remove();
+    const btn = $("#btn-rec"); if (btn) btn.textContent = REC.on ? `■ 录制中（${REC.steps.length} 步）` : "● 开始录制";
+  });
+  $("#rec-clear").onclick = () => {
+    REC.steps = []; REC.lastAt = 0;
+    $("#rec-cur").innerHTML = listHtml();
+    $$("#rec-cur [data-recdel]").forEach(b => b.onclick = () => {
+      REC.steps.splice(+b.dataset.recdel, 1); b.closest(".tpl-item").remove();
+    });
+    const btn = $("#btn-rec"); if (btn) btn.textContent = REC.on ? "■ 录制中（0 步）" : "● 开始录制";
+  };
+  $("#rec-save").onclick = async () => {
+    const name = prompt("给这个录制起个名字：", `录制${new Date().getMonth() + 1}${new Date().getDate()}-${REC.steps.length}步`);
+    if (!name || !name.trim()) return;
+    if (!devStr) { toast("未识别设备，无法保存", true); return; }
+    try {
+      await api("/api/records/save", { method: "POST", body: {
+        device: devStr, name: name.trim(),
+        doc: { screen: REC.screen, steps: REC.steps } } });
+      toast("录制已保存：可在流程编排画布「工具库」里插入");
+      renderSaved();
+    } catch (e) { toast(e.message, true); }
+  };
+  const stopBtn = $("#rec-stop");
+  if (stopBtn) stopBtn.onclick = () => { stopRecording(false); closeModal(); };
 }
 
 // ---------------------------------------------------------------- 定时任务
@@ -980,6 +1122,7 @@ async function renderTasks(view) {
         <div class="field"><label>任务类型</label>
           <select id="t-kind">
             <option value="recording">录制回放（执行手机上已保存的录制）</option>
+            <option value="record">网页录制（执行工作台「屏幕录制」里保存的录制）</option>
             <option value="actions">动作序列（JSON 步骤）</option>
             <option value="flow">流程画布（执行平台「流程编排」里保存的流程）</option>
           </select></div>
@@ -1002,10 +1145,13 @@ async function renderTasks(view) {
     const k = $("#t-kind").value;
     $("#t-payload-label").textContent = k === "recording"
       ? "录制名称（手机「录制回放」里保存的名字）"
-      : k === "flow"
-        ? "流程 ID（流程编排页保存流程后，左侧列表链接 #/flows 可见，创建流程时响应里也有）"
-        : "动作序列 JSON（例如 [{\"type\":\"key\",\"key\":\"back\"}]）";
+      : k === "record"
+        ? "网页录制名称（工作台「屏幕录制」里保存的名字）"
+        : k === "flow"
+          ? "流程 ID（流程编排页保存流程后，左侧列表链接 #/flows 可见，创建流程时响应里也有）"
+          : "动作序列 JSON（例如 [{\"type\":\"key\",\"key\":\"back\"}]）";
     $("#t-payload").placeholder = k === "recording" ? "例如 1111"
+      : k === "record" ? "例如 录制1224-6步"
       : k === "flow" ? "例如 1（流程编排页创建的流程 ID）"
       : '[{"type":"tap","x":540,"y":1200},{"type":"wait","ms":1000}]';
   };
@@ -1035,7 +1181,7 @@ async function renderTasks(view) {
         return `<tr>
           <td><b>${esc(t.name)}</b></td>
           <td>${esc(t.deviceName || t.deviceId)}</td>
-          <td>${t.kind === "recording" ? "录制回放" : t.kind === "flow" ? "流程画布" : "动作序列"}</td>
+          <td>${t.kind === "recording" ? "录制回放" : t.kind === "record" ? "网页录制" : t.kind === "flow" ? "流程画布" : "动作序列"}</td>
           <td>${sch}</td>
           <td>${fmtTs(t.lastRun)}<br><span style="color:var(--muted);font-size:11px">下次 ${fmtTs(t.nextRun)}</span></td>
           <td><label class="switch"><input type="checkbox" data-en="${t.id}" ${t.enabled ? "checked" : ""}><span class="track"></span></label></td>
