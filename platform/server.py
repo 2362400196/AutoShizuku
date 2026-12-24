@@ -568,7 +568,8 @@ async def api_device_video(request: web.Request):
         ws_r = await session.ws_connect(
             f"{RELAY_URL}/stream/{dev['device_id']}?key={RELAY_TOKEN}",
             heartbeat=20.0, max_msg_size=16 * 1024 * 1024,
-            timeout=ClientTimeout(total=15, sock_connect=10))
+            # total 超时会限制整个 WS 会话寿命（15 秒后必断），只留连接建立超时
+            timeout=ClientTimeout(total=None, sock_connect=10, sock_read=None))
     except Exception as e:
         try:
             await ws_b.send_json({"type": "error", "message": f"中继连接失败：{e}"})
@@ -815,6 +816,16 @@ def build_app() -> web.Application:
     app.router.add_get("/health", health)
     app.router.add_static("/static/", STATIC_DIR)
     app.router.add_get("/", index_page)
+
+    @web.middleware
+    async def no_cache_static(request, handler):
+        """静态资源禁缓存：前端迭代频繁，浏览器缓存会造成旧 JS 继续执行的假故障。"""
+        resp = await handler(request)
+        if request.path.startswith("/static/") or request.path == "/":
+            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        return resp
+
+    app.middlewares.append(no_cache_static)
 
     async def on_start(app):
         app["client"] = ClientSession()

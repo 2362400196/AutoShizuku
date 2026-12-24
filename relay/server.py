@@ -296,6 +296,12 @@ async def device_stream_ws(request: web.Request) -> web.WebSocketResponse:
     meta = device_meta.get(device_id) or {}
     q = asyncio.Queue(maxsize=512)
     viewers.setdefault(device_id, set()).add(q)
+
+    async def _drain_incoming():
+        async for _msg in ws:
+            pass
+
+    reader = asyncio.ensure_future(_drain_incoming())
     try:
         vm = meta.get("vmeta")
         if vm:
@@ -319,6 +325,7 @@ async def device_stream_ws(request: web.Request) -> web.WebSocketResponse:
     except (asyncio.CancelledError, ConnectionResetError, RuntimeError):
         pass
     finally:
+        reader.cancel()
         qs = viewers.get(device_id)
         if qs is not None:
             qs.discard(q)

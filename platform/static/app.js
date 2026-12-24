@@ -487,6 +487,7 @@ async function renderWorkbench(view) {
     catch (e) { degrade(devId, "实时流连接失败"); return; }
     ws.binaryType = "arraybuffer";
     MON.ws = ws;
+    ws.onopen = () => vlog("ws open");
     $("#s-state").textContent = "H.264 连接中";
     $("#s-latency").textContent = "流式";
     let decoder = null;
@@ -580,9 +581,11 @@ async function renderWorkbench(view) {
       }
     };
     ws.onerror = () => {
+      vlog("ws error");
       if (MON.device === devId && MON.mode === "video") degrade(devId, "实时流连接失败");
     };
-    ws.onclose = () => {
+    ws.onclose = ev => {
+      vlog("ws close code=" + ev.code + " clean=" + ev.wasClean);
       if (MON.device === devId && MON.mode === "video") {
         degrade(devId, "实时流已断开（手机端未开启或离线），5 秒内自动重试");
       }
@@ -595,7 +598,15 @@ async function renderWorkbench(view) {
     ctx2d.drawImage(frame, (m.frame[0] - m.content[0]) / 2, (m.frame[1] - m.content[1]) / 2,
       m.content[0], m.content[1], 0, 0, canvas.width, canvas.height);
   }
+  // 轻量诊断日志（环形，供远程排查：window.__vlog）
+  window.__vlog = window.__vlog || [];
+  function vlog() {
+    const t = new Date().toTimeString().slice(0, 8);
+    window.__vlog.push(t + " " + Array.prototype.join.call(arguments, " "));
+    if (window.__vlog.length > 80) window.__vlog.shift();
+  }
   function degrade(devId, hint) {
+    vlog("degrade:", hint);
     if (MON.ws) { try { MON.ws.onclose = null; MON.ws.onerror = null; MON.ws.close(); } catch (e) { /* ignore */ } MON.ws = null; }
     if (MON.decoder) { try { MON.decoder.close(); } catch (e) { /* ignore */ } MON.decoder = null; }
     teardownMse();
@@ -838,6 +849,7 @@ async function renderWorkbench(view) {
   async function setupMse(devId, sps, pps) {
     const codec = "avc1." + [sps[1], sps[2], sps[3]]
       .map(b => b.toString(16).padStart(2, "0")).join("");
+    vlog("mse setup", codec);
     if (!window.MediaSource || !MediaSource.isTypeSupported(`video/mp4; codecs="${codec}"`)) {
       throw new Error(`浏览器不支持 ${codec}（MSE）`);
     }
@@ -847,15 +859,25 @@ async function renderWorkbench(view) {
     const ms = new MediaSource();
     MON.mseMs = ms;
     video.src = URL.createObjectURL(ms);
+    vlog("mse src assigned");
     await new Promise((res, rej) => {
-      ms.addEventListener("sourceopen", res, { once: true });
-      setTimeout(() => rej(new Error("MediaSource 打开超时")), 5000);
+      ms.addEventListener("sourceopen", () => { vlog("mse sourceopen"); res(); }, { once: true });
+      setTimeout(() => { vlog("mse sourceopen TIMEOUT"); rej(new Error("MediaSource 打开超时")); }, 5000);
     });
     const sb = ms.addSourceBuffer(`video/mp4; codecs="${codec}"`);
     sb.mode = "segments";
     MON.mseSb = sb;
-    sb.onerror = () => { if (MON.device === devId && MON.mode === "video") degrade(devId, "MSE 解码错误"); };
-    await mseAppend(MON.remux.init);
+    MON.mseQ = [];
+    sb.onerror = () => {
+      vlog("sb error");
+      if (MON.device === devId && MON.mode === "video") degrade(devId, "MSE 解码错误");
+    };
+    video.onerror = () => {
+      const c = video.error ? video.error.code : -1;
+      vlog("video error code=" + c);
+      if (MON.device === devId && MON.mode === "video") degrade(devId, "MSE 视频错误 code=" + c);
+    };
+    await mseAppendNow(MON.remux.init);
     MON.mseReady = true;
     video.style.display = "block";
     img.style.display = "none";
@@ -863,6 +885,14 @@ async function renderWorkbench(view) {
     video.play().catch(() => {});
     const pend = MON.msePend; MON.msePend = [];
     pend.forEach(f => mseFrame(f.avcc, f.pts, f.key));
+    msePump();
+  }
+  function mseAppendNow(data) {
+    return new Promise(res => {
+      const sb = MON.mseSb;
+      try { sb.appendBuffer(data); } catch (e) { vlog("init append fail " + e.message); res(); return; }
+      sb.addEventListener("updateend", res, { once: true });
+    });
   }
   function mseFrame(avcc, pts, isKey) {
     if (!MON.mseReady) {
@@ -870,15 +900,26 @@ async function renderWorkbench(view) {
       if (MON.msePend.length < 300) MON.msePend.push({ avcc, pts, key: isKey });
       return;
     }
-    mseAppend(MON.remux.segment(avcc, pts, isKey));
-  }
-  function mseAppend(data) {
-    const sb = MON.mseSb;
-    if (!sb || sb.error) return;
-    try { sb.appendBuffer(data); } catch (e) { return; }
+    const q = MON.mseQ;
+    if (q.length > 120) {
+      if (!isKey) return;               // 拥塞丢非关键帧，等下个关键帧重同步
+      q.length = 0;                     // 关键帧到来，清队重同步
+    }
+    MON.mseQ = [];
+    q.push(MON.remux.segment(avcc, pts, isKey));
     MON.frames++;
-    if (!sb.updating) catchUp();
-    else sb.addEventListener("updateend", catchUp, { once: true });
+    msePump();
+  }
+  function msePump() {
+    const sb = MON.mseSb;
+    if (!sb || sb.updating || sb.error) return;
+    const q = MON.mseQ;
+    while (!sb.updating && q.length) {
+      try { sb.appendBuffer(q.shift()); }
+      catch (e) { vlog("append fail " + e.message); q.length = 0; return; }
+    }
+    if (sb.updating) sb.addEventListener("updateend", msePump, { once: true });
+    catchUp();
   }
   // 追实时边缘：缓冲过多则清旧，播放落后则跳到最新
   function catchUp() {
