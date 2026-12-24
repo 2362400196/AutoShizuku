@@ -946,9 +946,11 @@ async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
         return False, f"大模型响应格式异常：{str(data)[:200]}"
     return True, answer
 
-async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None) -> tuple:
+async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None,
+                         _depth: int = 0) -> tuple:
     """执行 v2 流程画布：从「开始」节点沿边走，判断节点走 是/否 出口。
-    llm_cfg 为当前用户的网页端大模型配置。返回 (ok, log_list)。"""
+    llm_cfg 为当前用户的网页端大模型配置。返回 (ok, log_list)。
+    _depth 为子流程嵌套深度（flow 节点递归调用时 +1，最深 3 层）。"""
     nodes = {str(n.get("id")): n for n in (flow.get("nodes") or []) if n.get("id")}
     loops = max(1, min(999, int(flow.get("loops") or 1)))
     start_id = next((nid for nid, n in nodes.items() if n.get("type") == "start"), None)
@@ -1032,9 +1034,35 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             return ("next", "loop")
         if t == "tap":
             x, y = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
+            jit = max(0, min(200, int(n.get("jitter") or 0)))
+            if jit:
+                import random as _rnd
+                x = max(0, min(W - 1, x + _rnd.randint(-jit, jit)))
+                y = max(0, min(H - 1, y + _rnd.randint(-jit, jit)))
+            times = max(1, min(50, int(n.get("times") or 1)))
+            itv = max(50, min(60000, int(n.get("intervalMs") or 300))) / 1000
             await mcp_call(session, dev["device_id"], dev["mcp_token"], "tap",
                            {"x": x, "y": y}, timeout=30)
-            log.append(f"点击 ({x}, {y})")
+            if times > 1:
+                for _i in range(1, times):
+                    await asyncio.sleep(itv)
+                    await mcp_call(session, dev["device_id"], dev["mcp_token"], "tap",
+                                   {"x": x, "y": y}, timeout=30)
+            log.append(f"点击 ({x}, {y})"
+                       + (f" × {times} 次（间隔 {int(itv * 1000)}ms）" if times > 1 else "")
+                       + (f"（随机偏移 ±{jit}px）" if jit else ""))
+            return ("next", "out")
+        if t == "long_press":
+            x, y = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
+            dur = max(100, min(60000, int(n.get("duration") or 800)))
+            jit = max(0, min(200, int(n.get("jitter") or 0)))
+            if jit:
+                import random as _rnd
+                x = max(0, min(W - 1, x + _rnd.randint(-jit, jit)))
+                y = max(0, min(H - 1, y + _rnd.randint(-jit, jit)))
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "long_press",
+                           {"x": x, "y": y, "duration": dur}, timeout=30)
+            log.append(f"长按 ({x}, {y}) {dur}ms" + (f"（随机偏移 ±{jit}px）" if jit else ""))
             return ("next", "out")
         if t == "swipe":
             x1, y1 = _resolve_pt(n, ("x", "y"), ("point", "area"), W, H, points_map, log, areas_map)
@@ -1047,9 +1075,20 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         if t == "delay":
             _ms = n.get("ms")
             ms = max(0, min(600000, int(_ms if _ms is not None else 1000)))
+            _ms2 = n.get("ms2")
+            ms2 = max(0, min(600000, int(_ms2))) if _ms2 is not None else 0
+            if ms2 > ms:
+                import random as _rnd
+                ms = _rnd.randint(ms, ms2)
+                log.append(f"延时 {n.get('ms')}~{ms2}ms 随机 → 实际 {ms}ms")
+            else:
+                ms2 = 0
+                if ms:
+                    await asyncio.sleep(ms / 1000)
+                log.append(f"延时 {ms}ms")
+                ms = 0
             if ms:
                 await asyncio.sleep(ms / 1000)
-            log.append(f"延时 {ms}ms")
             return ("next", "out")
         if t == "key":
             key = str(n.get("key") or "back")
@@ -1067,6 +1106,49 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             args["screenshot"] = False
             await mcp_call(session, dev["device_id"], dev["mcp_token"], "open_app", args, timeout=60)
             log.append(f"打开应用 {args.get('app') or args.get('package')}")
+            return ("next", "out")
+        if t == "input_text":
+            text = str(n.get("text") or "")
+            if not text:
+                return ("error", "文字输入节点未填写内容")
+            submit = bool(n.get("submit"))
+            await mcp_call(session, dev["device_id"], dev["mcp_token"], "text_input",
+                           {"text": text, "submit": submit}, timeout=30)
+            log.append(f"输入文字「{text[:20]}」" + ("并回车" if submit else ""))
+            return ("next", "out")
+        if t == "screenshot":
+            shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
+                                         quality=90, max_width=1080)
+            sdir = os.path.join(DATA_DIR, "screenshots", str(dev.get("user_id")), str(dev.get("device_id")))
+            os.makedirs(sdir, exist_ok=True)
+            fname = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg"
+            fpath = os.path.join(sdir, fname)
+            with open(fpath, "wb") as f:
+                f.write(shot["bytes"])
+            log.append(f"截图已保存 {fpath}（{len(shot['bytes']) // 1024}KB）")
+            return ("next", "out")
+        if t == "flow":
+            if _depth >= 3:
+                return ("error", "子流程嵌套超过 3 层，已中止")
+            fname = str(n.get("flowName") or "").strip()
+            if not fname:
+                return ("error", "子流程节点未选择流程")
+            c2 = db()
+            row2 = c2.execute("SELECT flow FROM flows WHERE user_id=? AND name=?",
+                              (dev["user_id"], fname)).fetchone()
+            c2.close()
+            if row2 is None:
+                return ("error", f"子流程「{fname}」不存在（当前账号的流程库）")
+            try:
+                sub = json.loads(row2["flow"])
+            except Exception as e:
+                return ("error", f"子流程「{fname}」数据损坏：{e}")
+            log.append(f"—— 进入子流程「{fname}」——")
+            ok2, sublog = await run_flow_graph(session, dev, sub, llm_cfg=llm_cfg, _depth=_depth + 1)
+            log.extend(sublog)
+            if not ok2:
+                return ("error", f"子流程「{fname}」执行失败")
+            log.append(f"—— 子流程「{fname}」执行完成 ——")
             return ("next", "out")
         if t == "ai":
             prompt = str(n.get("prompt") or "").strip()

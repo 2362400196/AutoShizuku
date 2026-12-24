@@ -6,8 +6,12 @@
 const TYPE_META = {
   start:      { label: "开始",       color: "#8a8f98" },
   tap:        { label: "点击",       color: "#c9571f" },
+  long_press: { label: "长按",       color: "#a8452c" },
   swipe:      { label: "滑动",       color: "#e0912f" },
   delay:      { label: "延时",       color: "#8a8f98" },
+  input_text: { label: "文字输入",   color: "#5f8f6a" },
+  screenshot: { label: "截图存档",   color: "#7a9e5f" },
+  flow:       { label: "子流程",     color: "#2f7fbf" },
   text:       { label: "文字识别",   color: "#d9534f" },
   ai:         { label: "AI图片理解", color: "#13a8a8" },
   ai_region:  { label: "大模型理解", color: "#4a90d9" },
@@ -41,16 +45,27 @@ function isDecision(t) { return DECISION_TYPES.includes(t); }
 function nodeSummary(d) {
   if (!d) return "";
   if (d.nodeType === "tap") {
-    if (d.point) return `点击·点位「${d.point}」`;
-    if (d.area) return `点击·区域「${d.area}」中心`;
-    return `点击 (${f2(d.x)}, ${f2(d.y)})`;
+    const pos = d.point ? `点位「${d.point}」` : d.area ? `区域「${d.area}」中心` : `(${f2(d.x)}, ${f2(d.y)})`;
+    const rep = +d.times > 1 ? ` × ${d.times} 次` : "";
+    const jit = +d.jitter > 0 ? ` ±${d.jitter}px` : "";
+    return `点击·${pos}${rep}${jit}`;
+  }
+  if (d.nodeType === "long_press") {
+    const pos = d.point ? `点位「${d.point}」` : d.area ? `区域「${d.area}」中心` : `(${f2(d.x)}, ${f2(d.y)})`;
+    return `长按·${pos} · ${d.duration || 800}ms`;
   }
   if (d.nodeType === "swipe") {
     const s = d.point ? `「${d.point}」` : d.area ? `区域「${d.area}」` : `(${f2(d.x)},${f2(d.y)})`;
     const e = d.endPoint ? `「${d.endPoint}」` : d.endArea ? `区域「${d.endArea}」` : `(${f2(d.endX)},${f2(d.endY)})`;
     return `滑动 ${s} → ${e} · ${d.duration || 400}ms`;
   }
-  if (d.nodeType === "delay") return `延时 ${d.ms || 0}ms`;
+  if (d.nodeType === "delay") {
+    const ms = d.ms || 0, ms2 = d.ms2 || 0;
+    return ms2 > ms ? `延时 ${ms}~${ms2}ms 随机` : `延时 ${ms}ms`;
+  }
+  if (d.nodeType === "input_text") return `输入「${(d.text || "").slice(0, 14) || "（未填）"}」${d.submit ? "并回车" : ""}`;
+  if (d.nodeType === "screenshot") return "截图存档（保存到服务器）";
+  if (d.nodeType === "flow") return `子流程「${d.flowName || "未选择"}」`;
   if (d.nodeType === "key") return `按键 ${KEY_LABELS[d.key] || d.key || ""}`;
   if (d.nodeType === "open_app") return `打开 ${d.app || "（未填）"}`;
   if (d.nodeType === "text") return `等文字「${d.keyword || ""}」出现 · 最多 ${d.retryTimes || 15} 次`;
@@ -68,9 +83,13 @@ function nodeSummary(d) {
 }
 
 function defaultParams(type) {
-  if (type === "tap") return { x: 0.5, y: 0.5, point: "", area: "" };
+  if (type === "tap") return { x: 0.5, y: 0.5, point: "", area: "", times: 1, intervalMs: 300, jitter: 0 };
+  if (type === "long_press") return { x: 0.5, y: 0.5, point: "", area: "", duration: 800, jitter: 0 };
   if (type === "swipe") return { x: 0.5, y: 0.6, endX: 0.5, endY: 0.25, duration: 400, point: "", area: "", endPoint: "", endArea: "" };
-  if (type === "delay") return { ms: 1000 };
+  if (type === "delay") return { ms: 1000, ms2: 0 };
+  if (type === "input_text") return { text: "", submit: false };
+  if (type === "screenshot") return {};
+  if (type === "flow") return { flowName: "" };
   if (type === "key") return { key: "back" };
   if (type === "open_app") return { app: "" };
   if (type === "text") return { keyword: "", retryTimes: 15, intervalMs: 2000 };
@@ -554,7 +573,7 @@ function renderFlowListActive() {
 }
 
 // ---- 工具条 ----
-const ADD_MENU = ["start", "tap", "swipe", "delay", "text", "ai", "ai_region", "loop", "key", "open_app"];
+const ADD_MENU = ["start", "tap", "long_press", "swipe", "delay", "input_text", "screenshot", "flow", "text", "ai", "ai_region", "loop", "key", "open_app"];
 
 function renderToolbar() {
   const tb = $("#fl-toolbar");
@@ -617,6 +636,8 @@ function validateFlow() {
     if (n.nodeType === "ai_region" && !String(n.prompt || "").trim()) return `节点「${label}」未填写提示词`;
     if (n.nodeType === "loop" && (!(+n.times > 0))) return `节点「${label}」循环次数无效`;
     if (n.nodeType === "open_app" && !String(n.app || "").trim()) return `节点「${label}」未填写应用名`;
+    if (n.nodeType === "input_text" && !String(n.text || "").trim()) return `节点「${label}」未填写要输入的文字`;
+    if (n.nodeType === "flow" && !String(n.flowName || "").trim()) return `节点「${label}」未选择要调用的流程`;
   }
   return null;
 }
@@ -1088,8 +1109,11 @@ function insertRecording(doc, name) {
   for (const s of steps) {
     if (s.type === "wait") {
       if ((s.ms || 0) >= 200) push("delay", { ms: Math.min(s.ms, 60000) });
-    } else if (s.type === "tap" || s.type === "long_press") {
-      push("tap", { x: nx(s.x), y: ny(s.y), point: "", area: "", ...(s.type === "long_press" ? {} : {}) });
+    } else if (s.type === "tap") {
+      push("tap", { x: nx(s.x), y: ny(s.y), point: "", area: "", times: 1, intervalMs: 300, jitter: 0 });
+    } else if (s.type === "long_press") {
+      push("long_press", { x: nx(s.x), y: ny(s.y), point: "", area: "",
+        duration: Math.min(Math.max(s.duration || 800, 100), 60000), jitter: 0 });
     } else if (s.type === "swipe") {
       push("swipe", { x: nx(s.x1), y: ny(s.y1), endX: nx(s.x2), endY: ny(s.y2),
         duration: Math.min(Math.max(s.duration || 400, 50), 10000), point: "", area: "", endPoint: "", endArea: "" });
@@ -1323,6 +1347,25 @@ function nodeFieldsHtml(n) {
     <div class="field-row">
       <div class="field"><label>x（0~1）</label><input id="ne-f-x" type="number" step="0.01" min="0" max="1" value="${n.x ?? 0.5}"></div>
       <div class="field"><label>y（0~1）</label><input id="ne-f-y" type="number" step="0.01" min="0" max="1" value="${n.y ?? 0.5}"></div>
+    </div>
+    <div class="field-row">
+      <div class="field"><label>连击次数</label><input id="ne-f-times" type="number" min="1" max="50" value="${n.times ?? 1}"></div>
+      <div class="field"><label>连击间隔(ms)</label><input id="ne-f-interval" type="number" step="50" min="50" max="60000" value="${n.intervalMs ?? 300}"></div>
+    </div>
+    <div class="field"><label>随机偏移 ±px（0=关，防检测建议 5~20）</label>
+      <input id="ne-f-jitter" type="number" min="0" max="200" value="${n.jitter ?? 0}"></div>`;
+  if (n.nodeType === "long_press") return `
+    <div class="field"><label>点位引用</label>
+      <select id="ne-f-point" data-ne="point">${pointOpts(n.point)}</select></div>
+    <div class="field"><label>区域引用（长按区域中心）</label>
+      <select id="ne-f-area" data-ne="area">${areaOpts(n.area)}</select></div>
+    <div class="field-row">
+      <div class="field"><label>x（0~1）</label><input id="ne-f-x" type="number" step="0.01" min="0" max="1" value="${n.x ?? 0.5}"></div>
+      <div class="field"><label>y（0~1）</label><input id="ne-f-y" type="number" step="0.01" min="0" max="1" value="${n.y ?? 0.5}"></div>
+    </div>
+    <div class="field-row">
+      <div class="field"><label>长按时长(ms)</label><input id="ne-f-duration" type="number" step="100" min="100" max="60000" value="${n.duration ?? 800}"></div>
+      <div class="field"><label>随机偏移 ±px</label><input id="ne-f-jitter" type="number" min="0" max="200" value="${n.jitter ?? 0}"></div>
     </div>`;
   if (n.nodeType === "swipe") return `
     <div class="field"><label>起点·点位引用</label><select id="ne-f-point" data-ne="point">${pointOpts(n.point)}</select></div>
@@ -1337,7 +1380,23 @@ function nodeFieldsHtml(n) {
     </div>
     <div class="field"><label>滑动时长(ms)</label><input id="ne-f-duration" type="number" step="50" min="50" max="10000" value="${n.duration ?? 400}"></div>`;
   if (n.nodeType === "delay") return `
-    <div class="field"><label>延时(ms)</label><input id="ne-f-ms" type="number" step="100" min="0" max="600000" value="${n.ms ?? 1000}"></div>`;
+    <div class="field-row">
+      <div class="field"><label>延时(ms)</label><input id="ne-f-ms" type="number" step="100" min="0" max="600000" value="${n.ms ?? 1000}"></div>
+      <div class="field"><label>随机到(ms，留 0=固定)</label><input id="ne-f-ms2" type="number" step="100" min="0" max="600000" value="${n.ms2 ?? 0}"></div>
+    </div>
+    <div class="field-tip">例：ms=1000、随机到=3000 → 每次执行随机等 1~3 秒（防检测常用）。</div>`;
+  if (n.nodeType === "input_text") return `
+    <div class="field"><label>要输入的文字（支持中文，输入到当前焦点输入框）</label>
+      <textarea id="ne-f-text" rows="2" maxlength="200" placeholder="例：你好">${esc(n.text || "")}</textarea></div>
+    <div class="field"><label><input type="checkbox" id="ne-f-submit" ${n.submit ? "checked" : ""}> 输入后回车（搜索/发送）</label></div>`;
+  if (n.nodeType === "screenshot") return `
+    <div class="field-tip">执行到这里时截一张全屏图（1080 宽 JPEG），保存到服务器 data/screenshots/ 下，执行日志里会写明文件路径。适合留证据、跑完查看结果。</div>`;
+  if (n.nodeType === "flow") return `
+    <div class="field"><label>要调用的流程（当前账号的流程库）</label>
+      <select id="ne-f-flowname">${(FL.list || [{ id: 0, name: n.flowName || "" }])
+        .filter(f => f.id !== FL.curId)
+        .map(f => `<option value="${esc(f.name)}" ${n.flowName === f.name ? "selected" : ""}>${esc(f.name)}</option>`).join("")}</select></div>
+    <div class="field-tip">执行到这里会完整运行选中的流程（含其内部判断/循环），再回到当前画布继续往下。最深嵌套 3 层，保存前记得选。</div>`;
   if (n.nodeType === "key") return `
     <div class="field"><label>按键</label><select id="ne-f-key">${Object.entries(KEY_LABELS).map(([k, v]) =>
       `<option value="${k}" ${n.key === k ? "selected" : ""}>${v}</option>`).join("")}</select></div>`;
@@ -1380,13 +1439,31 @@ function readNodeFields(n) {
   if (n.nodeType === "tap") {
     n.point = g("point")?.value || ""; n.area = g("area")?.value || "";
     n.x = +g("x").value || 0.5; n.y = +g("y").value || 0.5;
+    n.times = Math.max(1, Math.round(+g("times").value || 1));
+    n.intervalMs = Math.max(50, Math.round(+g("interval").value || 300));
+    n.jitter = Math.max(0, Math.round(+g("jitter").value || 0));
+  } else if (n.nodeType === "long_press") {
+    n.point = g("point")?.value || ""; n.area = g("area")?.value || "";
+    n.x = +g("x").value || 0.5; n.y = +g("y").value || 0.5;
+    n.duration = Math.max(100, Math.round(+g("duration").value || 800));
+    n.jitter = Math.max(0, Math.round(+g("jitter").value || 0));
   } else if (n.nodeType === "swipe") {
     n.point = g("point")?.value || "";
     n.x = +g("x").value || 0.5; n.y = +g("y").value || 0.6;
     n.endPoint = g("endpoint")?.value || "";
     n.endX = +g("endx").value || 0.5; n.endY = +g("endy").value || 0.25;
     n.duration = Math.max(50, Math.round(+g("duration").value || 400));
-  } else if (n.nodeType === "delay") n.ms = Math.max(0, Math.round(+g("ms").value || 1000));
+  }   else if (n.nodeType === "delay") {
+    n.ms = Math.max(0, Math.round(+g("ms").value || 1000));
+    n.ms2 = Math.max(0, Math.round(+g("ms2")?.value || 0));
+  }
+  else if (n.nodeType === "input_text") {
+    n.text = g("text").value;
+    n.submit = !!g("submit")?.checked;
+  }
+  else if (n.nodeType === "flow") {
+    n.flowName = g("flowname")?.value || "";
+  }
   else if (n.nodeType === "key") n.key = g("key").value;
   else if (n.nodeType === "open_app") n.app = g("app").value.trim();
   else if (n.nodeType === "text") {
