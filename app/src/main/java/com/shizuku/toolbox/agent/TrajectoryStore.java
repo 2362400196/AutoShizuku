@@ -51,7 +51,7 @@ public final class TrajectoryStore {
     private final SQLiteOpenHelper helper;
 
     private TrajectoryStore(Context appContext) {
-        this.helper = new SQLiteOpenHelper(appContext, DB_NAME, null, 1) {
+        this.helper = new SQLiteOpenHelper(appContext, DB_NAME, null, 2) {
             @Override
             public void onCreate(SQLiteDatabase db) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE + " ("
@@ -63,6 +63,7 @@ public final class TrajectoryStore {
                         + "verify TEXT NOT NULL DEFAULT '{}',"      // 终态校验条件（JSON 条件）
                         + "notes TEXT NOT NULL DEFAULT '',"
                         + "source TEXT NOT NULL DEFAULT 'taught',"  // taught | recorded
+                        + "auto_reset_retry INTEGER NOT NULL DEFAULT 0," // 失败自动强杀冷启动重跑（无副作用技能用）
                         + "success_count INTEGER NOT NULL DEFAULT 0,"
                         + "fail_count INTEGER NOT NULL DEFAULT 0,"
                         + "last_success_ms INTEGER NOT NULL DEFAULT 0,"
@@ -73,6 +74,9 @@ public final class TrajectoryStore {
 
             @Override
             public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+                if (oldVersion < 2) {
+                    db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN auto_reset_retry INTEGER NOT NULL DEFAULT 0");
+                }
             }
         };
     }
@@ -113,6 +117,7 @@ public final class TrajectoryStore {
                 : verify.toString());
         cv.put("notes", skill.optString("notes", existing == null ? "" : existing.optString("notes")));
         cv.put("source", skill.optString("source", existing == null ? "taught" : existing.optString("source", "taught")));
+        cv.put("auto_reset_retry", skill.optBoolean("auto_reset_retry", false) ? 1 : 0);
         cv.put("updated_ms", now);
         if (existing == null) {
             cv.put("created_ms", now);
@@ -313,6 +318,7 @@ public final class TrajectoryStore {
         o.put("verify", new JSONObject(c.getString(c.getColumnIndexOrThrow("verify"))));
         o.put("notes", c.getString(c.getColumnIndexOrThrow("notes")));
         o.put("source", c.getString(c.getColumnIndexOrThrow("source")));
+        o.put("auto_reset_retry", c.getInt(c.getColumnIndexOrThrow("auto_reset_retry")) == 1);
         o.put("success_count", c.getInt(c.getColumnIndexOrThrow("success_count")));
         o.put("fail_count", c.getInt(c.getColumnIndexOrThrow("fail_count")));
         o.put("last_success_ms", c.getLong(c.getColumnIndexOrThrow("last_success_ms")));

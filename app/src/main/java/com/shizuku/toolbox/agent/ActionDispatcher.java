@@ -152,6 +152,12 @@ public final class ActionDispatcher {
             pkg = best.packageName;
             r.resolvedTarget = new JSONObject().put("package", pkg);
         }
+        // force_stop：先强杀目标应用再启动，保证冷启动落到确定的初始页面。
+        // 热启动会停留在上次页面（如用户主页/搜索页），后续前置等待可能误判或失败。
+        if (a.argBool("force_stop", false)) {
+            runShell("am force-stop " + pkg, 10, r);
+            try { Thread.sleep(600); } catch (InterruptedException ie) { throw new CancelledException(); }
+        }
         String out = runShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", 12, r);
         if (out.contains("No activities found") || out.contains("monkey aborted")) {
             r.status = S_FAILED;

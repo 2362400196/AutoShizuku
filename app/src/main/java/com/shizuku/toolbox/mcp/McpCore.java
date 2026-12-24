@@ -99,6 +99,9 @@ public final class McpCore {
                     + "⑤ 发送/删除/支付等高风险动作：置 risk=high 先征求用户同意，得到同意后置 confirmed=true 提交；"
                     + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
+                    + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
+                    + "② 技能/计划失败时严禁直接报告放弃：返回体自带 current_state（真实前台与可见文本），必须基于它重新规划续作，一次失败不等于任务失败；"
+                    + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑，无需云端干预。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。";
@@ -361,7 +364,8 @@ public final class McpCore {
             + "        \"params\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},"
             + "        \"steps\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
             + "        \"verify\": {\"type\": \"object\"},"
-            + "        \"notes\": {\"type\": \"string\"}"
+            + "        \"notes\": {\"type\": \"string\"},"
+            + "        \"auto_reset_retry\": {\"type\": \"boolean\", \"description\": \"失败后自动强杀目标应用冷启动重跑一次。仅无副作用技能（搜索/浏览/进主页）设 true；含点赞/发送等有副作用步骤的技能不要开启，避免重复执行\"}"
             + "      }, \"required\": [\"skill_id\", \"steps\"]}"
             + "    },"
             + "    \"required\": [\"skill\"]"
@@ -1060,11 +1064,39 @@ public final class McpCore {
                 .put("actions", actions);
         JSONObject out = executePlanJson(planJson);
         boolean success = "SUCCESS".equals(out.optString("final_status"));
+
+        // 失败自愈：技能声明 auto_reset_retry 时，强杀目标应用冷启动后自动重跑一次。
+        // 典型场景：热启动落在非预期页面（用户主页/搜索残留页），前置等待误判或失败。
+        // 仅对无副作用技能启用（教入时声明），避免重复执行点赞等有副作用步骤。
+        boolean retried = false;
+        if (!success && skill.optBoolean("auto_reset_retry", false)) {
+            String appPkg = skill.optString("app_package", "").trim();
+            if (!appPkg.isEmpty()) {
+                JSONArray stepsRetry = new JSONArray(steps.toString());
+                injectForceStop(stepsRetry, appPkg);
+                long ts2 = System.currentTimeMillis();
+                JSONArray actions2 = TrajectoryStore.applyParams(stepsRetry, args.optJSONObject("params"));
+                JSONObject planJson2 = new JSONObject()
+                        .put("protocol_version", "1.0")
+                        .put("task_id", "skill-" + ts2)
+                        .put("plan_id", id.replace('/', '_') + "-r" + ts2 / 1000)
+                        .put("goal", skill.optString("intent_desc", id))
+                        .put("confirmed", args.optBoolean("confirmed", false))
+                        .put("actions", actions2);
+                JSONObject out2 = executePlanJson(planJson2);
+                if ("SUCCESS".equals(out2.optString("final_status"))) {
+                    out = out2.put("auto_reset_retry", true);
+                    success = true;
+                    retried = true;
+                }
+            }
+        }
         store.recordResult(id, success);
         JSONArray content = new JSONArray();
         StringBuilder sb = new StringBuilder();
         sb.append("技能执行 ").append(id)
                 .append("：final_status=").append(out.optString("final_status", "?"))
+                .append(retried ? "（首次失败后已自动复位重试成功）" : "")
                 .append(success ? "（统计 +1 success）" : "（统计 +1 fail）");
         content.put(textObject(sb.toString()));
         JSONArray more = formatPlanResult(out);
@@ -1072,6 +1104,37 @@ public final class McpCore {
             content.put(more.opt(i));
         }
         return content;
+    }
+
+    /** 把 steps 中第一个 launch_app 改为强制冷启动（force_stop）；没有 launch_app 则在开头插入一个 */
+    private void injectForceStop(JSONArray steps, String appPackage) throws Exception {
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject st = steps.optJSONObject(i);
+            if (st != null && "launch_app".equals(st.optString("type"))) {
+                JSONObject stArgs = st.optJSONObject("args");
+                if (stArgs == null) {
+                    stArgs = new JSONObject();
+                    st.put("args", stArgs);
+                }
+                stArgs.put("force_stop", true);
+                return;
+            }
+        }
+        // 模板没有 launch_app：开头补一个强制冷启动
+        try {
+            JSONObject launch = new JSONObject()
+                    .put("id", "auto_reset_launch")
+                    .put("type", "launch_app")
+                    .put("args", new JSONObject()
+                            .put("package", appPackage)
+                            .put("force_stop", true)
+                            .put("wait_ms", 4000));
+            JSONArray newArr = new JSONArray();
+            newArr.put(launch);
+            for (int i = 0; i < steps.length(); i++) newArr.put(steps.opt(i));
+            for (int i = 0; i < newArr.length(); i++) steps.put(i, newArr.opt(i));
+        } catch (Exception ignored) {
+        }
     }
 
     private JSONArray toolAgentSkillList(JSONObject args) throws Exception {
