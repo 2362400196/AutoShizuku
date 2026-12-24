@@ -21,6 +21,23 @@ body {
 button { font-family: inherit; cursor: pointer; }
 input, select, textarea { font-family: inherit; font-size: 13px; }
 
+/* 统一输入控件：高度一致 + 原生 select 自绘箭头 */
+.field input, .field select, .field textarea { min-height: 38px; box-sizing: border-box; }
+select {
+  -webkit-appearance: none; appearance: none; cursor: pointer;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23908a7e' stroke-width='1.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 11px center;
+  padding-right: 30px !important;
+}
+.ne-pick-bar select, .ctrl-row select { background-color: #fff; }
+
+/* 全局细滚动条 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #d9d3c9; border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: #c4bcae; background-clip: content-box; }
+* { scrollbar-width: thin; scrollbar-color: #d9d3c9 transparent; }
+
 /* ---------------- 登录 ---------------- */
 #login-root {
   min-height: 100vh; display: flex; align-items: center; justify-content: center;
@@ -177,7 +194,6 @@ input, select, textarea { font-family: inherit; font-size: 13px; }
 .coord-badge { position: absolute; z-index: 6; pointer-events: none; display: none;
   background: rgba(17,17,17,.82); color: #fff; font-size: 11px; font-family: ui-monospace, Consolas, monospace;
   padding: 3px 8px; border-radius: 6px; white-space: nowrap; }
-  -webkit-user-drag: none; }
 .mirror-empty { color: #555; font-size: 13px; text-align: center; line-height: 2; }
 .side-keys { position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
   display: flex; flex-direction: column; gap: 10px; z-index: 5; }
@@ -205,10 +221,11 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .badge.gray { background: #f1efec; color: var(--muted); }
 
 /* ---------------- 弹窗 / toast ---------------- */
-.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 100;
+.modal-mask { position: fixed; inset: 0; background: rgba(56, 45, 36, .30); z-index: 100;
+  backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px);
   display: flex; align-items: center; justify-content: center; }
 .modal { background: var(--card); border-radius: 14px; padding: 26px; width: 640px; max-width: 92vw;
-  max-height: 80vh; overflow: auto; }
+  max-height: 80vh; overflow: auto; box-shadow: 0 24px 64px -24px rgba(60, 40, 20, .4); }
 .modal h3 { margin-bottom: 16px; }
 .toast { position: fixed; bottom: 34px; left: 50%; transform: translateX(-50%); z-index: 200;
   background: #222; color: #fff; padding: 11px 22px; border-radius: 10px; font-size: 13px;
@@ -317,17 +334,33 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .fl-edge-label { cursor: pointer; }
 
 /* 节点编辑弹窗 */
-.fl-modal { width: 560px; }
-.fl-edit .field-row { display: flex; gap: 12px; }
-.fl-edit .field-row .field { flex: 1; }
-.ne-pick { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 12px;
-  background: linear-gradient(140deg, #2a2320, #1b1714); }
-.ne-pick-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
-  background: rgba(28, 20, 14, .6); }
-.ne-pick-hint { font-size: 11.5px; color: #f3c97b; }
-.ne-pick-stage { position: relative; display: flex; align-items: center; justify-content: center; }
-.ne-pick-stage img { display: block; max-width: 100%; max-height: 40vh; object-fit: contain;
+.fl-modal { width: 760px; max-width: 94vw; max-height: 90vh; display: flex; flex-direction: column;
+  padding: 0; overflow: hidden; }
+.fl-modal-head { display: flex; align-items: center; justify-content: space-between;
+  padding: 16px 24px 14px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.fl-modal-head h3 { margin: 0; font-size: 15.5px; }
+.fl-modal-close { width: 30px; height: 30px; border: none; background: transparent; color: var(--muted);
+  font-size: 22px; line-height: 1; border-radius: 8px; cursor: pointer; transition: all .15s; }
+.fl-modal-close:hover { background: #f1ede8; color: #4a453f; }
+.fl-modal-body { overflow-y: auto; padding: 18px 24px 20px; scrollbar-width: none; }
+.fl-modal-body::-webkit-scrollbar { display: none; }
+.fl-modal-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 24px;
+  border-top: 1px solid var(--line); flex-shrink: 0; background: var(--card); }
+.fl-modal .field { margin-bottom: 13px; }
+.fl-edit .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; align-items: end; }
+.fl-edit .field-row .field { flex: 1; min-width: 0; }
+.fl-edit .field label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 取点区（亮色） */
+.ne-pick { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 13px;
+  background: #faf8f5; }
+.ne-pick-bar { display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+  background: #f3efe9; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.ne-pick-hint { font-size: 11.5px; color: #a4691c; }
+.ne-pick-stage { position: relative; display: flex; align-items: center; justify-content: center;
+  background: #f3efe9; min-height: 72px; }
+.ne-pick-stage img { display: block; max-width: 100%; max-height: 34vh; object-fit: contain;
   cursor: crosshair; user-select: none; -webkit-user-drag: none; }
+/* 判断/提示条 */
 .ne-decision-hint { font-size: 12px; color: var(--muted); background: #f6f4f1;
   border-radius: 8px; padding: 8px 10px; line-height: 1.6; margin-top: 8px; }
 .fl-runlog { white-space: pre-wrap; font-size: 12px; font-family: Consolas, monospace;

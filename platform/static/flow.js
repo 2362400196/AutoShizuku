@@ -1379,11 +1379,9 @@ async function openNodeEditor(id) {
       ${n.nodeType === "ai_region" ? `<div class="ne-decision-hint">大模型理解：只截取所选区域的画面发给大模型（识别更准、更快）。填「期望内容」按回答匹配走出口，不填则要求模型回答是/否。大模型在平台「设置」页按账号配置。</div>` : ""}
       ${n.nodeType === "loop" ? `<div class="ne-decision-hint">循环节点：「循环」出口 → 循环体，循环体最后连回本节点；转够次数走「完成」出口继续后面步骤。循环体里的 AI/文字判断「否」连回本节点 = 不达标继续循环，「是」连到后续步骤 = 达标提前结束（跳出循环）。</div>` : ""}
     </div>`;
-  openFlModal(`编辑节点 · ${typeLabel(n.nodeType)}`, body + `
-    <div style="text-align:right;margin-top:14px">
-      <button class="btn" id="ne-cancel">取消</button>
-      <button class="btn orange" id="ne-ok">确定</button>
-    </div>`);
+  openFlModal(`编辑节点 · ${typeLabel(n.nodeType)}`, body, `
+    <button class="btn" id="ne-cancel">取消</button>
+    <button class="btn orange" id="ne-ok">确定</button>`);
 
   $("#ne-cancel").onclick = closeFlModal;
 
@@ -1959,11 +1957,18 @@ async function openTplManager(onPick) {
 }
 
 // ---- 轻量弹窗（编辑器/工具库用，避免和全局 showModal 冲突） ----
-function openFlModal(title, html) {
+function openFlModal(title, html, footHtml) {
   const mask = $("#fl-modal-mask"), box = $("#fl-modal");
-  box.innerHTML = `<h3>${esc(title)}</h3>${html}`;
+  box.innerHTML = `
+    <div class="fl-modal-head">
+      <h3>${esc(title)}</h3>
+      <button class="fl-modal-close" id="fl-modal-x" title="关闭">×</button>
+    </div>
+    <div class="fl-modal-body">${html}</div>
+    ${footHtml ? `<div class="fl-modal-foot">${footHtml}</div>` : ""}`;
   mask.classList.remove("hidden");
   mask.onclick = e => { if (e.target === mask) closeFlModal(); };
+  $("#fl-modal-x").onclick = closeFlModal;
 }
 function closeFlModal() {
   const mask = $("#fl-modal-mask");
