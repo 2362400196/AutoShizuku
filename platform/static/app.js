@@ -272,7 +272,8 @@ async function renderDevices(view) {
 // ---------------------------------------------------------------- 工作台 / 实时监控
 
 const MON = { mode: "idle", device: null, ws: null, decoder: null, frames: 0,
-  vmeta: null, timer: null, stats: null, busy: false, probe: 0, lastSig: "", fps: 30 };
+  vmeta: null, timer: null, stats: null, busy: false, probe: 0, lastSig: "", fps: 60,
+  zoom: 1, pan: { x: 0, y: 0 }, panning: null, lastDraw: 0 };
 
 // 网页录制：录制开启时，监控画面上的每次点击/滑动/长按/按键都记为步骤（移植自 clashofclans 监控录制）
 const REC = { on: false, steps: [], startAt: 0, lastAt: 0, screen: null, dev: null };
@@ -304,11 +305,15 @@ function stopMonitor() {
     try { v.load(); } catch (e) { /* ignore */ }
     v.style.display = "none";
   }
-  MON.mseSb = null; MON.mseMs = null; MON.mseReady = false;
-  MON.remux = null; MON.msePend = []; MON.engine = null;
-  MON.device = null;
-  MON.mode = "idle";
-  MON.vmeta = null;
+    MON.mseSb = null; MON.mseMs = null; MON.mseReady = false;
+    MON.remux = null; MON.msePend = []; MON.engine = null;
+    MON.device = null;
+    MON.mode = "idle";
+    MON.vmeta = null;
+    const mw = $("#mirror");
+    if (mw) { mw.classList.remove("live"); const mv = $("#mirror-video"); if (mv) mv.style.aspectRatio = ""; }
+    MON.zoom = 1; MON.pan = { x: 0, y: 0 }; MON.panning = null;
+    ["#mirror-img", "#mirror-video", "#mirror-canvas"].forEach(s => { const el = $(s); if (el) { el.style.transform = ""; el.style.willChange = ""; } });
 }
 
 async function renderWorkbench(view) {
@@ -343,7 +348,7 @@ async function renderWorkbench(view) {
       <button class="btn small" id="w-refresh">刷新</button>
       <span class="lbl">帧率</span>
       <span class="seg" id="w-fps">
-        ${[10, 20, 30].map(f => `<button data-f="${f}" class="${f === MON.fps ? "active" : ""}">${f}</button>`).join("")}
+        ${[10, 20, 30, 60].map(f => `<button data-f="${f}" class="${f === MON.fps ? "active" : ""}">${f}</button>`).join("")}
       </span>
       <span class="lbl">画质</span>
       <span class="seg" id="w-quality">
@@ -379,7 +384,8 @@ async function renderWorkbench(view) {
   $$("#w-fps button").forEach(b => b.onclick = () => {
     MON.fps = +b.dataset.f;
     $$("#w-fps button").forEach(x => x.classList.toggle("active", x === b));
-    if (MON.device) { stopMonitor(); startMonitor(); }
+    // 视频模式下帧率上限实时生效（WebCodecs 渲染节流读 MON.fps），无需重连
+    if (MON.device && MON.mode === "shot") { stopMonitor(); startMonitor(); }
   });
   let quality = 60;
   $$("#w-quality button").forEach(b => b.onclick = () => {
@@ -427,6 +433,63 @@ async function renderWorkbench(view) {
   coord.className = "coord-badge";
   wrap.appendChild(coord);
 
+  // ---- 滚轮缩放 + 平移（仅视觉变换；坐标换算全部走 getBoundingClientRect，缩放后点击/滑动依然精准）----
+  const zoomHint = document.createElement("div");
+  zoomHint.className = "mirror-zoom-hint";
+  wrap.appendChild(zoomHint);
+
+  function applyMirrorTransform() {
+    const t = MON.zoom > 1 ? `translate(${MON.pan.x}px, ${MON.pan.y}px) scale(${MON.zoom})` : "";
+    [img, video, canvas].forEach(el => { el.style.transform = t; el.style.willChange = t ? "transform" : ""; });
+    wrap.classList.toggle("zoomed", MON.zoom > 1);
+    if (MON.zoom > 1) {
+      zoomHint.style.display = "block";
+      zoomHint.textContent = `${Math.round(MON.zoom * 100)}% · 滚轮缩放 · Shift+拖动/中键平移 · 双击复位`;
+    } else zoomHint.style.display = "none";
+  }
+  function resetMirrorZoom() { MON.zoom = 1; MON.pan = { x: 0, y: 0 }; MON.panning = null; applyMirrorTransform(); }
+
+  wrap.addEventListener("wheel", e => {
+    if (MON.mode === "idle") return;
+    e.preventDefault();
+    const el = MON.mode === "video" ? (MON.engine === "mse" ? video : canvas) : img;
+    const r = el.getBoundingClientRect();
+    const old = MON.zoom;
+    const next = Math.min(5, Math.max(1, old * (e.deltaY > 0 ? 0.88 : 1.14)));
+    if (next === old) return;
+    if (next > 1 && next > old) {
+      // 以鼠标位置为锚点：平移增量 = 鼠标相对画面中心的偏移 × 缩放变化
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      MON.pan.x += (e.clientX - cx) * (1 - next / old);
+      MON.pan.y += (e.clientY - cy) * (1 - next / old);
+    }
+    if (next <= 1.01) { MON.zoom = 1; MON.pan = { x: 0, y: 0 }; } else MON.zoom = next;
+    applyMirrorTransform();
+  }, { passive: false });
+  wrap.addEventListener("dblclick", resetMirrorZoom);
+  wrap.addEventListener("mousedown", e => { if (e.button === 1) e.preventDefault(); }); // 阻止中键自动滚动
+
+  // 平移：放大后 Shift+左键拖动 / 中键拖动（不与远程点击/滑动冲突）
+  wrap.addEventListener("pointerdown", e => {
+    const onMedia = e.target === canvas || e.target === img || e.target === video;
+    if (!onMedia || MON.zoom <= 1 || MON.panning) return;
+    if (!(e.shiftKey && e.button === 0) && e.button !== 1) return;
+    e.preventDefault();
+    MON.panning = { x: e.clientX - MON.pan.x, y: e.clientY - MON.pan.y };
+    try { wrap.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+  });
+  wrap.addEventListener("pointermove", e => {
+    if (!MON.panning) return;
+    const el = MON.mode === "video" ? (MON.engine === "mse" ? video : canvas) : img;
+    const r = el.getBoundingClientRect();
+    MON.pan.x = Math.max(-(r.width / 2), Math.min(r.width / 2, e.clientX - MON.panning.x));
+    MON.pan.y = Math.max(-(r.height / 2), Math.min(r.height / 2, e.clientY - MON.panning.y));
+    applyMirrorTransform();
+  });
+  wrap.addEventListener("pointerup", () => { MON.panning = null; });
+  wrap.addEventListener("pointercancel", () => { MON.panning = null; });
+
+
   // 显示区域坐标 → 手机物理坐标（视频模式用画布/video，其他模式用 img）
   function pointToScreen(cx, cy) {
     if (MON.mode === "video" && MON.vmeta) {
@@ -436,16 +499,26 @@ async function renderWorkbench(view) {
       const natW = isMse ? el.videoWidth : el.width;
       const natH = isMse ? el.videoHeight : el.height;
       if (!natW || !natH) return null;
-      // object-fit: contain 会在元素框内居中留边，必须先算出实际渲染的画面矩形
       const r = el.getBoundingClientRect();
-      const scale = Math.min(r.width / natW, r.height / natH);
-      const drawW = natW * scale, drawH = natH * scale;
-      const off = { x: r.left + (r.width - drawW) / 2, y: r.top + (r.height - drawH) / 2 };
-      if (cx < off.x || cx > off.x + drawW || cy < off.y || cy > off.y + drawH) return null;
-      const fx = (cx - off.x) / scale, fy = (cy - off.y) / scale;   // 帧内像素
+      let fx, fy;
+      if (isMse) {
+        // video 元素宽高比=内容比 + object-fit:cover：方帧铺满、黑边被裁掉，按 cover 数学还原帧坐标
+        const F = m.frame[0] || m.frame[1];
+        const scale = Math.max(r.width / F, r.height / F);
+        const drawW = F * scale, drawH = F * scale;
+        const off = { x: r.left + (r.width - drawW) / 2, y: r.top + (r.height - drawH) / 2 };
+        if (cx < off.x || cx > off.x + drawW || cy < off.y || cy > off.y + drawH) return null;
+        fx = (cx - off.x) / scale;
+        fy = (cy - off.y) / scale;
+      } else {
+        // WebCodecs canvas 只画内容区（元素宽高比=内容比，无留边）
+        if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) return null;
+        fx = (cx - r.left) / r.width * natW;
+        fy = (cy - r.top) / r.height * natH;
+      }
       let px, py;
       if (isMse) {
-        // video 显示完整方形帧（含黑边）：扣掉内容区外的黑边
+        // 方帧内内容条居中：扣掉两侧黑边
         px = fx - (m.frame[0] - m.content[0]) / 2;
         py = fy - (m.frame[1] - m.content[1]) / 2;
       } else {
@@ -469,14 +542,16 @@ async function renderWorkbench(view) {
   });
   wrap.addEventListener("mouseleave", () => { coord.style.display = "none"; });
 
-  // 点击 = tap；拖动 = swipe（仅画面区域响应，按键栏不触发）
+  // 点击 = tap；拖动 = swipe（仅画面区域响应，按键栏不触发；平移中不触发远程操作）
   let drag = null;
   wrap.addEventListener("pointerdown", e => {
+    if (MON.panning) return;
     if (e.target !== canvas && e.target !== img && e.target !== video) return;
     if (!$("#w-ctrl").checked || !pointToScreen(e.clientX, e.clientY)) return;
     drag = { x: e.clientX, y: e.clientY, t: Date.now() };
   });
   wrap.addEventListener("pointerup", async e => {
+    if (MON.panning) return;
     if (!drag) return;
     if (!$("#w-ctrl").checked) { drag = null; return; }
     const pressMs = Date.now() - drag.t;
@@ -556,9 +631,12 @@ async function renderWorkbench(view) {
             canvas.style.display = "block";
             video.style.display = "none";
           } else {
+            // 方帧内嵌内容条：元素宽高比设为内容比 + object-fit:cover → 黑边被裁掉，画面铺满
+            video.style.aspectRatio = `${msg.content[0]} / ${msg.content[1]}`;
             video.style.display = "block";
             canvas.style.display = "none";
           }
+          wrap.classList.add("live");
           img.style.display = "none";
           $("#mirror-empty").style.display = "none";
           $("#s-res").textContent = `${msg.screen[0]} × ${msg.screen[1]}`;
@@ -588,7 +666,13 @@ async function renderWorkbench(view) {
             decoder = new VideoDecoder({
               output: frame => {
                 MON.frames++;
-                drawFrame(frame);
+                // 帧率上限（60 = 不节流，画面全速渲染）：低档位省 CPU，选择即生效
+                if (MON.fps >= 60) {
+                  drawFrame(frame);
+                } else {
+                  const now = performance.now();
+                  if (now - MON.lastDraw >= 900 / MON.fps) { MON.lastDraw = now; drawFrame(frame); }
+                }
                 frame.close();
               },
               error: err => degrade(devId, "解码失败：" + err.message)
@@ -709,6 +793,7 @@ async function renderWorkbench(view) {
       const old = img.src;
       img.src = URL.createObjectURL(blob);
       img.style.display = "block";
+      wrap.classList.add("live");
       $("#mirror-empty").style.display = "none";
       if (old.startsWith("blob:")) URL.revokeObjectURL(old);
     } catch (e) {

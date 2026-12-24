@@ -184,16 +184,24 @@ select {
 .switch input:checked + .track { background: var(--accent); }
 .switch input:checked + .track::after { left: 18px; }
 .mirror-wrap { position: relative; background: #111; border-radius: 14px; min-height: 560px;
-  display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.mirror-wrap img { width: 100%; height: 560px; object-fit: contain; display: block; user-select: none;
-  cursor: crosshair; }
-.mirror-wrap video { width: 100%; height: 560px; object-fit: contain; display: block; user-select: none;
-  -webkit-user-select: none; pointer-events: auto; }
-.mirror-wrap canvas { width: 100%; height: 560px; object-fit: contain; display: block;
-  user-select: none; cursor: crosshair; }
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
+  transition: min-height .25s ease; }
+.mirror-wrap.live { min-height: 0; }
+.mirror-wrap img { width: auto; max-width: 100%; height: auto; max-height: 72vh; object-fit: contain;
+  display: block; user-select: none; cursor: crosshair; }
+.mirror-wrap video { width: 100%; height: auto; max-height: 72vh; object-fit: cover;
+  display: block; user-select: none; -webkit-user-select: none; pointer-events: auto; }
+.mirror-wrap canvas { width: 100%; height: auto; max-height: 72vh; object-fit: contain;
+  display: block; user-select: none; cursor: crosshair; }
 .coord-badge { position: absolute; z-index: 6; pointer-events: none; display: none;
   background: rgba(17,17,17,.82); color: #fff; font-size: 11px; font-family: ui-monospace, Consolas, monospace;
   padding: 3px 8px; border-radius: 6px; white-space: nowrap; }
+.mirror-zoom-hint { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
+  display: none; z-index: 6; pointer-events: none;
+  background: rgba(10,16,30,.74); color: #cfe0ff; font-size: 11.5px; padding: 5px 14px;
+  border-radius: 999px; white-space: nowrap; backdrop-filter: blur(4px);
+  box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+.mirror-wrap.zoomed img, .mirror-wrap.zoomed video, .mirror-wrap.zoomed canvas { cursor: move; }
 .mirror-empty { color: #555; font-size: 13px; text-align: center; line-height: 2; }
 .side-keys { position: absolute; left: 12px; top: 50%; transform: translateY(-50%);
   display: flex; flex-direction: column; gap: 10px; z-index: 5; }

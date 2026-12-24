@@ -287,6 +287,26 @@ public class StreamService extends Service {
                 + " (screen " + curSrcW + "x" + curSrcH + ")");
     }
 
+    /** 重查默认显示器实际尺寸；旋转后尺寸变化则更新并重发元信息。 */
+    private void checkDisplaySize() {
+        if (projection == null) {
+            return;
+        }
+        DisplayManager dpm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        Display nd = dpm.getDisplay(Display.DEFAULT_DISPLAY);
+        if (nd == null) {
+            return;
+        }
+        android.graphics.Point p = new android.graphics.Point();
+        nd.getRealSize(p);
+        if (p.x > 0 && p.y > 0 && (p.x != curSrcW || p.y != curSrcH)) {
+            curSrcW = p.x;
+            curSrcH = p.y;
+            sendMeta();
+            Log.i(TAG, "display size changed -> " + p.x + "x" + p.y + " (meta resent)");
+        }
+    }
+
     /** 广播画面元信息：编码帧尺寸 / 方屏内内容区域 / 手机真实分辨率。 */
     private void sendMeta() {
         int longSide = Math.max(curSrcW, curSrcH);
@@ -542,6 +562,9 @@ public class StreamService extends Service {
         if (!running) {
             return;
         }
+        // 兜底重查屏幕尺寸：部分系统（HyperOS）旋转时不回调 onDisplayChanged，
+        // 若只靠监听器，video-meta 里的 screen/content 会一直是旧方向
+        checkDisplaySize();
         int sent = sentCnt.getAndSet(0);
         int drop = dropCnt.getAndSet(0);
         boolean congested = drop > 2 || sent == 0;
