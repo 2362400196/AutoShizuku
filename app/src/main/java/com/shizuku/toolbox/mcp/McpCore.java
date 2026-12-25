@@ -2256,7 +2256,7 @@ public final class McpCore {
             }
         }
         JSONArray content = new JSONArray();
-        content.put(textContent(sb.toString()));
+        content.put(textObject(sb.toString()));
         content.put(new JSONObject().put("type", "text")
                 .put("text", "JSON：" + out.toString()));
         return content;
