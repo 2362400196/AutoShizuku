@@ -49,7 +49,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `ui_dump` | `raw`（默认 false） | 导出控件树；默认返回精简列表（坐标范围、文本、`resource-id`、`content-desc`、`clickable` 等），`raw=true` 返回原始 XML。开启无障碍服务后直读更快（可选）。 |
 | `device_info` | 无 | 屏幕分辨率、密度、当前前台窗口/应用。 |
 | `recording_list` | 无 | 列出已保存的触摸录制（悬浮球面板「录制」按钮产生），含名称、步骤数、创建时间。 |
-| `recording_play` | `name`（必填）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，结束截屏。适合复现用户手动演示的流程。 |
+| `recording_play` | `name`（必填）、`repeat`（循环次数 1–100，默认 1）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，可循环多次，结束截屏。适合复现用户手动演示的流程。 |
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
 | `agent_execute_plan` | `plan`（ActionPlan JSON）、`display`（可选，按屏参数） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制轨迹入库（`recorded/<plan_id>`）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
@@ -91,8 +91,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 悬浮球面板点 **「录制」** 后正常操作手机，App 通过 `getevent` 被动监听输入事件流（不拦截、不影响操作），把手势和系统按键还原成 `tap / swipe / long_press / wait / key` 步骤序列；停止后在弹窗里命名保存。录制只捕获**真人手指触摸和实体导航键**，`input` 命令注入的事件不会进入录制。
 
-- 手机本地：「操控」页「录制回放」卡片可回放 / 删除；悬浮球面板「回放」可直接列表回放
-- MCP 客户端：`recording_list` 查看 → `recording_play` 回放 → `recording_get` 导出 JSON 二次加工
+- 手机本地：「操控」页「录制回放」卡片可设**循环次数**（1–999，默认 1，持久化保存）后回放 / 删除，回放中按钮变「停止」可随时中断；悬浮球面板「回放」直接列表回放，沿用该循环次数
+- MCP 客户端：`recording_list` 查看 → `recording_play`（可传 `repeat` 循环多次）回放 → `recording_get` 导出 JSON 二次加工
 - 支持录制的按键：返回、主页、最近任务、音量加减（单指手势与按键不会同时录制）
 - **手势导航**（全面屏手势）的「返回」是屏幕边缘横滑、不产生按键事件：录制器自动识别「距左右边缘 60px 内、横向主导的快速滑动」并记录为 `返回` 键步骤，回放走 `keyevent BACK`，比原样回放滑动更稳定；「回到桌面」（底部上滑）会按原样录成滑动步骤，回放同样有效
 - 限制：最多 120 步；多指同时按下的手势无法还原（丢弃）；中文输入属输入法层面不在录制范围

@@ -500,8 +500,11 @@ public class AutomationOverlayService extends Service {
             setCornerRadius(dp(20));
         }});
 
+        int savedLoop = getSharedPreferences("recording_prefs", MODE_PRIVATE).getInt("recording_loop", 1);
+        savedLoop = Math.max(1, Math.min(savedLoop, 999));
         TextView title = new TextView(themedContext);
-        title.setText("回放录制（" + list.length() + "）");
+        title.setText("回放录制（" + list.length() + "）"
+                + (savedLoop > 1 ? " · 循环 " + savedLoop + " 次" : ""));
         title.setTextSize(15);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
         title.setTextColor(0xFF1C1B1F);
@@ -610,52 +613,59 @@ public class AutomationOverlayService extends Service {
             restoreBall();
             return;
         }
-        toast("回放「" + name + "」中…");
+        int loops = getSharedPreferences("recording_prefs", MODE_PRIVATE).getInt("recording_loop", 1);
+        loops = Math.max(1, Math.min(loops, 999));
+        final int totalLoops = loops;
+        toast("回放「" + name + "」中…" + (totalLoops > 1 ? "（循环 " + totalLoops + " 次）" : ""));
         new Thread(() -> {
             String err = null;
             try {
-                for (int i = 0; i < steps.length(); i++) {
-                    JSONObject s = steps.optJSONObject(i);
-                    if (s == null) {
-                        continue;
-                    }
-                    String type = s.optString("type", "");
-                    switch (type) {
-                        case "tap":
-                            shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
-                            break;
-                        case "swipe": {
-                            int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
-                            shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
-                                    + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
-                            break;
+                for (int round = 0; round < totalLoops; round++) {
+                    for (int i = 0; i < steps.length(); i++) {
+                        JSONObject s = steps.optJSONObject(i);
+                        if (s == null) {
+                            continue;
                         }
-                        case "long_press": {
-                            int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
-                            shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
-                                    + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
-                            break;
-                        }
-                        case "wait":
-                            Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
-                            break;
-                        case "key": {
-                            int kc = Automation.keyCodeForName(s.optString("key"));
-                            if (kc >= 0) {
-                                shell.execSync("input keyevent " + kc, 10);
+                        String type = s.optString("type", "");
+                        switch (type) {
+                            case "tap":
+                                shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
+                                break;
+                            case "swipe": {
+                                int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
+                                shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
+                                        + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
+                                break;
                             }
-                            break;
+                            case "long_press": {
+                                int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
+                                shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
+                                        + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
+                                break;
+                            }
+                            case "wait":
+                                Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
+                                break;
+                            case "key": {
+                                int kc = Automation.keyCodeForName(s.optString("key"));
+                                if (kc >= 0) {
+                                    shell.execSync("input keyevent " + kc, 10);
+                                }
+                                break;
+                            }
+                            default:
+                                break;
                         }
-                        default:
-                            break;
                     }
                 }
             } catch (Throwable t) {
-                err = t.getMessage();
+                err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
             final String e = err;
             main.post(() -> {
-                toast(e == null ? "回放完成 ✓" : "回放失败：" + e);
+                toast(e == null
+                        ? ("回放完成 ✓" + (totalLoops > 1 ? "（共 " + totalLoops + " 次）" : ""))
+                        : "回放失败：" + e);
                 restoreBall();
             });
         }, "overlay-play").start();

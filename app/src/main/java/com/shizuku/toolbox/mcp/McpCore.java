@@ -313,11 +313,12 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"recording_play\","
-            + "  \"description\": \"回放一个已保存的触摸录制：按录制顺序执行其中的 tap / swipe / long_press / wait 动作，结束时（默认）截屏返回。适合复现用户手动演示过的操作流程。\","
+            + "  \"description\": \"回放一个已保存的触摸录制：按录制顺序执行其中的 tap / swipe / long_press / wait 动作，可传 repeat 循环回放多次，结束时（默认）截屏返回。适合复现用户手动演示过的操作流程。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"name\": {\"type\": \"string\", \"description\": \"录制名称（recording_list 返回的 name）\"},"
+            + "      \"repeat\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"可选：循环回放次数，默认 1（最多 100）\"},"
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"}"
             + "    },"
             + "    \"required\": [\"name\"]"
@@ -1982,17 +1983,27 @@ public final class McpCore {
         if (steps == null || steps.length() == 0) {
             throw new ToolFailure("录制「" + name + "」没有步骤");
         }
-        JSONObject playArgs = new JSONObject();
-        playArgs.put("steps", steps);
-        playArgs.put("screenshot", args.optBoolean("screenshot", true));
-        if (args.has("maxWidth")) {
-            playArgs.put("maxWidth", args.optInt("maxWidth", 0));
+        int repeat = Math.max(1, Math.min(args.optInt("repeat", 1), 100));
+        JSONArray content = null;
+        for (int r = 0; r < repeat; r++) {
+            JSONObject playArgs = new JSONObject();
+            playArgs.put("steps", steps);
+            // 中间轮次不截图，最后一轮按参数决定是否截屏
+            playArgs.put("screenshot", r == repeat - 1 && args.optBoolean("screenshot", true));
+            if (args.has("maxWidth")) {
+                playArgs.put("maxWidth", args.optInt("maxWidth", 0));
+            }
+            content = toolActions(playArgs);
         }
-        JSONArray content = toolActions(playArgs);
+        if (content == null) {
+            content = textContent("回放「" + name + "」未执行");
+        }
         for (int i = 0; i < content.length(); i++) {
             JSONObject item = content.optJSONObject(i);
             if (item != null && "text".equals(item.optString("type"))) {
-                content.put(i, textObject("回放「" + name + "」\n" + item.optString("text", "")));
+                content.put(i, textObject("回放「" + name + "」"
+                        + (repeat > 1 ? " × " + repeat + " 次" : "")
+                        + "\n" + item.optString("text", "")));
                 break;
             }
         }

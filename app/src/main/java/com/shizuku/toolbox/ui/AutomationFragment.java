@@ -99,6 +99,11 @@ public class AutomationFragment extends Fragment {
     private MaterialSwitch switchAuto;
     private EditText etX;
     private EditText etY;
+    private EditText etRecordingLoop;
+    /** 录制回放循环状态：recordingPlaying=正在回放，recordingCancel=请求停止 */
+    private volatile boolean recordingPlaying;
+    private volatile boolean recordingCancel;
+    private volatile String playingRecording;
     private LinearLayout recordingsContainer;
     private TextView tvRecordingsEmpty;
 
@@ -224,6 +229,28 @@ public class AutomationFragment extends Fragment {
         switchAuto = view.findViewById(R.id.switch_auto);
         etX = view.findViewById(R.id.et_x);
         etY = view.findViewById(R.id.et_y);
+        etRecordingLoop = view.findViewById(R.id.et_recording_loop);
+        if (etRecordingLoop != null) {
+            int savedLoop = requireContext().getSharedPreferences("recording_prefs", Context.MODE_PRIVATE)
+                    .getInt("recording_loop", 1);
+            etRecordingLoop.setText(String.valueOf(Math.max(1, Math.min(savedLoop, 999))));
+            etRecordingLoop.addTextChangedListener(new android.text.TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                }
+
+                @Override
+                public void onTextChanged(CharSequence s, int start, int before, int count) {
+                }
+
+                @Override
+                public void afterTextChanged(android.text.Editable s) {
+                    int n = parseLoopCount(s == null ? "" : s.toString());
+                    requireContext().getSharedPreferences("recording_prefs", Context.MODE_PRIVATE)
+                            .edit().putInt("recording_loop", n).apply();
+                }
+            });
+        }
         recordingsContainer = view.findViewById(R.id.recordings_container);
         tvRecordingsEmpty = view.findViewById(R.id.tv_recordings_empty);
 
@@ -326,6 +353,7 @@ public class AutomationFragment extends Fragment {
         }
         capturing = false;
         vdFrameInFlight = false;
+        recordingCancel = true;
         vdActive = false;
         vdDisplayId = 0;
         mainHandler.removeCallbacksAndMessages(null);
@@ -1111,11 +1139,19 @@ public class AutomationFragment extends Fragment {
             row.addView(textCol);
 
             MaterialButton play = new MaterialButton(requireContext());
-            play.setText("回放");
+            boolean playingThis = recordingPlaying && name.equals(playingRecording);
+            play.setText(playingThis ? "停止" : "回放");
             play.setTextSize(12);
             play.setMinWidth(0);
             play.setPadding(dp10(), 0, dp10(), 0);
-            play.setOnClickListener(v -> playRecording(name));
+            play.setOnClickListener(v -> {
+                if (recordingPlaying) {
+                    recordingCancel = true;
+                    setLog("正在停止回放…");
+                    return;
+                }
+                playRecording(name);
+            });
             row.addView(play, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1137,7 +1173,39 @@ public class AutomationFragment extends Fragment {
         }
     }
 
-    /** 在后台线程按顺序回放录制的手势步骤 */
+    /** 解析循环次数输入框：非法或小于 1 视为 1，最大 999 */
+    private int parseLoopCount(String raw) {
+        int n = 1;
+        try {
+            n = Integer.parseInt(raw == null ? "" : raw.trim());
+        } catch (Throwable ignored) {
+        }
+        return Math.max(1, Math.min(n, 999));
+    }
+
+    private int currentLoopCount() {
+        String raw = etRecordingLoop == null ? "1" : etRecordingLoop.getText().toString();
+        int n = parseLoopCount(raw);
+        try {
+            requireContext().getSharedPreferences("recording_prefs", Context.MODE_PRIVATE)
+                    .edit().putInt("recording_loop", n).apply();
+        } catch (Throwable ignored) {
+        }
+        return n;
+    }
+
+    /** 等待指定毫秒，期间响应「停止回放」 */
+    private void sleepCancelable(long ms) throws InterruptedException {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            if (recordingCancel) {
+                return;
+            }
+            Thread.sleep(Math.min(100, Math.max(1, end - System.currentTimeMillis())));
+        }
+    }
+
+    /** 在后台线程按顺序回放录制的手势步骤，按设置的循环次数重复 */
     private void playRecording(String name) {
         if (!ensureReady()) {
             return;
@@ -1152,53 +1220,90 @@ public class AutomationFragment extends Fragment {
             toast("录制没有步骤");
             return;
         }
+        final int loops = currentLoopCount();
         hideKeyboard();
-        setLog("回放「" + name + "」中…");
+        recordingPlaying = true;
+        recordingCancel = false;
+        playingRecording = name;
+        refreshRecordings();
+        setLog("回放「" + name + "」中…" + (loops > 1 ? "（循环 " + loops + " 次）" : ""));
         new Thread(() -> {
+            boolean cancelled = false;
+            String err = null;
             try {
-                for (int i = 0; i < steps.length(); i++) {
-                    JSONObject s = steps.optJSONObject(i);
-                    if (s == null) {
-                        continue;
-                    }
-                    String type = s.optString("type", "");
-                    switch (type) {
-                        case "tap":
-                            shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
-                            break;
-                        case "swipe": {
-                            int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
-                            shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
-                                    + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
+                for (int round = 0; round < loops && !recordingCancel; round++) {
+                    final int r = round;
+                    mainHandler.post(() -> setLog("回放「" + name + "」第 " + (r + 1) + "/" + loops + " 次"));
+                    for (int i = 0; i < steps.length(); i++) {
+                        if (recordingCancel) {
+                            cancelled = true;
                             break;
                         }
-                        case "long_press": {
-                            int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
-                            shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
-                                    + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
-                            break;
+                        JSONObject s = steps.optJSONObject(i);
+                        if (s == null) {
+                            continue;
                         }
-                        case "wait":
-                            Thread.sleep(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
-                            break;
-                        case "key": {
-                            int kc = Automation.keyCodeForName(s.optString("key"));
-                            if (kc >= 0) {
-                                shell.execSync("input keyevent " + kc, 10);
+                        String type = s.optString("type", "");
+                        switch (type) {
+                            case "tap":
+                                shell.execSync("input tap " + s.optInt("x") + " " + s.optInt("y"), 10);
+                                break;
+                            case "swipe": {
+                                int d = Math.max(50, Math.min(s.optInt("duration", 300), 5000));
+                                shell.execSync("input swipe " + s.optInt("x1") + " " + s.optInt("y1")
+                                        + " " + s.optInt("x2") + " " + s.optInt("y2") + " " + d, 12);
+                                break;
                             }
-                            break;
+                            case "long_press": {
+                                int d = Math.max(300, Math.min(s.optInt("duration", 800), 3000));
+                                shell.execSync("input swipe " + s.optInt("x") + " " + s.optInt("y")
+                                        + " " + s.optInt("x") + " " + s.optInt("y") + " " + d, 10);
+                                break;
+                            }
+                            case "wait":
+                                sleepCancelable(Math.max(0, Math.min(s.optInt("ms", 500), 10000)));
+                                break;
+                            case "key": {
+                                int kc = Automation.keyCodeForName(s.optString("key"));
+                                if (kc >= 0) {
+                                    shell.execSync("input keyevent " + kc, 10);
+                                }
+                                break;
+                            }
+                            default:
+                                break;
                         }
-                        default:
-                            break;
+                    }
+                    if (recordingCancel) {
+                        cancelled = true;
+                        break;
                     }
                 }
             } catch (Throwable t) {
-                mainHandler.post(() -> toast("回放失败：" + t.getMessage()));
-                return;
+                err = t.getMessage() == null ? t.toString() : t.getMessage();
             }
+            if (recordingCancel) {
+                cancelled = true;
+            }
+            final boolean wasCancelled = cancelled;
+            final String error = err;
             mainHandler.post(() -> {
-                setLog("回放「" + name + "」完成 ✓");
-                toast("回放完成");
+                recordingPlaying = false;
+                playingRecording = null;
+                recordingCancel = false;
+                if (getView() != null) {
+                    refreshRecordings();
+                }
+                if (error != null) {
+                    setLog("回放失败：" + error);
+                    toast("回放失败：" + error);
+                } else if (wasCancelled) {
+                    setLog("回放已停止");
+                    toast("回放已停止");
+                } else {
+                    setLog("回放「" + name + "」完成 ✓" + (loops > 1 ? "（共 " + loops + " 次）" : ""));
+                    toast(loops > 1 ? "回放完成（共 " + loops + " 次）" : "回放完成");
+                }
                 if (switchAuto.isChecked() && getView() != null) {
                     requestRefresh();
                 }
