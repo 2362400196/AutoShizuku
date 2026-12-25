@@ -49,7 +49,8 @@ import java.util.concurrent.Executors;
 /**
  * 虚拟屏悬浮小窗：在主屏任意界面（桌面、其他应用）上方叠加一个可拖动的小窗，
  * 定时抓取虚拟屏画面并显示，方便一边用主屏一边观察虚拟屏里的自动化。
- * - 标题栏可拖动；「小 / 中 / 大」循环切换尺寸；「×」关闭
+ * - 标题栏可拖动；尺寸按钮点按缩小一档（大 → 中 → 小 → 球）、长按放大一档（小 → 中 → 大），「×」关闭；
+ *   点球恢复为进入球之前的尺寸，恢复后仍可再点尺寸按钮缩回球
  * - 虚拟屏销毁后自动收起
  * 画面由 Shizuku 侧虚拟屏宿主提供（ShellManager.vdScreenshotSync）。
  */
@@ -69,7 +70,10 @@ public class VirtualDisplayWindowService extends Service {
     private static final int STATUS_EVERY_TICKS = 4;
 
     private static final float DEFAULT_ASPECT = 2772f / 1280f;
-    /** 尺寸循环：小 → 中 → 大 → 球（球与悬浮球同大，点按恢复为小窗，长按关闭） */
+    /**
+     * 尺寸档位：小 → 中 → 大 → 球（球与悬浮球同大，点按恢复为进入球之前的小窗，长按关闭）。
+     * 标题栏尺寸按钮：点按缩小一档（大 → 中 → 小 → 球），长按放大一档（小 → 中 → 大）。
+     */
     private static final int[] WIDTH_DP = {120, 168, 220, 40};
     private static final String[] SIZE_LABELS = {"小", "中", "大", "球"};
     private static final int SMALL_INDEX = 0;
@@ -122,6 +126,8 @@ public class VirtualDisplayWindowService extends Service {
     private boolean windowAdded;
 
     private int sizeIndex = DEFAULT_SIZE_INDEX;
+    /** 进入「球」之前的小窗档位，点球恢复时回到该档位（便于再次点尺寸按钮缩回球） */
+    private int prevSizeIndex = DEFAULT_SIZE_INDEX;
     private int windowW;
     private float aspect = DEFAULT_ASPECT;
     private boolean hasFrame;
@@ -230,6 +236,7 @@ public class VirtualDisplayWindowService extends Service {
         themedContext = new ContextThemeWrapper(this, R.style.Theme_ShizukuToolbox);
         refreshScreenSize();
         sizeIndex = clamp(prefs().getInt("size_index", DEFAULT_SIZE_INDEX), 0, WIDTH_DP.length - 1);
+        prevSizeIndex = clamp(prefs().getInt("prev_size_index", DEFAULT_SIZE_INDEX), 0, BALL_INDEX - 1);
         createNotificationChannel();
     }
 
@@ -406,6 +413,10 @@ public class VirtualDisplayWindowService extends Service {
             });
 
             sizeButton.setOnClickListener(v -> cycleSize());
+            sizeButton.setOnLongClickListener(v -> {
+                enlargeSize();
+                return true;
+            });
             rootView.findViewById(R.id.btn_vdw_close).setOnClickListener(v -> stopSelf());
             applyModeUi();
 
@@ -427,22 +438,45 @@ public class VirtualDisplayWindowService extends Service {
         }
     }
 
+    /** 尺寸按钮：每次点击缩小一档（大 → 中 → 小 → 球），到球后标题栏隐藏，点球恢复为进入球之前的档位 */
     private void cycleSize() {
-        int next = (sizeIndex + 1) % WIDTH_DP.length;
+        if (isBallMode()) {
+            return;
+        }
+        int next = (sizeIndex + WIDTH_DP.length - 1) % WIDTH_DP.length;
         boolean toBall = next == BALL_INDEX;
+        if (toBall) {
+            prevSizeIndex = sizeIndex;
+            prefs().edit().putInt("prev_size_index", prevSizeIndex).apply();
+        }
         applySizeIndex(next);
         if (toBall) {
             toast("已缩成悬浮球大小：拖动移动，点按恢复小窗，长按关闭");
         }
     }
 
-    /** 从「球」恢复为小窗 */
+    /** 长按尺寸按钮：放大一档（小 → 中 → 大），用于缩小后调回更大的窗口 */
+    private void enlargeSize() {
+        if (isBallMode()) {
+            return;
+        }
+        if (sizeIndex >= BALL_INDEX - 1) {
+            toast("已是最大尺寸");
+            return;
+        }
+        int next = sizeIndex + 1;
+        applySizeIndex(next);
+        toast("已放大到「" + SIZE_LABELS[next] + "」");
+    }
+
+    /** 从「球」恢复为进入球之前的小窗尺寸（点球放大后仍可再点尺寸按钮缩回球） */
     private void expandFromBall() {
         if (!isBallMode()) {
             return;
         }
-        applySizeIndex(SMALL_INDEX);
-        toast("已恢复小窗");
+        int target = (prevSizeIndex >= 0 && prevSizeIndex < BALL_INDEX) ? prevSizeIndex : SMALL_INDEX;
+        applySizeIndex(target);
+        toast("已恢复小窗（" + SIZE_LABELS[target] + "）：点尺寸按钮缩小，长按放大");
     }
 
     private void applySizeIndex(int index) {
