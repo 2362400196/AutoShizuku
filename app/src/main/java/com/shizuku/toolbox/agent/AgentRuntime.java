@@ -78,6 +78,21 @@ public final class AgentRuntime {
         return evaluator;
     }
 
+    /** 按目标屏获取感知层：display<=0 复用主屏实例，>0 新建虚拟屏感知实例（dumpsys 前台 + 截图 OCR） */
+    public PerceptionProvider perception(int display) {
+        return display <= 0 ? perception : new PerceptionProvider(appContext, display);
+    }
+
+    public ConditionEvaluator evaluator(int display) {
+        return display <= 0 ? evaluator : new ConditionEvaluator(perception(display));
+    }
+
+    public Verifier verifier(int display) {
+        if (display <= 0) return verifier;
+        PerceptionProvider p = new PerceptionProvider(appContext, display);
+        return new Verifier(new ConditionEvaluator(p), p);
+    }
+
     // ------------------------------------------------------------ 防重放
 
     private static String planFingerprint(AgentModels.ActionPlan plan) {
@@ -116,6 +131,29 @@ public final class AgentRuntime {
     // ------------------------------------------------------------ 主流程
 
     public JSONObject executePlan(AgentModels.ActionPlan plan) throws Exception {
+        return executePlan(plan, 0);
+    }
+
+    /**
+     * 按目标屏执行计划：display=0 主屏（无障碍控件树）；display>0 虚拟屏
+     * （无控件树：感知走 dumpsys + OCR，动作走 input -d N / am start --display N / 宿主截屏）。
+     */
+    public JSONObject executePlan(AgentModels.ActionPlan plan, int display) throws Exception {
+        final PerceptionProvider perception;
+        final ConditionEvaluator evaluator;
+        final ActionDispatcher dispatcher;
+        final Verifier verifier;
+        if (display <= 0) {
+            perception = this.perception;
+            evaluator = this.evaluator;
+            dispatcher = this.dispatcher;
+            verifier = this.verifier;
+        } else {
+            perception = new PerceptionProvider(appContext, display);
+            evaluator = new ConditionEvaluator(perception);
+            dispatcher = new ActionDispatcher(appContext, evaluator, display);
+            verifier = new Verifier(evaluator, perception);
+        }
         TraceRecorder.TaskTrace trace = TraceRecorder.begin(plan.taskId, plan.goal);
         String taskId = trace.taskId;
         plan.taskId = taskId;
@@ -136,7 +174,7 @@ public final class AgentRuntime {
                 trace.finalStatus = "INVALID_PLAN";
                 trace.summary = e.getMessage();
                 AuditLog.write("plan_rejected", new JSONObject().put("reason", e.getMessage()));
-                JSONObject o = planResult(taskId, plan, "INVALID_PLAN", results, null);
+                JSONObject o = planResult(taskId, plan, "INVALID_PLAN", results, null, display);
                 o.put("error", e.getMessage());
                 return o;
             }
@@ -160,7 +198,7 @@ public final class AgentRuntime {
                 AuditLog.write("need_confirmation", new JSONObject()
                         .put("task_id", plan.taskId)
                         .put("pending", needConfirm.size()));
-                JSONObject o = planResult(taskId, plan, "NEED_CONFIRMATION", results, null);
+                JSONObject o = planResult(taskId, plan, "NEED_CONFIRMATION", results, null, display);
                 o.put("pending_confirmations", pending);
                 o.put("hint", "把计划原样重发并置 confirmed=true 可放行以上动作；"
                         + "或将 risk 降为 low（仅限无外部副作用的动作）");
@@ -177,7 +215,7 @@ public final class AgentRuntime {
             if (isDuplicate(fingerprint)) {
                 trace.finalStatus = "DUPLICATE_PLAN";
                 trace.summary = "计划指纹重复";
-                JSONObject o = planResult(taskId, plan, "DUPLICATE_PLAN", results, null);
+                JSONObject o = planResult(taskId, plan, "DUPLICATE_PLAN", results, null, display);
                 o.put("error", "相同 task_id + plan_id + 动作序列的计划已提交过，"
                         + "防重放保护拒绝执行。若是重试请新的 plan_id；若确需重放请改任一动作参数。");
                 return o;
@@ -190,6 +228,7 @@ public final class AgentRuntime {
                 runInfo.put("total_steps", plan.actions.size());
                 runInfo.put("step_index", 0);
                 runInfo.put("current_type", "");
+                if (display > 0) runInfo.put("display", display);
             } catch (Exception ignored) {
             }
             RUNNING.set(runInfo);
@@ -360,7 +399,7 @@ public final class AgentRuntime {
             AuditLog.write("task_end", auditEnd);
         }
 
-        JSONObject out = planResult(taskId, plan, finalStatus, results, null);
+        JSONObject out = planResult(taskId, plan, finalStatus, results, null, display);
         if (finalError != null) {
             out.put("error", finalError);
         }
@@ -434,12 +473,15 @@ public final class AgentRuntime {
 
     private static JSONObject planResult(String taskId, AgentModels.ActionPlan plan,
                                          String status, JSONArray results,
-                                         PerceptionProvider.Snapshot snapshot) {
+                                         PerceptionProvider.Snapshot snapshot, int display) {
         JSONObject o = new JSONObject();
         try {
             o.put("task_id", taskId);
             o.put("plan_id", plan.planId == null ? "" : plan.planId);
             o.put("status", status);
+            if (display > 0) {
+                o.put("display", display);
+            }
             o.put("results", results);
             if (snapshot != null) {
                 o.put("state", snapshot.toJson());

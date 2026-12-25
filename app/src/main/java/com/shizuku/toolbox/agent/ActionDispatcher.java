@@ -50,11 +50,27 @@ public final class ActionDispatcher {
     private final Context appContext;
     private final ShellManager shell;
     private final ConditionEvaluator finder;
+    /** 目标屏：0=主屏；>0=虚拟屏 displayId（input -d N / am start --display N / vdScreenshotSync） */
+    private final int display;
 
     public ActionDispatcher(Context appContext, ConditionEvaluator finder) {
+        this(appContext, finder, 0);
+    }
+
+    public ActionDispatcher(Context appContext, ConditionEvaluator finder, int display) {
         this.appContext = appContext.getApplicationContext();
         this.shell = ShellManager.get(this.appContext);
         this.finder = finder;
+        this.display = Math.max(0, display);
+    }
+
+    /** 按屏注入前缀：主屏 input ...；虚拟屏 input -d N ... */
+    private String inputCmd(String rest) {
+        return display > 0 ? "input -d " + display + " " + rest : "input " + rest;
+    }
+
+    private void runInput(String rest, int timeoutSec, DispatchResult r) throws Exception {
+        runShell(inputCmd(rest), timeoutSec, r);
     }
 
     public DispatchResult dispatch(AgentModels.Action action, BooleanSupplier cancelled) {
@@ -87,7 +103,7 @@ public final class ActionDispatcher {
                     doSwipe(action, r);
                     break;
                 case "press_back":
-                    runShell("input keyevent 4", 10, r);
+                    runInput("keyevent 4", 10, r);
                     break;
                 case "capture_screen":
                     doCaptureScreen(action, r);
@@ -158,11 +174,49 @@ public final class ActionDispatcher {
             runShell("am force-stop " + pkg, 10, r);
             try { Thread.sleep(600); } catch (InterruptedException ie) { throw new CancelledException(); }
         }
+        if (display > 0) {
+            String comp = resolveLauncherComponent(pkg, r);
+            if (comp == null) return;
+            String out = runShell("am start --display " + display + " -n " + comp
+                    + " -f 0x10200000", 15, r);
+            String lower = out.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("error") || lower.contains("exception")) {
+                r.status = S_FAILED;
+                r.error = "无法在虚拟屏启动 " + pkg + "：" + outputSnippet(out);
+                return;
+            }
+            r.resolvedTarget = new JSONObject().put("package", pkg)
+                    .put("component", comp).put("display", display);
+            return;
+        }
         String out = runShell("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", 12, r);
         if (out.contains("No activities found") || out.contains("monkey aborted")) {
             r.status = S_FAILED;
             r.error = "无法启动 " + pkg + "：没有可用入口 Activity";
         }
+    }
+
+    /** 虚拟屏启动需要显式入口组件（am start --display N -n pkg/act） */
+    private String resolveLauncherComponent(String pkg, DispatchResult r) throws Exception {
+        String out = runShell("cmd package resolve-activity --brief -a android.intent.action.MAIN "
+                + "-c android.intent.category.LAUNCHER " + pkg, 12, r);
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("([A-Za-z0-9._]+/[A-Za-z0-9._$]+)").matcher(out);
+        String comp = null;
+        while (m.find()) {
+            comp = m.group(1);
+        }
+        if (comp == null) {
+            r.status = S_FAILED;
+            r.error = "找不到应用入口 Activity：" + pkg + "（" + outputSnippet(out) + "）";
+        }
+        return comp;
+    }
+
+    private static String outputSnippet(String out) {
+        if (out == null) return "";
+        String s = out.replace('\n', ' ').trim();
+        return s.length() > 200 ? s.substring(0, 200) + "…" : s;
     }
 
     private void doClickNode(AgentModels.Action a, DispatchResult r, boolean longClick) throws Exception {
@@ -214,9 +268,9 @@ public final class ActionDispatcher {
                 }
                 if (longClick) {
                     int dur = a.argInt("duration_ms", 800);
-                    runShell("input swipe " + cx + " " + cy + " " + cx + " " + cy + " " + dur, 10, r);
+                    runInput("swipe " + cx + " " + cy + " " + cx + " " + cy + " " + dur, 10, r);
                 } else {
-                    runShell("input tap " + cx + " " + cy, 10, r);
+                    runInput("tap " + cx + " " + cy, 10, r);
                 }
                 r.error = null;
             }
@@ -257,7 +311,7 @@ public final class ActionDispatcher {
                 }
                 r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
                 JSONObject t = r.resolvedTarget;
-                runShell("input tap " + t.optInt("center_x", 0) + " " + t.optInt("center_y", 0), 10, r);
+                runInput("tap " + t.optInt("center_x", 0) + " " + t.optInt("center_y", 0), 10, r);
                 Thread.sleep(350);
             } finally {
                 f.recycleAll();
@@ -272,16 +326,16 @@ public final class ActionDispatcher {
             }
         }
         if (ascii) {
-            runShell("input text '" + text.replace("'", "'\\''").replace(" ", "%s") + "'", 15, r);
+            runInput("text '" + text.replace("'", "'\\''").replace(" ", "%s") + "'", 15, r);
         } else {
             // 非 ASCII（中文等）：写剪贴板 + 粘贴键（与 text_input 工具同通道）
             runShell("am broadcast -n com.shizuku.toolbox/.service.ClipboardSetter --es text '"
                     + text.replace("'", "'\\''") + "'", 15, r);
-            runShell("input keyevent 279", 15, r);
+            runInput("keyevent 279", 15, r);
         }
         if (submit) {
             Thread.sleep(120);
-            runShell("input keyevent 66", 10, r);
+            runInput("keyevent 66", 10, r);
         }
     }
 
@@ -297,6 +351,10 @@ public final class ActionDispatcher {
                     JSONObject t = f.candidates.get(0);
                     cx = t.optInt("center_x", -1);
                     cy = t.optInt("center_y", -1);
+                } else if (display > 0) {
+                    r.status = S_TARGET_NOT_FOUND;
+                    r.error = f.detail;
+                    return;
                 }
             } finally {
                 f.recycleAll();
@@ -328,7 +386,7 @@ public final class ActionDispatcher {
             y1 = cy - dist / 2;
             y2 = cy + dist / 2;
         }
-        runShell("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
+        runInput("swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
     }
 
     private void doTap(AgentModels.Action a, DispatchResult r) throws Exception {
@@ -339,7 +397,7 @@ public final class ActionDispatcher {
             r.error = "tap 需要有效坐标";
             return;
         }
-        runShell("input tap " + x + " " + y, 10, r);
+        runInput("tap " + x + " " + y, 10, r);
     }
 
     private void doSwipe(AgentModels.Action a, DispatchResult r) throws Exception {
@@ -351,30 +409,49 @@ public final class ActionDispatcher {
             return;
         }
         int dur = Math.max(50, Math.min(5000, a.argInt("duration_ms", 300)));
-        runShell("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
+        runInput("swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + dur, 12, r);
     }
 
     private void doCaptureScreen(AgentModels.Action a, DispatchResult r) throws Exception {
         int quality = Math.max(1, Math.min(100, a.argInt("quality", 60)));
         int maxWidth = Math.max(0, Math.min(10000, a.argInt("maxWidth", 720)));
-        final CountDownLatch latch = new CountDownLatch(1);
-        final AtomicReference<Bitmap> bmp = new AtomicReference<>();
-        final AtomicReference<String> err = new AtomicReference<>();
-        shell.screenshot((bitmap, error) -> {
-            bmp.set(bitmap);
-            err.set(error);
-            latch.countDown();
-        });
-        if (!latch.await(20, TimeUnit.SECONDS)) {
-            r.status = S_FAILED;
-            r.error = "截屏超时";
-            return;
-        }
-        Bitmap b = bmp.get();
-        if (b == null) {
-            r.status = S_FAILED;
-            r.error = "截屏失败：" + (err.get() == null ? "未知错误" : err.get());
-            return;
+        final Bitmap b;
+        if (display > 0) {
+            Bitmap vd;
+            try {
+                vd = shell.vdScreenshotSync();
+            } catch (Exception e) {
+                r.status = S_FAILED;
+                r.error = "虚拟屏截屏失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+                return;
+            }
+            if (vd == null) {
+                r.status = S_FAILED;
+                r.error = "虚拟屏暂无画面（虚拟屏未创建或还没有出帧）";
+                return;
+            }
+            b = vd;
+        } else {
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicReference<Bitmap> bmp = new AtomicReference<>();
+            final AtomicReference<String> err = new AtomicReference<>();
+            shell.screenshot((bitmap, error) -> {
+                bmp.set(bitmap);
+                err.set(error);
+                latch.countDown();
+            });
+            if (!latch.await(20, TimeUnit.SECONDS)) {
+                r.status = S_FAILED;
+                r.error = "截屏超时";
+                return;
+            }
+            Bitmap bm = bmp.get();
+            if (bm == null) {
+                r.status = S_FAILED;
+                r.error = "截屏失败：" + (err.get() == null ? "未知错误" : err.get());
+                return;
+            }
+            b = bm;
         }
         Bitmap out = b;
         try {
@@ -455,6 +532,17 @@ public final class ActionDispatcher {
     }
 
     private android.graphics.Point screenSize() {
+        if (display > 0) {
+            try {
+                JSONObject st = new JSONObject(shell.vdStatusSync());
+                int w = st.optInt("width", 0);
+                int h = st.optInt("height", 0);
+                if (st.optBoolean("active", false) && w > 0 && h > 0) {
+                    return new android.graphics.Point(w, h);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
                     appContext.getSystemService(Context.DISPLAY_SERVICE);

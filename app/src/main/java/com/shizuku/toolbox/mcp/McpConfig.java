@@ -22,6 +22,9 @@ public final class McpConfig {
     private static final String KEY_PORT = "port";
     private static final String KEY_TOKEN = "token";
 
+    // 默认目标屏（AI/MCP 工具未传 display 时）
+    private static final String KEY_DEFAULT_DISPLAY = "default_display";
+
     // 云端中继
     private static final String KEY_RELAY_ENABLED = "relay_enabled";
     private static final String KEY_RELAY_URL = "relay_url";
@@ -75,6 +78,17 @@ public final class McpConfig {
             sb.append(String.format(Locale.US, "%02x", b & 0xff));
         }
         return sb.toString();
+    }
+
+    // ------------------------------------------------------------ 默认目标屏
+
+    /** AI/MCP 未传 display 时的默认目标屏：true=虚拟屏，false=主屏（默认）。虚拟屏未开启时自动回落主屏。 */
+    public static boolean isDefaultVirtualDisplay(Context context) {
+        return prefs(context).getBoolean(KEY_DEFAULT_DISPLAY, false);
+    }
+
+    public static void setDefaultVirtualDisplay(Context context, boolean virtual) {
+        prefs(context).edit().putBoolean(KEY_DEFAULT_DISPLAY, virtual).apply();
     }
 
     // ------------------------------------------------------------ 云端中继

@@ -1,7 +1,11 @@
 package com.shizuku.toolbox.agent;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.view.accessibility.AccessibilityNodeInfo;
+
+import com.shizuku.toolbox.ShellManager;
+import com.shizuku.toolbox.mcp.OcrHelper;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -17,10 +21,14 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class PerceptionProvider {
 
     private final Context appContext;
+    /** 目标屏：0=主屏（无障碍控件树）；>0=虚拟屏 displayId（无控件树：dumpsys 前台 + 截图 OCR 文本） */
+    private final int display;
     private static final AtomicLong STATE_VERSION = new AtomicLong(0);
 
     // Phase 7：短 TTL 快照缓存，窗口/内容变化（纪元）时失效
     private static final long CACHE_TTL_MS = 300;
+    /** 虚拟屏快照含 OCR 识别，缓存稍长避免高频轮询重复识别 */
+    private static final long VIRTUAL_CACHE_TTL_MS = 800;
     private PerceptionProvider.Snapshot cache;
     private long cacheAt;
     private long cacheEpoch = -1;
@@ -29,7 +37,16 @@ public final class PerceptionProvider {
             new java.util.concurrent.ConcurrentHashMap<>();
 
     public PerceptionProvider(Context appContext) {
+        this(appContext, 0);
+    }
+
+    public PerceptionProvider(Context appContext, int display) {
         this.appContext = appContext.getApplicationContext();
+        this.display = Math.max(0, display);
+    }
+
+    public int display() {
+        return display;
     }
 
     /**
@@ -39,7 +56,8 @@ public final class PerceptionProvider {
     public synchronized Snapshot snapshotLight() {
         long now = android.os.SystemClock.uptimeMillis();
         long epoch = com.shizuku.toolbox.service.UiTreeService.stateEpoch();
-        if (cache != null && now - cacheAt < CACHE_TTL_MS && epoch == cacheEpoch) {
+        long ttl = display > 0 ? VIRTUAL_CACHE_TTL_MS : CACHE_TTL_MS;
+        if (cache != null && now - cacheAt < ttl && epoch == cacheEpoch) {
             // 缓存命中：版本号仍递增，供观察引用，但内容复用
             Snapshot s = cache;
             s.stateVersion = nextVersion();
@@ -86,6 +104,11 @@ public final class PerceptionProvider {
     public static final class Snapshot {
         public long stateVersion;
         public boolean a11yConnected;
+        /** 0=主屏；>0=虚拟屏 displayId */
+        public int display;
+        /** 虚拟屏：可见文本来自 OCR 时为 true */
+        public boolean ocrUsed;
+        public String ocrError = "";
         public String foregroundPackage = "";
         public String foregroundWindow = "";
         public JSONObject focusedNode;       // 可空
@@ -101,6 +124,11 @@ public final class PerceptionProvider {
             try {
                 o.put("state_version", stateVersion);
                 o.put("a11y_connected", a11yConnected);
+                if (display > 0) {
+                    o.put("display", display);
+                    o.put("text_source", ocrUsed ? "ocr" : "none");
+                    if (!ocrError.isEmpty()) o.put("ocr_error", ocrError);
+                }
                 o.put("foreground_package", foregroundPackage);
                 if (!foregroundWindow.isEmpty()) {
                     o.put("foreground_window", foregroundWindow);
@@ -128,9 +156,13 @@ public final class PerceptionProvider {
         /** 给 Planner 的一段紧凑文本摘要 */
         public String describe() {
             StringBuilder sb = new StringBuilder();
-            sb.append("state_version=").append(stateVersion)
-                    .append(" 前台=").append(foregroundPackage.isEmpty() ? "?" : foregroundPackage)
-                    .append(a11yConnected ? "" : "（无障碍未连接）").append('\n');
+            sb.append("state_version=").append(stateVersion);
+            if (display > 0) {
+                sb.append(" 虚拟屏=display ").append(display)
+                        .append(ocrUsed ? "（无控件树，文本为 OCR 识别）" : "（无控件树，OCR 不可用）");
+            }
+            sb.append(" 前台=").append(foregroundPackage.isEmpty() ? "?" : foregroundPackage)
+                    .append(display > 0 ? "" : (a11yConnected ? "" : "（无障碍未连接）")).append('\n');
             if (focusedNode != null) {
                 String t = focusedNode.optString("text", "");
                 String cls = focusedNode.optString("className", "");
@@ -158,6 +190,14 @@ public final class PerceptionProvider {
         long t0 = android.os.SystemClock.uptimeMillis();
         Snapshot s = new Snapshot();
         s.stateVersion = nextVersion();
+        s.display = display;
+        if (display > 0) {
+            s.a11yConnected = false;
+            buildVirtualSnapshot(s);
+            s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+            s.stateHash = stateHash(s);
+            return s;
+        }
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
             s.a11yConnected = false;
@@ -284,6 +324,133 @@ public final class PerceptionProvider {
             if (p != null) p.destroy();
         }
         return "";
+    }
+
+    // ------------------------------------------------------------ 虚拟屏感知（无控件树）
+
+    /**
+     * 虚拟屏快照：无无障碍控件树。
+     * 前台包名/窗口从 dumpsys 的对应 display 段落解析；可见文本从虚拟屏截图 OCR 获得。
+     */
+    private void buildVirtualSnapshot(Snapshot s) {
+        s.foregroundPackage = foregroundPackageVirtual(display);
+        s.foregroundWindow = foregroundWindowVirtual(display);
+        try {
+            ShellManager shell = ShellManager.get(appContext);
+            Bitmap bmp = shell.vdScreenshotSync();
+            if (bmp == null) {
+                s.ocrError = "虚拟屏暂无画面";
+                return;
+            }
+            try {
+                JSONArray lines = OcrHelper.recognize(appContext, bmp);
+                List<String> texts = new ArrayList<>();
+                for (int i = 0; i < lines.length() && texts.size() < 60; i++) {
+                    JSONObject o = lines.optJSONObject(i);
+                    if (o == null) continue;
+                    String t = o.optString("text", "").trim();
+                    if (t.isEmpty() || t.length() > 120) continue;
+                    if (!texts.contains(t)) texts.add(t);
+                }
+                s.visibleTexts = texts;
+                s.ocrUsed = true;
+            } finally {
+                bmp.recycle();
+            }
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
+            s.ocrError = msg.length() > 160 ? msg.substring(0, 160) : msg;
+        }
+    }
+
+    /** 虚拟屏当前前台包名：解析 dumpsys activity activities 的 Display #N 段落中的 topResumedActivity */
+    private String foregroundPackageVirtual(int displayId) {
+        try {
+            String out = runShellSync("dumpsys activity activities | grep -E 'Display #|ResumedActivity'", 8);
+            if (out.isEmpty()) return "";
+            int curDisplay = -1;
+            String result = "";
+            for (String line : out.split("\n")) {
+                int di = line.indexOf("Display #");
+                if (di >= 0) {
+                    int p = di + "Display #".length();
+                    int q = p;
+                    while (q < line.length() && Character.isDigit(line.charAt(q))) q++;
+                    if (q > p) curDisplay = Integer.parseInt(line.substring(p, q));
+                    continue;
+                }
+                if (curDisplay == displayId && line.contains("ResumedActivity")) {
+                    String pkg = extractPackageFromComponentLine(line);
+                    if (!pkg.isEmpty()) {
+                        result = pkg;
+                        break;
+                    }
+                }
+            }
+            return result;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 虚拟屏当前焦点窗口：解析 dumpsys window displays 的 Display: mDisplayId=N → mCurrentFocus */
+    private String foregroundWindowVirtual(int displayId) {
+        try {
+            String out = runShellSync(
+                    "dumpsys window displays | grep -E 'Display: mDisplayId=|mCurrentFocus='", 8);
+            if (out.isEmpty()) return "";
+            int curDisplay = -1;
+            for (String line : out.split("\n")) {
+                int di = line.indexOf("Display: mDisplayId=");
+                if (di >= 0) {
+                    int p = di + "Display: mDisplayId=".length();
+                    int q = p;
+                    while (q < line.length() && Character.isDigit(line.charAt(q))) q++;
+                    if (q > p) curDisplay = Integer.parseInt(line.substring(p, q));
+                    continue;
+                }
+                if (curDisplay == displayId && line.contains("mCurrentFocus=")
+                        && !line.contains("null")) {
+                    String comp = extractComponentToken(line);
+                    if (!comp.isEmpty()) return comp;
+                }
+            }
+            return "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 从 ActivityRecord{... u0 pkg/.Activity ...} 行中提取包名 */
+    private static String extractPackageFromComponentLine(String line) {
+        String comp = extractComponentToken(line);
+        if (comp.isEmpty()) return "";
+        int slash = comp.indexOf('/');
+        return slash > 0 ? comp.substring(0, slash) : "";
+    }
+
+    /** 提取形如 pkg/pkg.Activity 或 pkg/.Activity 的组件 token */
+    private static String extractComponentToken(String line) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("([A-Za-z][A-Za-z0-9._]*/[A-Za-z0-9._$]+)").matcher(line);
+        String comp = "";
+        while (m.find()) {
+            comp = m.group(1);
+        }
+        return comp;
+    }
+
+    /** 通过 Shizuku shell 通道同步执行查询命令（禁止主线程调用；失败返回空串） */
+    private String runShellSync(String command, int timeoutSec) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            return "";
+        }
+        try {
+            ShellManager.ExecResult r = ShellManager.get(appContext).execSync(command, timeoutSec);
+            return r == null || r.output == null ? "" : r.output;
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private static String clip(String s, int max) {

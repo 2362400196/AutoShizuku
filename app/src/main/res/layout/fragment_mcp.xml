@@ -279,6 +279,24 @@
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_default_virtual"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="默认目标屏：虚拟屏（AI / MCP）"
+                    android:textColor="@color/onSurface"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="开启后，AI / MCP 调用未传 display 时默认作用于虚拟屏（含 Agent 计划的感知与动作）；虚拟屏未开启或关闭后自动回落主屏。关闭则默认主屏。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="11sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

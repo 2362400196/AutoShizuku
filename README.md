@@ -14,10 +14,10 @@
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本）
-- **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具传 `display="virtual"`），截图、OCR、点击、启动 App 都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面
+- **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「MCP」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.17，共 31 个）
+## MCP 工具一览（v1.18，共 31 个）
 
 **基础操控**
 
@@ -36,13 +36,13 @@
 | `open_app` | 按应用名/包名直接打开应用（支持 `force_stop` 强制冷启动） |
 | `shell_command` / 应用管理类 | shell 执行、应用列表、强制停止、权限管理等 |
 
-> 以上感知与操控工具（`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions`）都支持可选参数 `display`：省略或 `main` = 主屏，`virtual` = 当前离屏虚拟屏，也可直接传数字 displayId。虚拟屏内没有无障碍控件树，定位文字请用 `ocr_find`；详细用法与限制见 [MCP.md](MCP.md)。
+> 以上感知与操控工具（`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions`）以及 Agent 工具（`agent_get_state` / `agent_execute_plan` / `agent_skill_run` / `agent_verify_condition`）都支持可选参数 `display`：省略 = App「MCP」页的默认目标屏设置（默认主屏），`main`/`0` = 主屏，`virtual` = 当前离屏虚拟屏，也可直接传数字 displayId。虚拟屏内没有无障碍控件树，定位文字请用 `ocr_find` 或 `agent_get_state` 的 OCR 文本；详细用法与限制见 [MCP.md](MCP.md)。
 
 **Agent Runtime（推荐入口）**
 
 | 工具 | 说明 |
 |---|---|
-| `agent_execute_plan` | 提交 ActionPlan（带 selector 定位、wait_until 验证、失败即停），手机端本地连续执行 |
+| `agent_execute_plan` | 提交 ActionPlan（带 selector 定位、wait_until 验证、失败即停），手机端本地连续执行；支持 `display="virtual"`（虚拟屏感知走 dumpsys+OCR，动作走按屏 input/am start） |
 | `agent_get_state` | 当前前台应用 + 可见文本 + 可用动作白名单（AI 规划依据） |
 | `agent_get_trace` | 查看历史执行轨迹（每步状态/耗时），失败定位 |
 | `agent_task_status` / `agent_cancel_task` | 并发查询执行进度 / 取消执行中的计划 |
@@ -87,7 +87,7 @@
 - 重复任务优先用 `agent_execute_plan` / `agent_skill_run`（本地连续执行、逐步验证），比逐个调用单步工具快一个数量级
 - 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）
 - 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`
-- 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏）
+- 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`（Agent 计划同样支持）；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏），或在 App「MCP」页打开「默认目标屏：虚拟屏（AI / MCP）」让所有未指定 display 的调用默认走虚拟屏
 - 在可信局域网内使用，不要把服务端口暴露到公网
 
 ## 构建

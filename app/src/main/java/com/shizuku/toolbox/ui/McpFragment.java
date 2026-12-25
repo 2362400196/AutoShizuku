@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.mcp.McpConfig;
@@ -61,6 +62,7 @@ public class McpFragment extends Fragment {
     private MaterialButton btnCopyToken;
     private MaterialButton btnSave;
     private MaterialButton btnCopyConfig;
+    private MaterialSwitch switchDefaultVirtual;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ShizukuState.Listener shizukuListener = this::updateUi;
@@ -96,9 +98,17 @@ public class McpFragment extends Fragment {
         etRelayToken = view.findViewById(R.id.et_relay_token);
         etRelayDeviceId = view.findViewById(R.id.et_relay_device_id);
         btnRelaySave = view.findViewById(R.id.btn_relay_save);
+        switchDefaultVirtual = view.findViewById(R.id.switch_default_virtual);
 
         btnA11y.setOnClickListener(v -> openAccessibilitySettings());
         btnRelaySave.setOnClickListener(v -> onRelaySaveClick());
+        switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(requireContext()));
+        switchDefaultVirtual.setOnCheckedChangeListener((buttonView, checked) -> {
+            McpConfig.setDefaultVirtualDisplay(requireContext(), checked);
+            toast(checked
+                    ? "默认目标屏已设为虚拟屏（未开启虚拟屏时自动回落主屏）"
+                    : "默认目标屏已设回主屏");
+        });
 
         btnToggle.setOnClickListener(v -> onToggleClick());
         btnSave.setOnClickListener(v -> onSaveClick());
@@ -132,6 +142,7 @@ public class McpFragment extends Fragment {
             // 用户刚授予悬浮窗权限：重启服务让后台保活悬浮窗生效
             McpServerService.start(ctx, true);
         }
+        switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(ctx));
         updateUi();
         // 从无障碍设置返回时，连接需要一点时间，延迟刷新一次状态
         mainHandler.postDelayed(this::updateUi, 1200);

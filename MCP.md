@@ -52,13 +52,13 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_play` | `name`（必填）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，结束截屏。适合复现用户手动演示的流程。 |
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
-| `agent_execute_plan` | `plan`（ActionPlan JSON） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制轨迹入库（`recorded/<plan_id>`）。 |
+| `agent_execute_plan` | `plan`（ActionPlan JSON）、`display`（可选，按屏参数） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制轨迹入库（`recorded/<plan_id>`）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
 | `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、意图描述、参数、成功/失败统计）。 |
 | `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
-| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`confirmed` | 按参数替换展开模板 → 走计划执行公共路径 → 回写成功/失败统计。秒级重放，优先于重新规划。 |
+| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`confirmed`，`display`（可选） | 按参数替换展开模板 → 走计划执行公共路径 → 回写成功/失败统计。秒级重放，优先于重新规划。`display="virtual"` 时整套技能在虚拟屏重放。 |
 | `agent_skill_delete` | `skill_id` | 删除一条技能。 |
-| `agent_get_state` | 无 | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。 |
-| `agent_verify_condition` | `condition`（JSON 条件） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。 |
+| `agent_get_state` | `display`（可选）、`selector`、`screenshot`、`since_version` | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。`display="virtual"` 时返回虚拟屏前台包名与 OCR 可见文本（`text_source=ocr`，无焦点控件/控件树）。 |
+| `agent_verify_condition` | `condition`（JSON 条件）、`display`（可选） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。`display="virtual"` 时按虚拟屏 OCR 文本与前台包名求值（`resource_id`/`focused_edit` 不可用）。 |
 | `agent_cancel_task` | `task_id` | 取消一个正在执行的任务计划（可在计划执行中并发调用）。 |
 | `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认；`grant=true` 放行，`false` 拒绝并停止计划。 |
 | `agent_task_status` | 无 | 查询当前正在执行的任务：第几步、当前动作、是否有等待中的风险确认。 |
@@ -66,20 +66,22 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
-**按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 均支持可选 `display`：省略（或 `main` / `0`）= 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
+**按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 以及 Agent 工具（`agent_execute_plan` / `agent_skill_run` / `agent_get_state` / `agent_verify_condition`）均支持可选 `display`：省略 = App「MCP」页「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中时解析为虚拟屏 displayId，虚拟屏未开启或关闭后自动回落主屏）；`main` / `0` = 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
 
 ### 虚拟屏（离屏运行）
 
 需要自动化在后台跑、同时用户继续用主屏做别的事时使用：
 
 1. `virtual_display(action="create")`：创建离屏虚拟屏（默认与主屏同分辨率/DPI，可传 `width` / `height` / `dpi`），返回 displayId。也可在 App「操控」页「虚拟屏（离屏运行）」卡片一键开关。
+   也可以在 App「MCP」页打开「默认目标屏：虚拟屏（AI / MCP）」：此后所有未显式传 `display` 的 AI/MCP 调用（含 Agent 路径）默认解析到虚拟屏；虚拟屏未开启或 `destroy` 后自动回落主屏，开关可随时关闭。
 2. `open_app(package="...", display="virtual")` 把应用拉起在虚拟屏；`screenshot(display="virtual")`、`ocr_find(display="virtual", click=true)`、`tap/swipe/long_press/key/text_input/actions(display="virtual")` 全部只作用于虚拟屏，主屏的焦点、触摸、截图不受影响。
+   **Agent Runtime 在虚拟屏运行**：`agent_execute_plan(display="virtual")`、`agent_skill_run(display="virtual")`、`agent_get_state(display="virtual")`、`agent_verify_condition(display="virtual")`。虚拟屏无控件树：`agent_get_state` 的前台包名/窗口取自 `dumpsys` 对应 display，可见文本来自虚拟屏截图 OCR（JSON 中 `a11y_connected=false`、`text_source="ocr"`）；计划内 `launch_app`（`am start --display N -n 入口组件`）、`tap` / `swipe` / `scroll` / `press_back` / `input_text`（`input -d N`）、`capture_screen`（宿主 ImageReader 帧）、`wait_until` / `postcondition` / `completion`（`foreground_package`、`visible_text`、`visible_text_contains`、`text_gone`、`all` / `any` 等）均可用；`click_node` / `long_click_node` / `find_node` 及 `resource_id` / `focused_edit` 条件在虚拟屏不可用，会返回明确提示（改用 `agent_get_state` 的 OCR 文本 / `ocr_find` 取坐标后 `tap` / `swipe`）。
    也可以在 App「操控」页开启虚拟屏后点「在虚拟屏打开应用」从已安装应用列表里选 App（等价于 `open_app(display="virtual")`）；此时操控页的预览卡片会切到虚拟屏并约每秒自动刷新，在预览上点按/拖动以及「返回 / 主页 / 最近」按钮只作用于虚拟屏，关闭虚拟屏后预览自动回到主屏。
 3. `virtual_display(action="destroy")` 释放；应用进程退出/被杀时宿主会自动回收虚拟屏并退出。
 
 注意事项：
 
-- 虚拟屏内**没有无障碍控件树**（`ui_dump` / `find_element` 不适用），定位元素请用 `ocr_find`。
+- 虚拟屏内**没有无障碍控件树**（`ui_dump` / `find_element` / `click_node` / `find_node` 不适用），定位元素请用 `ocr_find`，Agent 路径用 `agent_get_state(display="virtual")` 返回的 OCR 可见文本 + `tap`/`swipe`。
 - 默认创建为**私有屏**（未设 PUBLIC、宿主为 shell 身份），其它 App 通过 `DisplayManager` 枚举不到；但仍与主屏共享系统声音、通知、剪贴板、输入法、CPU/电量与同一份应用数据，DRM 版权视频可能黑屏。
 - 隔离性：画面/触控/截图/OCR 是独立的（SurfaceFlinger 独立合成），主屏正在用的 App 不会被打断；但不要用它做高风险/违规批量操作，风控看的是行为特征而非是否虚拟屏。
 - 实现上虚拟屏宿主是独立小 dex（源码 `vdhost/`，产物 `app/src/main/assets/vdhost.dex`），由 Shizuku 的 shell 身份通过 `app_process` 启动，不走 Shizuku UserService（部分 Android 16/17 的 HyperOS 上 UserService 启动会因 `LoadedApk.makeApplicationInner` 空指针崩溃）；宿主只监听 `127.0.0.1` 本地端口，客户端断开即自动释放并退出。

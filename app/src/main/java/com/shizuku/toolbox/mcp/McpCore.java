@@ -106,7 +106,8 @@ public final class McpCore {
                     + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。"
-            + "【虚拟屏】需要后台离屏跑任务、不占用用户手机主屏时：先 virtual_display(action=create) 创建虚拟屏，然后 open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 传 display=\"virtual\"（或直接传 displayId）即只作用于虚拟屏，用户可继续用主屏做别的事；虚拟屏内没有无障碍控件树，定位文字用 ocr_find；用完 virtual_display(action=destroy) 释放。";
+            + "【虚拟屏】需要后台离屏跑任务、不占用用户手机主屏时：先 virtual_display(action=create) 创建虚拟屏，然后 open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 以及 Agent 路径（agent_get_state/agent_execute_plan/agent_skill_run/agent_verify_condition）传 display=\"virtual\"（或数字 displayId）即只作用于虚拟屏，用户可继续用主屏；虚拟屏内没有无障碍控件树：定位文字用 ocr_find 或 agent_get_state 返回的 OCR 可见文本，操作改用 tap/swipe；Agent 计划在虚拟屏可用 launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until（visible_text/foreground_package 条件可用，文本来自 OCR），click_node/find_node/resource_id/focused_edit 不可用；用完 virtual_display(action=destroy) 释放。"
+            + "App「MCP」页可设「默认目标屏=虚拟屏」：未传 display 的 AI/MCP 调用（含 Agent 路径）默认全部作用于虚拟屏；虚拟屏未开启或关闭后自动回落主屏。";
 
     private static final String TOOLS_JSON = "["
             + "{"
@@ -118,7 +119,7 @@ public final class McpCore {
             + "      \"format\": {\"type\": \"string\", \"enum\": [\"jpeg\", \"png\"], \"description\": \"图片格式，默认 jpeg\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"JPEG 质量 1-100，默认 80\"},"
             + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"可选：把图片等比缩小到不超过该宽度（像素），0 或省略表示原始分辨率；缩放不影响屏幕坐标，点按仍使用原始坐标\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=主屏；virtual=虚拟屏（需先 virtual_display(action=create)）；也可传数字 displayId\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=默认目标屏（默认主屏）；virtual=虚拟屏（需先 virtual_display(action=create)）；也可传数字 displayId\"}"
             + "    }"
             + "  }"
             + "},"
@@ -144,7 +145,7 @@ public final class McpCore {
             + "      \"x\": {\"type\": \"integer\", \"description\": \"X 坐标（像素）\"},"
             + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"},"
             + "      \"highlight\": {\"type\": \"boolean\", \"description\": \"点击前闪高亮圈，默认 false\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x\", \"y\"]"
             + "  }"
@@ -160,7 +161,7 @@ public final class McpCore {
             + "      \"x2\": {\"type\": \"integer\", \"description\": \"终点 X\"},"
             + "      \"y2\": {\"type\": \"integer\", \"description\": \"终点 Y\"},"
             + "      \"duration\": {\"type\": \"integer\", \"minimum\": 50, \"maximum\": 5000, \"description\": \"滑动时长（毫秒），默认 300\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x1\", \"y1\", \"x2\", \"y2\"]"
             + "  }"
@@ -174,7 +175,7 @@ public final class McpCore {
             + "      \"x\": {\"type\": \"integer\", \"description\": \"X 坐标（像素）\"},"
             + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"},"
             + "      \"duration\": {\"type\": \"integer\", \"minimum\": 300, \"maximum\": 3000, \"description\": \"长按时长（毫秒），默认 800\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x\", \"y\"]"
             + "  }"
@@ -186,7 +187,7 @@ public final class McpCore {
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"key\": {\"type\": \"string\", \"description\": \"按键名称或数字 keycode，例如 back、home、recents、66\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"key\"]"
             + "  }"
@@ -199,7 +200,7 @@ public final class McpCore {
             + "    \"properties\": {"
             + "      \"text\": {\"type\": \"string\", \"description\": \"要输入的文本，支持中文\"},"
             + "      \"submit\": {\"type\": \"boolean\", \"description\": \"输入后是否按回车键提交，默认 false\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"text\"]"
             + "  }"
@@ -237,7 +238,7 @@ public final class McpCore {
             + "      \"regex\": {\"type\": \"boolean\", \"description\": \"text 是否按正则解释，默认 false\"},"
             + "      \"click\": {\"type\": \"boolean\", \"description\": \"true 时找到后立即点击首个匹配中心，省一次 tap 往返\"},"
             + "      \"limit\": {\"type\": \"integer\", \"description\": \"最多返回几个匹配，默认 8\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"text\"]"
             + "  }"
@@ -284,7 +285,7 @@ public final class McpCore {
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"附带截图的 JPEG 质量，默认 80\"},"
             + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：整组动作的目标屏（省略=主屏；virtual=虚拟屏），steps 里也可单独用 display 覆盖\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：整组动作的目标屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏），steps 里也可单独用 display 覆盖\"}"
             + "    },"
             + "    \"required\": [\"steps\"]"
             + "  }"
@@ -301,7 +302,7 @@ public final class McpCore {
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"附带截图的 JPEG 质量，默认 80\"},"
             + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"},"
-            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：启动到哪块屏（省略=主屏；virtual=虚拟屏，需要先 virtual_display(action=create)）\"}"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：启动到哪块屏（省略=默认目标屏（默认主屏）；virtual=虚拟屏，需要先 virtual_display(action=create)）\"}"
             + "    }"
             + "  }"
             + "},"
@@ -357,7 +358,7 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(low/medium/high)。计划建议 5~8 步；高风险动作需 confirmed=true。执行成功时第 4 项工具结果说明如何结束，条件不满足时返回 current_state 帮助你重规划。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(low/medium/high)。计划建议 5~8 步；高风险动作需 confirmed=true。执行成功时第 4 项工具结果说明如何结束，条件不满足时返回 current_state 帮助你重规划。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -374,7 +375,8 @@ public final class McpCore {
             + "          \"completion\": {\"type\": \"object\", \"description\": \"整段计划的完成条件（JSON 条件）\"}"
             + "        },"
             + "        \"required\": [\"actions\"]"
-            + "      }"
+            + "      },"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId。虚拟屏无控件树：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，click_node/find_node 不可用\"}"
             + "    },"
             + "    \"required\": [\"plan\"]"
             + "  }"
@@ -411,13 +413,14 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_run\","
-            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数替换 → 走计划执行公共路径 → 成功/失败回写统计。等价于 agent_execute_plan 但无需重新构造计划，命中即秒级重放。\","
+            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数替换 → 走计划执行公共路径 → 成功/失败回写统计。等价于 agent_execute_plan 但无需重新构造计划，命中即秒级重放。支持 display 参数（virtual=虚拟屏执行，语义同 agent_execute_plan）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"skill_id\": {\"type\": \"string\"},"
             + "      \"params\": {\"type\": \"object\", \"description\": \"参数值，键对应 steps 中的 {param} 占位符；数值可直接替换为坐标等\"},"
-            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"技能内含 high 风险动作时需 true\"}"
+            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"技能内含 high 风险动作时需 true\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId\"}"
             + "    },"
             + "    \"required\": [\"skill_id\"]"
             + "  }"
@@ -435,10 +438,11 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_get_state\","
-            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，不要臆测页面。可选参数：selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
+            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，不要臆测页面。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId\"},"
             + "      \"selector\": {\"type\": \"object\", \"description\": \"可选：按 selector 返回匹配节点详情（text/resource_id/bounds/clickable 等），支持 index 指定第 N 个\"},"
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"可选：true 时附带一张压缩截图（默认 maxWidth 640）\"},"
             + "      \"since_version\": {\"type\": \"integer\", \"description\": \"可选：返回 changed=true/false 表示自该状态版本以来页面内容是否变化\"}"
@@ -447,11 +451,12 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_verify_condition\","
-            + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / all / any。用于确认上一步操作是否真的生效。\","
+            + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / all / any。用于确认上一步操作是否真的生效。支持 display 参数（virtual=虚拟屏：可用 visible_text/foreground_package，文本来自 OCR；resource_id/focused_edit 不可用）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
-            + "      \"condition\": {\"type\": \"object\", \"description\": \"JSON 条件，如 {visible_text:'张三'} 或 {any:[{visible_text:'发送'},{resource_id:'com.tencent.mm:id/send'}]}\"}"
+            + "      \"condition\": {\"type\": \"object\", \"description\": \"JSON 条件，如 {visible_text:'张三'} 或 {any:[{visible_text:'发送'},{resource_id:'com.tencent.mm:id/send'}]}\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId\"}"
             + "    },"
             + "    \"required\": [\"condition\"]"
             + "  }"
@@ -1065,11 +1070,12 @@ public final class McpCore {
             throw new IllegalArgumentException("缺少参数 plan（ActionPlan JSON 对象，"
                     + "参考 agent_get_state 返回的动作白名单说明）");
         }
-        return formatPlanResult(executePlanJson(planJson));
+        int display = displayIdFromArgs(args);
+        return formatPlanResult(executePlanJson(planJson, display));
     }
 
     /** 计划执行公共路径：解析 → 执行 → 成功自动录制轨迹。agent_execute_plan 与 agent_skill_run 共用 */
-    private JSONObject executePlanJson(JSONObject planJson) throws Exception {
+    private JSONObject executePlanJson(JSONObject planJson, int display) throws Exception {
         // Shizuku 就绪检查下沉到动作层：request_confirmation / a11y 动作等
         // 不依赖 shell 的计划也能执行；shell 动作执行时自会返回 PERMISSION_DENIED
         AgentModels.ActionPlan plan;
@@ -1080,7 +1086,7 @@ public final class McpCore {
         }
         JSONObject out;
         try {
-            out = agentRuntime.executePlan(plan);
+            out = agentRuntime.executePlan(plan, display);
         } catch (Exception e) {
             throw new ToolFailure("计划执行异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
@@ -1113,6 +1119,7 @@ public final class McpCore {
         }
         JSONArray actions = TrajectoryStore.applyParams(steps, args.optJSONObject("params"));
         long ts = System.currentTimeMillis();
+        int display = displayIdFromArgs(args);
         JSONObject planJson = new JSONObject()
                 .put("protocol_version", "1.0")
                 .put("task_id", "skill-" + ts)
@@ -1120,7 +1127,7 @@ public final class McpCore {
                 .put("goal", skill.optString("intent_desc", id))
                 .put("confirmed", args.optBoolean("confirmed", false))
                 .put("actions", actions);
-        JSONObject out = executePlanJson(planJson);
+        JSONObject out = executePlanJson(planJson, display);
         boolean success = "SUCCESS".equals(out.optString("final_status"));
 
         // 失败自愈：技能声明 auto_reset_retry 时，强杀目标应用冷启动后自动重跑一次。
@@ -1141,7 +1148,7 @@ public final class McpCore {
                         .put("goal", skill.optString("intent_desc", id))
                         .put("confirmed", args.optBoolean("confirmed", false))
                         .put("actions", actions2);
-                JSONObject out2 = executePlanJson(planJson2);
+                JSONObject out2 = executePlanJson(planJson2, display);
                 if ("SUCCESS".equals(out2.optString("final_status"))) {
                     out = out2.put("auto_reset_retry", true);
                     success = true;
@@ -1309,7 +1316,9 @@ public final class McpCore {
     /** 感知层：结构化状态快照 + 白名单说明（Planner 规划前必读）；支持 selector 细看 / 截图 / 变更检测 */
     private JSONArray toolAgentGetState(JSONObject args) throws Exception {
         JSONObject empty = args == null ? new JSONObject() : args;
-        PerceptionProvider perception = agentRuntime.perception();
+        int display = displayIdFromArgs(empty);
+        PerceptionProvider perception = agentRuntime.perception(display);
+        ConditionEvaluator evaluator = agentRuntime.evaluator(display);
         Boolean changed = null;
         Long since = empty.has("since_version") ? empty.optLong("since_version", -1) : null;
         if (since != null && since >= 0) {
@@ -1317,7 +1326,12 @@ public final class McpCore {
         }
         PerceptionProvider.Snapshot s = perception.snapshotLight();
         StringBuilder sb = new StringBuilder();
-        sb.append("当前设备状态（protocol ").append(AgentModels.PROTOCOL_VERSION).append("）：\n");
+        sb.append("当前设备状态（protocol ").append(AgentModels.PROTOCOL_VERSION);
+        if (display > 0) {
+            sb.append("，目标屏=虚拟屏 display ").append(display)
+                    .append("，无无障碍控件树");
+        }
+        sb.append("）：\n");
         sb.append(s.describe()).append('\n');
         JSONObject sj = s.toJson();
         if (changed != null) {
@@ -1331,7 +1345,7 @@ public final class McpCore {
         if (sel != null) {
             try {
                 AgentModels.Selector selector = AgentModels.parseSelector(sel);
-                ConditionEvaluator.FindResult f = agentRuntime.evaluator().find(selector);
+                ConditionEvaluator.FindResult f = evaluator.find(selector);
                 try {
                     if (!f.found) {
                         sb.append("\nselector 匹配：未找到（").append(f.detail).append("）");
@@ -1349,39 +1363,31 @@ public final class McpCore {
             }
         }
 
-        // 视觉兜底：按需截图
+        // 视觉兜底：按需截图（主屏走 screencap，虚拟屏走宿主 ImageReader 帧）
         JSONArray content = new JSONArray();
         if (empty.optBoolean("screenshot", false)) {
             int quality = Math.max(1, Math.min(100, empty.optInt("quality", 55)));
             int maxWidth = Math.max(0, Math.min(10000, empty.optInt("maxWidth", 640)));
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            final java.util.concurrent.atomic.AtomicReference<Bitmap> bmp = new java.util.concurrent.atomic.AtomicReference<>();
-            final java.util.concurrent.atomic.AtomicReference<String> err = new java.util.concurrent.atomic.AtomicReference<>();
-            shell().screenshot((bitmap, error) -> {
-                bmp.set(bitmap);
-                err.set(error);
-                latch.countDown();
-            });
-            if (latch.await(20, java.util.concurrent.TimeUnit.SECONDS)) {
-                Bitmap b = bmp.get();
-                if (b != null) {
-                    Bitmap out = b;
-                    try {
-                        if (maxWidth > 0 && b.getWidth() > maxWidth) {
-                            int h = Math.max(1, Math.round(b.getHeight() * (maxWidth / (float) b.getWidth())));
-                            out = Bitmap.createScaledBitmap(b, maxWidth, h, true);
-                        }
-                        ByteArrayOutputStream bos = new ByteArrayOutputStream(256 * 1024);
-                        out.compress(Bitmap.CompressFormat.JPEG, quality, bos);
-                        content.put(new JSONObject()
-                                .put("type", "image")
-                                .put("data", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP))
-                                .put("mimeType", "image/jpeg"));
-                    } finally {
-                        if (out != b) out.recycle();
-                        b.recycle();
+            try {
+                Bitmap b = screenshotSync(display);
+                Bitmap out = b;
+                try {
+                    if (maxWidth > 0 && b.getWidth() > maxWidth) {
+                        int h = Math.max(1, Math.round(b.getHeight() * (maxWidth / (float) b.getWidth())));
+                        out = Bitmap.createScaledBitmap(b, maxWidth, h, true);
                     }
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(256 * 1024);
+                    out.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+                    content.put(new JSONObject()
+                            .put("type", "image")
+                            .put("data", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP))
+                            .put("mimeType", "image/jpeg"));
+                } finally {
+                    if (out != b) out.recycle();
+                    b.recycle();
                 }
+            } catch (Exception e) {
+                sb.append("\n截图失败：").append(e.getMessage() == null ? e.toString() : e.getMessage());
             }
         }
 
@@ -1444,10 +1450,10 @@ public final class McpCore {
         } catch (AgentModels.ProtocolException e) {
             throw new IllegalArgumentException("条件不合法：" + e.getMessage());
         }
-        Verifier.VerifyResult r = new Verifier(
-                agentRuntime.evaluator(),
-                agentRuntime.perception()).verifyNow(c);
+        int display = displayIdFromArgs(args);
+        Verifier.VerifyResult r = agentRuntime.verifier(display).verifyNow(c);
         return textContent((r.success ? "条件满足" : "条件不满足")
+                + (display > 0 ? "（虚拟屏 display " + display + "）" : "")
                 + (r.detail == null || r.detail.isEmpty() ? "" : "：" + r.detail)
                 + "（求值耗时 " + r.waitedMs + "ms）");
     }
@@ -2094,11 +2100,21 @@ public final class McpCore {
     // ------------------------------------------------------------ 虚拟屏（离屏）工具与参数解析
 
     /**
-     * 解析 display 参数：缺省 / "" / "main" / "0" = 主屏；"virtual"（或 vd）= 当前虚拟屏的 displayId；
+     * 解析 display 参数：缺省 = App「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中才生效，
+     * 虚拟屏未开启自动回落主屏）；"" / "main" / "0" = 主屏；"virtual"（或 vd）= 当前虚拟屏的 displayId；
      * 纯数字 = 指定 displayId。
      */
     private int displayIdFromArgs(JSONObject args) throws Exception {
-        if (!args.has("display") || args.isNull("display")) {
+        if (args == null || !args.has("display") || args.isNull("display")) {
+            if (McpConfig.isDefaultVirtualDisplay(appContext)) {
+                try {
+                    JSONObject st = new JSONObject(shell().vdStatusSync());
+                    if (st.optBoolean("active", false) && st.optInt("displayId", -1) > 0) {
+                        return st.optInt("displayId");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             return 0;
         }
         Object raw = args.opt("display");
@@ -2107,6 +2123,18 @@ public final class McpCore {
         }
         String s = String.valueOf(raw).trim().toLowerCase(Locale.US);
         if (s.isEmpty() || "main".equals(s) || "0".equals(s)) {
+            return 0;
+        }
+        if ("default".equals(s)) {
+            if (McpConfig.isDefaultVirtualDisplay(appContext)) {
+                try {
+                    JSONObject st = new JSONObject(shell().vdStatusSync());
+                    if (st.optBoolean("active", false) && st.optInt("displayId", -1) > 0) {
+                        return st.optInt("displayId");
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             return 0;
         }
         if ("virtual".equals(s) || "vd".equals(s) || "auto".equals(s)) {

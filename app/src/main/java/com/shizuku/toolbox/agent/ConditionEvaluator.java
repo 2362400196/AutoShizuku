@@ -39,6 +39,16 @@ public final class ConditionEvaluator {
         if (c == null || c.isEmpty()) {
             return new MatchResult(true, "");
         }
+        if (perception.display() > 0) {
+            if (c.resourceId != null) {
+                return new MatchResult(false, "虚拟屏（display " + perception.display()
+                        + "）没有无障碍控件树，不支持 resource_id 条件；请改用 visible_text / foreground_package");
+            }
+            if (c.focusedEdit) {
+                return new MatchResult(false, "虚拟屏（display " + perception.display()
+                        + "）没有无障碍控件树，不支持 focused_edit 条件");
+            }
+        }
         if (c.all != null && !c.all.isEmpty()) {
             for (AgentModels.Condition sub : c.all) {
                 MatchResult r = evaluate(sub);
@@ -112,8 +122,11 @@ public final class ConditionEvaluator {
                 return true;
             }
         }
-        // 快照摘要只收 ≤120 字符文本，长文本走控件树直查兜底
+        // 快照摘要只收 ≤120 字符文本，长文本走控件树直查兜底（虚拟屏无控件树，跳过）
         if (!anyLength && target.length() > 120) {
+            return false;
+        }
+        if (perception.display() > 0) {
             return false;
         }
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(1500);
@@ -178,6 +191,12 @@ public final class ConditionEvaluator {
         FindResult r = new FindResult();
         if (sel == null || sel.isEmpty()) {
             r.detail = "selector 为空";
+            return r;
+        }
+        if (perception.display() > 0) {
+            r.detail = "虚拟屏（display " + perception.display()
+                    + "）没有无障碍控件树，不能按 selector 查找控件；"
+                    + "请用 agent_get_state 返回的 OCR 可见文本 / ocr_find 取坐标，改用 tap / swipe 动作";
             return r;
         }
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
