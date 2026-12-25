@@ -453,8 +453,8 @@ public final class AgentRuntime {
                         .put("actions", pending));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display);
                 o.put("pending_confirmations", pending);
-                o.put("confirm_hint", "以上动作由设备端 RiskPolicy 判定为高风险（模型 risk 字段不能降级，"
-                        + "plan.confirmed 不能单独放行）。请向用户逐条展示 action_summary 并取得同意后，"
+                o.put("confirm_hint", "以上动作需要逐条确认：设备端 RiskPolicy 判定为高风险，或调用方未受信任且动作为非低风险（含 tap/swipe/scroll/click_node/input_text 等中风险动作）；"
+                        + "模型 risk 字段不能降级，模型自报 high 会升级为高风险，plan.confirmed 不能单独放行。请向用户逐条展示 action_summary 并取得同意后，"
                         + "对每个动作调用 agent_confirm_action(task_id, plan_id, action_id, action_digest) "
                         + "登记授权（绑定动作内容摘要与有效期、单次有效），再原样重发本计划（相同 task_id 与 plan_id；"
                         + "若原计划未带 task_id/plan_id，请把本次返回的 task_id/plan_id 填入重发）。"

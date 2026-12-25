@@ -18,9 +18,12 @@ import java.util.TreeMap;
  * 由设备端根据动作类型、目标应用、目标控件语义、参数与任务上下文独立计算风险等级。
  *
  * 规则：
- * - 模型输出的 action.risk 只是提示（仅记录到 model_risk），不能降低设备端判定结果；
+ * - 模型输出的 action.risk 只是提示（仅记录到 model_risk），不能降低设备端判定结果；模型自报 high 时按额外信号升级（v1.23）；
  * - 无法可靠判断语义的通用 click_node / tap / swipe 不会简单认定为 low；
  * - 发送、删除、支付、转账、发布、授权、敏感输入等动作固定判为 high，需逐动作确认；
+ * - 未受信任调用方（主令牌 / 未信任调用方令牌 / 未鉴权）的 medium 动作同样需逐动作确认（v1.23 fail-closed，
+ *   防止用坐标 tap 等语义不明动作绕过确认门）；仅 low（只读 / launch_app / press_back）免确认；
+ * - 信任应用白名单或受信任调用方令牌可跳过逐动作确认（原风险等级保留审计）；
  * - request_confirmation 本身是确认门，不是风险动作（requiresConfirmation=false）。
  */
 public final class RiskPolicy {
@@ -221,8 +224,13 @@ public final class RiskPolicy {
                 break;
         }
 
-        // 模型 risk 仅作为提示：不参与降级；仅记录到 modelRisk 供审计
-        // 模型声明 high 时也不强制提升（设备端判定已独立完成），但记录差异
+        // 模型 risk 仅作为提示：不能降级设备端判定；模型自报 high 时按额外风险信号升级（只升不降，v1.23）
+        if (!"request_confirmation".equals(d.type)
+                && HIGH.equals(d.modelRisk) && !HIGH.equals(d.level)) {
+            d.level = HIGH;
+            d.sideEffect = true;
+            d.reasons.add("模型自报高风险（model_risk=high）：设备端不降级，按高风险处理并要求逐动作确认");
+        }
         d.requiresConfirmation = HIGH.equals(d.level) && !"request_confirmation".equals(d.type);
         // 设备端信任应用白名单 + 信任调用方令牌：命中后跳过逐动作风险确认（原等级保留审计）
         d.callerName = ctx == null ? "" : ctx.optString("caller_name", "");
@@ -243,6 +251,16 @@ public final class RiskPolicy {
                     d.reasons.add("调用方「" + cn + "」的令牌被信任：跳过风险确认");
                 }
                 d.requiresConfirmation = false;
+            }
+            // 未受信任调用方 fail-closed（v1.23）：中风险动作同样要逐动作确认。
+            // 原漏洞：tap / swipe / scroll / 无标签 click_node / 普通 input_text 设备端判 medium 直接放行，
+            // 未受信任的模型可借"坐标点击发送按钮"等语义不明动作绕过确认门（NEED_CONFIRMATION）。
+            // 仅 low（只读 / launch_app / press_back）保持免确认；白名单应用与受信任令牌仍可跳过。
+            if (!trusted && !callerTrusted && MEDIUM.equals(d.level)) {
+                d.requiresConfirmation = true;
+                String cn = d.callerName.isEmpty() ? "当前调用方" : d.callerName;
+                d.reasons.add("调用方「" + cn + "」未受信任：设备端中风险动作（含 tap/swipe/click_node 等语义不明动作与常规输入）"
+                        + "同样需要逐动作确认，防止绕过确认门");
             }
         }
         return d;
@@ -310,6 +328,9 @@ public final class RiskPolicy {
         JSONObject ctx = new JSONObject();
         try {
             ctx.put("foreground_package", appPackage == null ? "" : appPackage);
+            // 这里问的是动作本身是否含发送/删除/支付等固有副作用（技能自动重放保护），
+            // 不是按调用方身份要求逐动作确认；按受信任调用方求值，避免普通 tap 被新 fail-closed 规则误判。
+            ctx.put("trusted_caller", true);
         } catch (Exception ignored) {
         }
         for (int i = 0; i < steps.length(); i++) {

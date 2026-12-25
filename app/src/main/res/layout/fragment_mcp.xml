@@ -464,7 +464,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="为每个 AI 模型 / 客户端单独创建一个令牌（如「模型A」「模型B」），填到对应客户端的 MCP 配置里（Authorization: Bearer &lt;令牌&gt;）。开启「信任」的令牌发起的高风险动作不再逐动作要求确认（结果/审计标记 trusted_caller=true）；未开启信任的令牌与主访问令牌一样仍需逐动作确认。令牌只能在本机设置，MCP 工具与模型无法创建或自我提权；「请求确认」步骤、状态过期、同屏互斥、防重放与技能安全校验仍然生效。"
+                    android:text="为每个 AI 模型 / 客户端单独创建一个令牌（如「模型A」「模型B」），填到对应客户端的 MCP 配置里（Authorization: Bearer &lt;令牌&gt;）。开启「信任」的令牌免逐动作确认（结果/审计标记 trusted_caller=true）；未开启信任的令牌与主访问令牌一样，计划内除只读/启动/返回外的动作（含点击、滑动、输入等）都会返回 NEED_CONFIRMATION，直接动作工具（tap/swipe/key/text_input/actions 等）会弹手机确认卡片/通知，经你确认后才执行。令牌只能在本机设置，MCP 工具与模型无法创建或自我提权；「请求确认」步骤、状态过期、同屏互斥、防重放与技能安全校验仍然生效。"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 
@@ -479,7 +479,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="尚未创建调用方令牌（当前仅主访问令牌可用，需逐动作确认）"
+                    android:text="尚未创建调用方令牌（当前仅主访问令牌可用：计划内动作逐动作确认，直接动作工具需手机端逐动作确认）"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="12sp" />
 

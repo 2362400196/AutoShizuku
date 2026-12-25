@@ -106,7 +106,7 @@ public final class McpCore {
                     + "每个动作带 timeout_ms 与 postcondition；手机端本地连续执行并逐步验证，条件不满足自动停止并返回 current_state 供你重新规划；状态已变化时返回 STALE_PLAN（不执行任何动作）；"
                     + "③ 用 wait_until(condition) 等待页面加载，不要固定 sleep；优先用 click_node(selector) 操作控件，tap 坐标只作视觉兜底；"
                     + "④ 用 agent_verify_condition 或计划 completion 确认任务真的完成；"
-                    + "⑤ 风险确认由设备端 RiskPolicy 独立判定（发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high；模型 risk 字段只是提示，不能降级；通用 click_node/tap/swipe 至少 medium）；"
+                    + "⑤ 风险确认由设备端 RiskPolicy 独立判定（发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high；模型 risk 字段只是提示，不能降级，模型自报 high 会升级为 high；通用 click_node/tap/swipe 至少 medium）；"
                     + "返回 NEED_CONFIRMATION 时向用户逐条展示 pending_confirmations 的 action_summary，取得同意后逐个调用 agent_confirm_action(task_id, plan_id, action_id, action_digest) 登记授权（绑定动作摘要、默认 120 秒有效、单次消费），"
                     + "再原样重发同一计划（相同 task_id 与 plan_id）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
                     + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
@@ -114,8 +114,11 @@ public final class McpCore {
                     + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true（add/remove/clear 仅主令牌或受信任调用方令牌可执行，未受信任调用方只能 list）；"
                     + "request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能安全校验不受白名单影响。"
                     + "另外 MCP 连接按访问令牌区分调用方：App「设置」页可创建多个「调用方令牌」（如模型A、模型B）并分别设置信任开关；"
-                    + "使用受信任令牌的请求跳过逐动作风险确认（动作结果/审计标记 trusted_caller=true、caller=名称），"
-                    + "主令牌与未受信任令牌仍需逐动作确认；调用方令牌只能在本机 App「设置」页配置，模型无法创建或自我提权。"
+                    + "使用受信任令牌的请求跳过逐动作风险确认（动作结果/审计标记 trusted_caller=true、caller=名称）；"
+                    + "主令牌与未受信任令牌/未鉴权调用方 fail-closed：计划内除 low（只读/launch_app/press_back）外的动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION 需逐动作确认；"
+                    + "直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play/recording_delete）也会在手机弹出确认卡片/通知阻塞等待用户点「确认执行」（45 秒超时拦截），"
+                    + "或在用户同意后由上游调用 agent_confirm_task(task_id, action_id, grant=true) 放行（等待期间 agent_task_status 可查 pending 的 task_id/action_id），取消/超时返回“安全拦截”错误且不执行；"
+                    + "调用方令牌只能在本机 App「设置」页配置，模型无法创建或自我提权。"
                     + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
                     + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
@@ -385,7 +388,7 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest），需用 agent_confirm_action 逐动作确认后原样重发；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 逐动作确认后原样重发（模型自报 risk=high 会被设备端升级为 high）；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -558,7 +561,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_task\","
-            + "  \"description\": \"应答设备上弹出的风险确认（request_confirmation 动作会暂停计划并弹手机通知）：grant=true 放行该动作，grant=false 拒绝并停止计划。用户也可直接在手机通知上点「确认执行/取消」。只放行该 request_confirmation 动作本身，不能授权计划内其他高风险动作（其他动作需 agent_confirm_action）。\","
+            + "  \"description\": \"应答设备端等待中的确认：用于 request_confirmation 动作（暂停计划并弹手机通知/悬浮卡片）以及未受信任调用方直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play 等）触发的逐动作确认拦截。grant=true 放行，grant=false 拒绝。用户也可直接在手机确认卡片/通知上点「确认执行/取消」。直接工具的确认 task_id 形如 direct-<tool>-<序号>、action_id=<tool>，可在 agent_task_status 的 pending 确认中查到，或等待 45 秒超时自动拒绝。不能授权计划内其他动作（计划动作需 agent_confirm_action）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -588,6 +591,7 @@ public final class McpCore {
 
     private final Context appContext;
     private final Object toolLock = new Object();
+    private int directConfirmSeq = 0;
     private final AgentRuntime agentRuntime;
 
     public McpCore(Context context) {
@@ -717,21 +721,28 @@ public final class McpCore {
                         content = toolVirtualDisplay(args);
                         break;
                     case "tap":
+                        confirmUntrustedDirectAction("tap", summarizeTapArgs(args));
                         content = toolTap(args);
                         break;
                     case "pick_element":
                         content = toolPickElement(args);
                         break;
                     case "swipe":
+                        confirmUntrustedDirectAction("swipe", summarizeSwipeArgs(args));
                         content = toolSwipe(args);
                         break;
                     case "long_press":
+                        confirmUntrustedDirectAction("long_press", "长按 (" + args.optString("x", "?")
+                                + ", " + args.optString("y", "?") + ") · duration="
+                                + args.optString("duration", "800") + "ms");
                         content = toolLongPress(args);
                         break;
                     case "key":
+                        confirmUntrustedDirectAction("key", "按键 " + args.optString("key", "?"));
                         content = toolKey(args);
                         break;
                     case "text_input":
+                        confirmUntrustedDirectAction("text_input", summarizeTextInputArgs(args));
                         content = toolTextInput(args);
                         break;
                     case "ui_dump":
@@ -741,6 +752,9 @@ public final class McpCore {
                         content = toolFindElement(args);
                         break;
                     case "ocr_find":
+                        if (args.optBoolean("click", false)) {
+                            confirmUntrustedDirectAction("ocr_find", summarizeOcrClickArgs(args));
+                        }
                         content = toolOcrFind(args);
                         break;
                     case "device_info":
@@ -753,6 +767,7 @@ public final class McpCore {
                         content = toolStreamStatus();
                         break;
                     case "actions":
+                        confirmUntrustedDirectAction("actions", summarizeActionsArgs(args));
                         content = toolActions(args);
                         break;
                     case "open_app":
@@ -762,12 +777,17 @@ public final class McpCore {
                         content = toolRecordingList();
                         break;
                     case "recording_play":
+                        confirmUntrustedDirectAction("recording_play",
+                                "回放录制「" + args.optString("name", "?") + "」×"
+                                        + args.optString("repeat", "1") + "（会执行录制的点击/滑动/按键序列）");
                         content = toolRecordingPlay(args);
                         break;
                     case "recording_get":
                         content = toolRecordingGet(args);
                         break;
                     case "recording_delete":
+                        confirmUntrustedDirectAction("recording_delete",
+                                "删除录制「" + args.optString("name", "?") + "」");
                         content = toolRecordingDelete(args);
                         break;
                     default:
@@ -793,6 +813,102 @@ public final class McpCore {
         } catch (JSONException e) {
             throw new JsonRpcError(-32603, "Internal error: " + e.getMessage());
         }
+    }
+
+    // ------------------------------------------------------------ 未受信任调用方直接工具拦截（v1.23）
+
+    /**
+     * 未受信任调用方的直接动作工具必须经设备端逐动作确认（fail-closed）：
+     * 主令牌（默认令牌）、未受信任调用方令牌与未鉴权调用方调用 tap/swipe/long_press/key/text_input/
+     * actions/ocr_find(click=true)/recording_play/recording_delete 时，手机弹出确认卡片/通知并阻塞等待；
+     * 用户在手机点「确认执行」（或上游在用户同意后调用 agent_confirm_task）才放行，取消/超时抛 ToolFailure 拦截。
+     * 受信任调用方令牌与非 MCP 线程（本机 UI）直接放行；只读工具不受影响。
+     */
+    private void confirmUntrustedDirectAction(String tool, String summary) throws Exception {
+        CallerContext.Caller c = CallerContext.get();
+        if (c == null || c.trusted) {
+            return;
+        }
+        String callerName = c.name == null || c.name.isEmpty() ? "未鉴权调用方" : c.name;
+        String taskId = "direct-" + tool + "-" + (++directConfirmSeq);
+        long timeoutMs = 45_000L;
+        String reason = "调用方「" + callerName + "」的令牌未受信任，直接执行 " + tool + " 前需要你确认";
+        String verdict = AgentConfirmation.await(appContext, taskId, tool, reason,
+                summary == null ? "" : summary, timeoutMs, null);
+        JSONObject audit = new JSONObject();
+        try {
+            audit.put("task_id", taskId);
+            audit.put("tool", tool);
+            audit.put("caller", callerName);
+            audit.put("caller_kind", c.kind == null ? "" : c.kind);
+            audit.put("verdict", verdict);
+            audit.put("summary", summary == null ? "" : summary);
+        } catch (Exception ignored) {
+        }
+        AuditLog.write("direct_action_guard", audit);
+        if ("granted".equals(verdict)) {
+            return;
+        }
+        String why = "timeout".equals(verdict) ? "45 秒内未确认，已超时拦截" : "用户已取消";
+        throw new ToolFailure("安全拦截（" + why + "）：未执行 " + tool + "（" + summary + "）。"
+                + "未受信任调用方「" + callerName + "」不能直接执行会改变手机状态的动作工具，必须逐动作确认。"
+                + "请在手机确认卡片/通知上点「确认执行」后重试；等待期间上游可查询 agent_task_status 的 pending_confirmations"
+                + "（本次 task_id=" + taskId + "、action_id=" + tool + "，已结束失效），由用户同意后调用 "
+                + "agent_confirm_task(task_id, action_id, grant=true) 放行；"
+                + "或改用 agent_execute_plan（返回 NEED_CONFIRMATION，逐动作 agent_confirm_action 授权后原样重发）；"
+                + "也可在 App「设置」页改用受信任调用方令牌，或把当前应用加入信任应用白名单。"
+                + "只读工具（screenshot/agent_get_state/ui_dump/find_element/ocr_find(不点击) 等）不受限。");
+    }
+
+    private static String displaySuffix(JSONObject args) {
+        String d = args == null ? "" : args.optString("display", "");
+        return d == null || d.isEmpty() ? "" : " · display=" + d;
+    }
+
+    private static String summarizeTapArgs(JSONObject a) {
+        return "点击 (" + a.optString("x", "?") + ", " + a.optString("y", "?") + ")" + displaySuffix(a);
+    }
+
+    private static String summarizeSwipeArgs(JSONObject a) {
+        return "滑动 (" + a.optString("x1", "?") + ", " + a.optString("y1", "?") + ") → ("
+                + a.optString("x2", "?") + ", " + a.optString("y2", "?") + ") · duration="
+                + a.optString("duration", "300") + "ms" + displaySuffix(a);
+    }
+
+    private static String summarizeTextInputArgs(JSONObject a) {
+        String text = a.optString("text", "");
+        String preview = text.length() <= 20 ? (text.length() <= 2 ? "**" : text.substring(0, 1) + "…") : text.substring(0, 12) + "…";
+        return "输入文本（" + text.length() + " 字，预览「" + preview + "」，submit="
+                + a.optBoolean("submit", false) + "）" + displaySuffix(a);
+    }
+
+    private static String summarizeOcrClickArgs(JSONObject a) {
+        String t = a.optString("text", "");
+        if (t.length() > 30) {
+            t = t.substring(0, 30) + "…";
+        }
+        return "ocr_find 命中「" + t + "」后立即点击首个匹配中心" + displaySuffix(a);
+    }
+
+    private static String summarizeActionsArgs(JSONObject a) {
+        JSONArray steps = a.optJSONArray("steps");
+        StringBuilder sb = new StringBuilder("批量执行 ");
+        if (steps == null) {
+            sb.append("actions");
+        } else {
+            sb.append(steps.length()).append(" 步：");
+            for (int i = 0; i < steps.length() && i < 12; i++) {
+                JSONObject s = steps.optJSONObject(i);
+                if (i > 0) {
+                    sb.append(" → ");
+                }
+                sb.append(s == null ? "?" : s.optString("type", "?"));
+            }
+            if (steps.length() > 12) {
+                sb.append(" → …");
+            }
+        }
+        return sb.append(displaySuffix(a)).toString();
     }
 
     // ------------------------------------------------------------ 各工具实现
@@ -1778,13 +1894,13 @@ public final class McpCore {
         if (curCaller != null) {
             sb.append("\n当前调用方：").append(curCaller.name)
                     .append("（type=").append(curCaller.kind)
-                    .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认" : "，未信任：高风险动作仍需逐动作确认")
+                    .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认" : "，未信任：计划内非只读动作（含 tap/swipe/click_node/input_text 等中风险动作）都需逐动作确认，直接动作工具会弹手机确认卡片/通知并经用户确认后才执行")
                     .append("）。");
         }
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
-        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作会返回 NEED_CONFIRMATION，需逐动作 agent_confirm_action 后原样重发。");
+        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，需逐动作 agent_confirm_action 后原样重发。");
         sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。");
         content.put(textObject(sb.toString()));
         return content;
@@ -1856,7 +1972,7 @@ public final class McpCore {
         }
         if (pending.length() > 0) {
             sb.append("\n等待设备侧风险确认：\n").append(pending.toString(2))
-                    .append("\n用 agent_confirm_task（grant=true/false）应答 request_confirmation，或让用户在手机通知上点按钮。");
+                    .append("\n用 agent_confirm_task（grant=true/false）应答 request_confirmation 或未受信任调用方直接动作工具的确认，或让用户在手机确认卡片/通知上点按钮。");
         }
         if (grants.length() > 0) {
             sb.append("\n有效动作授权（动作级、绑定摘要、单次消费）：\n").append(grants.toString(2));

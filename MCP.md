@@ -37,8 +37,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 除了页面上的**主访问令牌**，还可以在 App 「设置」页 →「调用方令牌（按模型区分是否免确认）」卡片里创建多个**调用方令牌**，每个令牌有名称（如「模型A」「模型B」）和「信任」开关。把某个令牌填进对应客户端的 `Authorization: Bearer <令牌>`（或 `X-Mcp-Token` / `?token=`）后，服务端会按令牌识别调用方：
 
-- **受信任**（信任开关打开）的调用方令牌：其请求中的高风险动作跳过逐动作风险确认（`RiskPolicy` 原风险等级仍保留审计），动作结果与审计日志标 `trusted_caller:true`、`caller:<名称>`；
-- **未受信任**的调用方令牌与**主访问令牌**：仍需逐动作确认（返回 `NEED_CONFIRMATION`，走 `agent_confirm_action` 流程）；
+- **受信任**（信任开关打开）的调用方令牌：其请求中的高风险动作跳过逐动作风险确认（`RiskPolicy` 原风险等级仍保留审计），动作结果与审计日志标 `trusted_caller:true`、`caller:<名称>`；直接动作工具（`tap`/`text_input`/`actions` 等）也直接执行；
+- **未受信任**的调用方令牌与**主访问令牌**（以及未携带令牌的未鉴权请求）：**fail-closed**（v1.23）——计划内除低风险动作（只读/`launch_app`/`press_back` 等）外的所有动作（含 `tap`/`swipe`/`scroll`/`click_node`/`input_text` 等中风险动作）都返回 `NEED_CONFIRMATION` 走 `agent_confirm_action` 逐动作确认；计划外直接调用会改变手机状态的工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）会在手机弹出确认卡片/通知并阻塞等待，45 秒内未确认或用户取消返回「安全拦截」**不执行**（见第 3 节「未受信任调用方的直接动作确认」）；
 - 与「信任应用白名单」相互独立、任一命中即免逐动作确认：目标应用在应用白名单（`whitelisted:true`）**或**调用方令牌受信任（`trusted_caller:true`）都会跳过逐动作确认；
 - 调用方令牌只能在本机 App「设置」页创建 / 切换信任 / 删除（不提供 MCP 工具，模型无法自我提权），修改后即时生效、无需重启服务；删除后使用该令牌的客户端立即返回 `401`。令牌明文只保存在本机 `SharedPreferences`，审计只记录名称/ID/信任状态；
 - **不受调用方信任影响的保护**：计划内显式 `request_confirmation` 确认门、`STALE_PLAN` 状态版本绑定、`DEVICE_BUSY` 同屏互斥、`DUPLICATE_PLAN` 防重放、技能重放安全校验与轨迹脱敏；
@@ -73,13 +73,20 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_verify_condition` | `condition`（JSON 条件）、`display`（可选） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。`display="virtual"` 时按虚拟屏 OCR 文本与前台包名求值（`resource_id`/`focused_edit` 不可用）。 |
 | `agent_confirm_action` | `task_id`，`action_id`，`action_digest`，`plan_id`（建议与 pending 一致），`ttl_ms`（默认 120000，最大 600000） | **【风险确认】** 登记一条动作级确认授权：绑定 task_id + plan_id + action_id + 动作内容摘要，逐动作、单次消费、过期失效；参数被替换（摘要变化）即自动失效。随后把原计划原样重发即可继续。 |
 | `agent_cancel_task` | `task_id`，`display`（可选，校验任务所属屏） | 取消一个正在执行的任务计划（可在计划执行中并发调用）；传入 `display` 时若与任务所在屏不一致会拒绝取消。 |
-| `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认（`request_confirmation` 动作）：`grant=true` 放行，`false` 拒绝并停止计划。 |
+| `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认：`request_confirmation` 动作（`task_id` 为计划任务 ID），或未受信任调用方直接动作工具的确认（`task_id` 形如 `direct-<tool>-<序号>`、`action_id=<tool>`，可用 `agent_task_status` 的 `pending_confirmations` 查到）；`grant=true` 放行，`false` 拒绝（直接工具返回「安全拦截（用户已取消）」不执行）。 |
 | `agent_task_status` | 可选 `task_id`（传则返回该任务详情） | 查询 Agent 任务状态：运行中任务列表（task_id、display_id、goal、状态 `RUNNING/WAITING_CONFIRMATION`、当前步/动作）、display 占用、等待中的确认、未消费授权。 |
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 | `agent_metrics` | `action`（`snapshot` 默认 / `reset`） | 端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、`DEVICE_BUSY`/`STALE_PLAN`/确认授予拒绝次数、重规划次数、技能重放次数，用于改造前后对比。 |
 | `agent_policy_whitelist` | `action`（`list` 默认 / `add` / `remove` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串） | **【风险白名单】** 管理设备端信任应用白名单（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。`add`/`remove`/`clear` 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 `list`。白名单应用处于前台时跳过逐动作风险确认（原风险等级保留审计，结果与审计标 `whitelisted=true`）；`request_confirmation`、`STALE_PLAN`、`DEVICE_BUSY`、防重放与技能重放安全校验不受影响。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
+
+**未受信任调用方的直接动作确认（v1.23，fail-closed）**：主访问令牌、未开启「信任」的调用方令牌以及未鉴权请求调用以下直接动作工具时，工具不会立即执行，而是先弹手机**桌面悬浮确认卡片 + 高优先级通知**并阻塞等待：`tap`、`swipe`、`long_press`、`key`、`text_input`、`actions`、`ocr_find(click=true)`、`recording_play`、`recording_delete`。
+
+- 用户点卡片「确认执行」→ 工具继续执行并返回正常结果；用户点「取消」→ 返回 `isError: true`「安全拦截（用户已取消）：未执行 <tool>…」；45 秒内无人确认 → 返回「安全拦截（45 秒内未确认，已超时拦截）…」，**不执行任何动作**；
+- 等待期间 `agent_task_status` 的 `pending_confirmations` 会显示该项（`task_id` 形如 `direct-tap-1`、`action_id` 为工具名、附原因与动作摘要）；上游也可在用户同意后调用 `agent_confirm_task(task_id="direct-tap-1", action_id="tap", grant=true)` 放行（或 `grant=false` 拒绝）；
+- 只读工具（`screenshot`、`device_info`、`agent_get_state`、`ui_dump`、`find_element`、`ocr_find`（不带 `click=true`）、`agent_task_status` 等）不受限，直接返回；
+- 受信任调用方令牌、以及本机 App 内操作（非 MCP 线程）不受该拦截影响；注意应用白名单只作用于 `Agent` 计划内的 `RiskPolicy` 判定，不豁免直接动作工具的确认。拦截与放行/取消/超时均写入审计 `direct_action_guard`，`text_input` 摘要只显示长度与前缀预览、不回显原文。
 
 **按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 以及 Agent 工具（`agent_execute_plan` / `agent_skill_run` / `agent_get_state` / `agent_verify_condition`）均支持可选 `display`：省略 = App「设置」页「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中时解析为虚拟屏 displayId，虚拟屏未开启或关闭后自动回落主屏）；`main` / `0` = 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
 
@@ -289,7 +296,7 @@ curl -s "$URL" \
 
 **状态版本绑定（P0）**：`based_on_state_version` 必填，取 `agent_get_state` 返回值；`based_on_state_hash` 可选，提供时一并校验。设备端在计划开始时对照当前屏幕状态：若版本/摘要不一致（页面已变化）→ 返回 `STALE_PLAN`，**不执行任何动作**，同时返回 `current_state` 与 `replan_hint`，Planner 必须基于最新状态重新规划。
 主屏应用屏蔽无障碍（控件树为空，如微信）时快照文本来自 OCR，OCR 逐帧识别可能抖动，因此该情况下 `state_hash`/`state_version` 只按前台包名计算（不会因 OCR 文本抖动频繁 `STALE_PLAN`）；页面是否已变化请看 `visible_texts` 或使用 `visible_text` 条件判断。正常控件树应用（如系统设置）仍按前台+可见文本计算指纹。
-每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定）。
+每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定；自报 `high` 会升级设备端等级为 `high`，v1.23）。
 
 ### 8.2 动作白名单
 
@@ -343,17 +350,19 @@ curl -s "$URL" \
   - `click_node` / `long_click_node` 的文字或 resource-id 含发送/删除/支付/转账/发布/授权/确认等副作用词 → `high`；在敏感应用（支付/银行/短信等）内无法判断语义的点击 → `high`；
   - `input_text` 含 `submit:true` 回车提交、文本含敏感输入词（密码/验证码/支付密码等）或前台为敏感应用 → `high`；
   - `request_confirmation` → 计划暂停等待用户确认（本身不计为需要额外授权）。
-  - 模型给 `risk:"low"` 不能降低设备端 `high` 判定；`plan.confirmed:true` **已废弃**，仅是弱标记，不能放行任何需要确认的动作。
+  - 模型给 `risk:"low"` 不能降低设备端 `high` 判定；模型自报 `risk:"high"` 时（v1.23）会把设备端等级升级为 `high`（只升不降，`side_effect:true`，`reasons` 注明「模型自报高风险（model_risk=high）…」）；`plan.confirmed:true` **已废弃**，仅是弱标记，不能放行任何需要确认的动作。
 - **动作级确认授权**：计划执行前会逐动作预检。存在需要确认的动作且未获有效授权 → 返回 `NEED_CONFIRMATION`，附带 `pending_confirmations`（`task_id`、`plan_id`、`action_id`、`action_digest`、`action_summary`、`policy_risk`、`side_effect`、`reasons` 等）与 `confirm_hint`，此时**不执行任何动作**。
 - 用户同意后调用 `agent_confirm_action(task_id, plan_id, action_id, action_digest, ttl_ms)` 登记授权：绑定 `task_id + plan_id + action_id + 动作内容摘要`（SHA-256），**逐动作、单次消费（执行后作废）、有效期默认 120s（最大 600s）、任务结束统一回收**；动作参数被替换导致摘要变化时旧授权自动失效，需重新确认。登记后把原计划原样重发即可继续。
 - 执行时若授权校验失败/过期 → 返回 `NEED_CONFIRMATION`（`grant_invalid` 审计记录）并停止，不会执行该动作；成功消费写 `action_grant_consumed` 审计。副作用动作重试次数强制为 1（`retry_capped`）。
 - **设备侧确认（`request_confirmation` 动作）**：计划执行到该步时进入 `WAITING_CONFIRMATION` 状态，手机同时弹出**高优先级通知**与**桌面悬浮确认卡片**（居中的白色卡片：标题、原因、动作摘要、剩余倒计时 + 「取消」「确认执行」两个大按钮）；适配 HyperOS/MIUI 通知栏按钮折叠、不弹横幅的情况，用户直接点桌面卡片即可。上游也可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态，或直接重发/取消；等待期间仍持有该 display 的占用；用户在 timeout 内未确认则返回 `NEED_CONFIRMATION` 并停止。
+- **直接动作工具确认（v1.23，计划路径外同样 fail-closed）**：未受信任调用方不经过 `agent_execute_plan`、直接调用会改变手机状态的工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）时，同样先弹手机悬浮确认卡片 + 高优先级通知并阻塞等待：用户点「确认执行」放行，点「取消」或 45 秒内未确认则返回「安全拦截（…）：未执行 <tool>」**不执行**；等待期间可用 `agent_task_status` 看到 `pending_confirmations`（`task_id` 形如 `direct-tap-1`、`action_id=<tool>`），用户同意后上游可 `agent_confirm_task(task_id, action_id, grant=true)` 放行。受信任调用方令牌直接执行，只读工具不受限。详见第 3 节「未受信任调用方的直接动作确认」。
 - **display 级互斥（P0）**：同一 display 同时只允许一个任务执行（含 `WAITING_CONFIRMATION` 等待确认期间）；并发提交另一个任务返回 `DEVICE_BUSY` 与 `running_task_id`、`display_id`，不执行任何动作。不同 display 相互独立：主屏任务与虚拟屏任务可并行，互不阻塞。取消任务时若传入 `display`，必须与任务所属 display 一致，否则拒绝。任务结束（成功/失败/取消/异常/超时）统一在 finally 释放占用、取消标记、剩余授权并更新任务状态。
 - 防重放：同一 `task_id + plan_id + 动作序列` 的计划只能提交一次，重复提交返回 `DUPLICATE_PLAN`（重试请新 plan_id）。
 - **信任应用白名单（按应用包名，v1.20）**：`agent_policy_whitelist(action="add", packages=["com.android.settings"])` 把指定应用加入设备端白名单（`list` 查看、`remove` 移除、`clear` 清空）。白名单应用处于前台时，`RiskPolicy` 跳过逐动作风险确认（`requiresConfirmation=false`），发送/删除/支付/输入密码等高风险动作直接执行；原 `policy_risk`、`side_effect`、`reasons` 仍保留用于审计，动作结果与审计日志标 `whitelisted:true`。预检会按计划内 `launch_app` 推演前台应用，因此「从桌面 launch 白名单应用 → 操作」可直接放行；实际执行时每步仍按真实前台重新判定，未命中白名单的应用仍走逐动作确认（fail-closed）。
   - 白名单只能在本机通过该工具配置（持久化在 App 私有 SharedPreferences），计划 JSON 与模型输出不能自行声明白名单，避免远程模型自我提权；改动写审计 `policy_whitelist_change`。
   - 白名单**不影响**：计划内显式 `request_confirmation` 确认门（仍弹通知 + 悬浮确认卡片等待用户）、`STALE_PLAN` 状态版本绑定、`DEVICE_BUSY` display 互斥、`DUPLICATE_PLAN` 防重放、技能重放安全校验（参数/前置条件/所属应用/熔断/次数）与轨迹脱敏。
 - **调用方令牌（按模型 / 客户端区分权限，v1.20）**：App「设置」页可为不同模型创建独立调用方令牌（如「模型A」信任、「模型B」不信任）。受信任令牌的请求跳过逐动作风险确认（结果/审计标 `trusted_caller:true`、`caller:<名称>`）；主令牌与未信任令牌仍需逐动作确认。应用白名单与调用方信任是「或」关系（任一命中免确认），都只跳过 `RiskPolicy` 逐动作确认，不影响 `request_confirmation` 确认门、`STALE_PLAN`、`DEVICE_BUSY`、`DUPLICATE_PLAN`、技能重放安全校验与轨迹脱敏。未受信任调用方令牌不能修改应用白名单（仅 `list`），调用方令牌配置只能在本机 App 设置页完成。详见第 2 节「调用方令牌」。
+- **未受信任调用方 fail-closed（v1.23）**：主访问令牌、未开启「信任」的调用方令牌、未鉴权请求（即 `!whitelisted && !callerTrusted`）时，`RiskPolicy` 对 `MEDIUM` 动作同样设 `requiresConfirmation=true`（`reasons` 写明「调用方「X」未受信任：设备端中风险动作（含 tap/swipe/click_node 等语义不明动作与常规输入）同样需要逐动作确认，防止绕过确认门」）。因此计划内除 `low`（`launch_app` / `find_node` / `wait_until` / `capture_screen` / `press_back` 等只读或导航）与显式 `request_confirmation` 外，含坐标 `tap`、`swipe`、`scroll`、无标签 `click_node`、普通 `input_text`、`long_click_node` 在内的动作都会让计划返回 `NEED_CONFIRMATION` 并逐动作 `agent_confirm_action` 授权后才能执行——堵住「用坐标点击发送按钮等语义不明动作只判 medium、直接执行绕过确认门」的漏洞。受信任调用方令牌或白名单应用仍只对 `HIGH` 要求确认；模型自报 `risk:"high"` 也会升级为 `HIGH`。技能重放的副作用判断（`stepsContainSideEffects`）按可信调用方求值，只判断动作固有副作用，不因上述规则把普通 tap 误判为副作用步骤。
 - 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），敏感参数键自动打码、长文本脱敏并记录动作摘要，`input_text` 内容默认脱敏。
 
 ### 8.5 失败、生命周期与重规划
@@ -370,7 +379,7 @@ curl -s "$URL" \
 2. 依状态生成 5～8 步短计划 → `agent_execute_plan`；
 3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
 4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；长计划执行中可用 `agent_task_status` 看进度、`agent_cancel_task` 中途取消；
-5. 高风险动作先向用户说明并获得确认：`NEED_CONFIRMATION` 时逐条展示 `pending_confirmations`，取得同意后逐动作 `agent_confirm_action` 再原样重发；已在本机加入 `agent_policy_whitelist` 的应用可按用户授权直接执行（结果带 `whitelisted:true`）；使用受信任调用方令牌的请求也会直接执行（结果带 `trusted_caller:true`）。
+5. 高风险动作先向用户说明并获得确认：`NEED_CONFIRMATION` 时逐条展示 `pending_confirmations`，取得同意后逐动作 `agent_confirm_action` 再原样重发；已在本机加入 `agent_policy_whitelist` 的应用可按用户授权直接执行（结果带 `whitelisted:true`）；使用受信任调用方令牌的请求也会直接执行（结果带 `trusted_caller:true`）。未受信任调用方请勿用直接 `tap`/`text_input`/`actions` 绕过确认门：这些直接工具会弹手机确认卡片/通知阻塞等待，超时/取消返回「安全拦截」；推荐统一走 `agent_execute_plan` / `agent_skill_run`。
 
 ### 8.7 轨迹库（技能层）：秒级重放与云端/设备端分工
 

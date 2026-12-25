@@ -836,8 +836,8 @@ public class McpFragment extends Fragment {
                     applyCallerState(tvState, checked);
                     writeCallerTokenAudit(ctx, checked ? "trust_on" : "trust_off", e, null);
                     toast(checked
-                            ? "「" + e.name + "」已设为信任：高风险动作免逐动作确认"
-                            : "「" + e.name + "」已设为不信任：高风险动作恢复逐动作确认");
+                            ? "「" + e.name + "」已设为信任：高风险动作免逐动作确认，直接动作工具直接执行"
+                            : "「" + e.name + "」已设为不信任：计划内非只读动作与直接动作工具都需逐动作确认");
                 }
             });
             btnCopy.setOnClickListener(v -> copyToClipboard("调用方令牌「" + e.name + "」", e.token));
@@ -848,8 +848,8 @@ public class McpFragment extends Fragment {
 
     private static void applyCallerState(TextView tv, boolean trusted) {
         tv.setText(trusted
-                ? "已信任：高风险动作免逐动作确认（原风险等级仍记录审计）"
-                : "未信任：高风险动作需逐动作确认");
+                ? "已信任：高风险动作与直接动作工具免逐动作确认（原风险等级仍记录审计）"
+                : "未信任：计划内非只读动作及直接动作工具均需逐动作确认");
         tv.setTextColor(ContextCompat.getColor(tv.getContext(),
                 trusted ? R.color.success : R.color.onSurfaceVariant));
     }
@@ -871,7 +871,7 @@ public class McpFragment extends Fragment {
         et.setHintTextColor(ContextCompat.getColor(ctx, R.color.onSurfaceVariant));
         box.addView(et);
         final MaterialSwitch sw = new MaterialSwitch(ctx);
-        sw.setText("信任：高风险动作免逐动作确认");
+        sw.setText("信任：计划内动作与直接动作工具免逐动作确认");
         sw.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
         sw.setTextSize(13);
         sw.setChecked(false);
@@ -905,7 +905,7 @@ public class McpFragment extends Fragment {
         tv.setTextIsSelectable(true);
         tv.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
         tv.setText("名称：" + e.name + "\n"
-                + (e.trusted ? "权限：已信任（高风险动作免逐动作确认）\n" : "权限：未信任（高风险动作需逐动作确认）\n")
+                + (e.trusted ? "权限：已信任（动作免逐动作确认）\n" : "权限：未信任（计划内非只读动作与直接动作工具均需逐动作确认）\n")
                 + "\n令牌：\n" + e.token
                 + "\n\n把该令牌填到「" + e.name + "」对应客户端的 MCP 配置里：\n"
                 + "Authorization: Bearer " + e.token);
