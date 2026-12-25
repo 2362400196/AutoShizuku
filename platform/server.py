@@ -708,7 +708,8 @@ async def api_device_control(request: web.Request):
     tool = str(body.get("tool", ""))
     allowed = {"tap", "swipe", "long_press", "key", "text_input", "open_app",
                "actions", "recording_list", "recording_play", "recording_get",
-               "recording_delete", "ui_dump", "find_element", "ocr_find", "device_info"}
+               "recording_delete", "ui_dump", "find_element", "ocr_find", "device_info",
+               "virtual_display", "screenshot"}
     if tool not in allowed:
         return json_err(f"工具 {tool} 不在允许列表")
     args = body.get("args") or {}

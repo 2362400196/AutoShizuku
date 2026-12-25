@@ -105,7 +105,8 @@ public final class McpCore {
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
-                    + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。";
+                    + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。"
+            + "【虚拟屏】需要后台离屏跑任务、不占用用户手机主屏时：先 virtual_display(action=create) 创建虚拟屏，然后 open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 传 display=\"virtual\"（或直接传 displayId）即只作用于虚拟屏，用户可继续用主屏做别的事；虚拟屏内没有无障碍控件树，定位文字用 ocr_find；用完 virtual_display(action=destroy) 释放。";
 
     private static final String TOOLS_JSON = "["
             + "{"
@@ -116,7 +117,21 @@ public final class McpCore {
             + "    \"properties\": {"
             + "      \"format\": {\"type\": \"string\", \"enum\": [\"jpeg\", \"png\"], \"description\": \"图片格式，默认 jpeg\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"JPEG 质量 1-100，默认 80\"},"
-            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"可选：把图片等比缩小到不超过该宽度（像素），0 或省略表示原始分辨率；缩放不影响屏幕坐标，点按仍使用原始坐标\"}"
+            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"可选：把图片等比缩小到不超过该宽度（像素），0 或省略表示原始分辨率；缩放不影响屏幕坐标，点按仍使用原始坐标\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=主屏；virtual=虚拟屏（需先 virtual_display(action=create)）；也可传数字 displayId\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"virtual_display\","
+            + "  \"description\": \"管理离屏虚拟屏：action=create 创建虚拟屏（不占主屏、不抢焦点，可用手机做别的事），action=status 查询状态，action=destroy 销毁。创建后 screenshot/tap/swipe/long_press/key/text_input/ocr_find/open_app/actions 均可传 display='virtual' 把感知与操作放进虚拟屏；虚拟屏内没有无障碍控件树，用 ocr_find 定位。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"action\": {\"type\": \"string\", \"enum\": [\"create\", \"status\", \"destroy\"], \"description\": \"操作类型，默认 status\"},"
+            + "      \"width\": {\"type\": \"integer\", \"minimum\": 200, \"maximum\": 4096, \"description\": \"可选：虚拟屏宽（像素），默认与主屏一致\"},"
+            + "      \"height\": {\"type\": \"integer\", \"minimum\": 200, \"maximum\": 4096, \"description\": \"可选：虚拟屏高（像素），默认与主屏一致\"},"
+            + "      \"dpi\": {\"type\": \"integer\", \"minimum\": 72, \"maximum\": 1000, \"description\": \"可选：虚拟屏密度，默认与主屏一致\"}"
             + "    }"
             + "  }"
             + "},"
@@ -128,7 +143,8 @@ public final class McpCore {
             + "    \"properties\": {"
             + "      \"x\": {\"type\": \"integer\", \"description\": \"X 坐标（像素）\"},"
             + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"},"
-            + "      \"highlight\": {\"type\": \"boolean\", \"description\": \"点击前闪高亮圈，默认 false\"}"
+            + "      \"highlight\": {\"type\": \"boolean\", \"description\": \"点击前闪高亮圈，默认 false\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x\", \"y\"]"
             + "  }"
@@ -143,7 +159,8 @@ public final class McpCore {
             + "      \"y1\": {\"type\": \"integer\", \"description\": \"起点 Y\"},"
             + "      \"x2\": {\"type\": \"integer\", \"description\": \"终点 X\"},"
             + "      \"y2\": {\"type\": \"integer\", \"description\": \"终点 Y\"},"
-            + "      \"duration\": {\"type\": \"integer\", \"minimum\": 50, \"maximum\": 5000, \"description\": \"滑动时长（毫秒），默认 300\"}"
+            + "      \"duration\": {\"type\": \"integer\", \"minimum\": 50, \"maximum\": 5000, \"description\": \"滑动时长（毫秒），默认 300\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x1\", \"y1\", \"x2\", \"y2\"]"
             + "  }"
@@ -156,7 +173,8 @@ public final class McpCore {
             + "    \"properties\": {"
             + "      \"x\": {\"type\": \"integer\", \"description\": \"X 坐标（像素）\"},"
             + "      \"y\": {\"type\": \"integer\", \"description\": \"Y 坐标（像素）\"},"
-            + "      \"duration\": {\"type\": \"integer\", \"minimum\": 300, \"maximum\": 3000, \"description\": \"长按时长（毫秒），默认 800\"}"
+            + "      \"duration\": {\"type\": \"integer\", \"minimum\": 300, \"maximum\": 3000, \"description\": \"长按时长（毫秒），默认 800\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"x\", \"y\"]"
             + "  }"
@@ -167,7 +185,8 @@ public final class McpCore {
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
-            + "      \"key\": {\"type\": \"string\", \"description\": \"按键名称或数字 keycode，例如 back、home、recents、66\"}"
+            + "      \"key\": {\"type\": \"string\", \"description\": \"按键名称或数字 keycode，例如 back、home、recents、66\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"key\"]"
             + "  }"
@@ -179,7 +198,8 @@ public final class McpCore {
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"text\": {\"type\": \"string\", \"description\": \"要输入的文本，支持中文\"},"
-            + "      \"submit\": {\"type\": \"boolean\", \"description\": \"输入后是否按回车键提交，默认 false\"}"
+            + "      \"submit\": {\"type\": \"boolean\", \"description\": \"输入后是否按回车键提交，默认 false\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"text\"]"
             + "  }"
@@ -216,7 +236,8 @@ public final class McpCore {
             + "      \"text\": {\"type\": \"string\", \"description\": \"要查找的屏幕文字（默认包含匹配）；传 all 返回全屏文字清单\"},"
             + "      \"regex\": {\"type\": \"boolean\", \"description\": \"text 是否按正则解释，默认 false\"},"
             + "      \"click\": {\"type\": \"boolean\", \"description\": \"true 时找到后立即点击首个匹配中心，省一次 tap 往返\"},"
-            + "      \"limit\": {\"type\": \"integer\", \"description\": \"最多返回几个匹配，默认 8\"}"
+            + "      \"limit\": {\"type\": \"integer\", \"description\": \"最多返回几个匹配，默认 8\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏（省略=主屏；virtual=虚拟屏）\"}"
             + "    },"
             + "    \"required\": [\"text\"]"
             + "  }"
@@ -262,7 +283,8 @@ public final class McpCore {
             + "      },"
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"附带截图的 JPEG 质量，默认 80\"},"
-            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"}"
+            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：整组动作的目标屏（省略=主屏；virtual=虚拟屏），steps 里也可单独用 display 覆盖\"}"
             + "    },"
             + "    \"required\": [\"steps\"]"
             + "  }"
@@ -278,7 +300,8 @@ public final class McpCore {
             + "      \"wait\": {\"type\": \"integer\", \"minimum\": 0, \"maximum\": 15000, \"description\": \"启动后等待毫秒数，默认 2500\"},"
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"结束时是否附带截图，默认 true\"},"
             + "      \"quality\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 100, \"description\": \"附带截图的 JPEG 质量，默认 80\"},"
-            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"}"
+            + "      \"maxWidth\": {\"type\": \"integer\", \"minimum\": 0, \"description\": \"附带截图的缩放宽度，默认不缩放\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：启动到哪块屏（省略=主屏；virtual=虚拟屏，需要先 virtual_display(action=create)）\"}"
             + "    }"
             + "  }"
             + "},"
@@ -588,6 +611,9 @@ public final class McpCore {
                     case "screenshot":
                         content = toolScreenshot(args);
                         break;
+                    case "virtual_display":
+                        content = toolVirtualDisplay(args);
+                        break;
                     case "tap":
                         content = toolTap(args);
                         break;
@@ -688,8 +714,9 @@ public final class McpCore {
         }
         int quality = optIntClamped(args, "quality", 80, 1, 100);
         int maxWidth = Math.max(0, optIntClamped(args, "maxWidth", 0, 0, 10000));
+        int display = displayIdFromArgs(args);
 
-        Bitmap bitmap = screenshotSync();
+        Bitmap bitmap = screenshotSync(display);
         int origW = bitmap.getWidth();
         int origH = bitmap.getHeight();
         Bitmap outBitmap = bitmap;
@@ -716,7 +743,8 @@ public final class McpCore {
                     .put("data", base64)
                     .put("mimeType", png ? "image/png" : "image/jpeg");
             StringBuilder info = new StringBuilder();
-            info.append("屏幕截图：原始尺寸 ").append(origW).append(" × ").append(origH).append(" px，")
+            info.append(display > 0 ? "虚拟屏截图（display " + display + "）：原始尺寸 " : "屏幕截图：原始尺寸 ")
+                    .append(origW).append(" × ").append(origH).append(" px，")
                     .append(png ? "PNG" : "JPEG（质量 " + quality + "）")
                     .append("，约 ").append(Math.max(1, bytes.length / 1024)).append(" KB");
             if (scaled) {
@@ -815,11 +843,12 @@ public final class McpCore {
     private JSONArray toolTap(JSONObject args) throws Exception {
         int x = requireInt(args, "x");
         int y = requireInt(args, "y");
-        if (args.optBoolean("highlight", false)) {
+        int display = displayIdFromArgs(args);
+        if (display == 0 && args.optBoolean("highlight", false)) {
             AutomationOverlayService.flashHighlight(x, y);
         }
-        runCommand("input tap " + x + " " + y, 10);
-        return textContent("已点击 (" + x + ", " + y + ")");
+        runCommand(inputPrefix(display) + " tap " + x + " " + y, 10);
+        return textContent("已点击 (" + x + ", " + y + ")" + displayNote(display));
     }
 
     private JSONArray toolSwipe(JSONObject args) throws Exception {
@@ -828,20 +857,22 @@ public final class McpCore {
         int x2 = requireInt(args, "x2");
         int y2 = requireInt(args, "y2");
         int duration = optIntClamped(args, "duration", Automation.DEFAULT_SWIPE_MS, 50, 5000);
-        runCommand("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
+        int display = displayIdFromArgs(args);
+        runCommand(inputPrefix(display) + " swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
         return textContent("已滑动 (" + x1 + ", " + y1 + ") → (" + x2 + ", " + y2
-                + ")，时长 " + duration + " ms");
+                + ")，时长 " + duration + " ms" + displayNote(display));
     }
 
     private JSONArray toolLongPress(JSONObject args) throws Exception {
         int x = requireInt(args, "x");
         int y = requireInt(args, "y");
         int duration = optIntClamped(args, "duration", 800, 300, 3000);
-        if (args.optBoolean("highlight", false)) {
+        int display = displayIdFromArgs(args);
+        if (display == 0 && args.optBoolean("highlight", false)) {
             AutomationOverlayService.flashHighlight(x, y);
         }
-        runCommand("input swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
-        return textContent("已长按 (" + x + ", " + y + ")，时长 " + duration + " ms");
+        runCommand(inputPrefix(display) + " swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
+        return textContent("已长按 (" + x + ", " + y + ")，时长 " + duration + " ms" + displayNote(display));
     }
 
     private JSONArray toolKey(JSONObject args) throws Exception {
@@ -853,8 +884,9 @@ public final class McpCore {
         if (code <= 0) {
             throw new IllegalArgumentException("未知按键：" + raw);
         }
-        runCommand("input keyevent " + code, 10);
-        return textContent("已发送按键 " + raw + "（keycode " + code + "）");
+        int display = displayIdFromArgs(args);
+        runCommand(inputPrefix(display) + " keyevent " + code, 10);
+        return textContent("已发送按键 " + raw + "（keycode " + code + "）" + displayNote(display));
     }
 
     private JSONArray toolTextInput(JSONObject args) throws Exception {
@@ -866,6 +898,7 @@ public final class McpCore {
             throw new IllegalArgumentException("text 不能为空");
         }
         boolean submit = args.optBoolean("submit", false);
+        int display = displayIdFromArgs(args);
         boolean ascii = true;
         for (int i = 0; i < text.length(); i++) {
             char ch = text.charAt(i);
@@ -874,26 +907,27 @@ public final class McpCore {
                 break;
             }
         }
+        String in = inputPrefix(display);
         if (ascii) {
             // input text 用 %s 表示空格，且只支持 ASCII 字符
             String encoded = text.replace(" ", "%s");
-            runCommand("input text " + shellQuote(encoded), 15);
+            runCommand(in + " text " + shellQuote(encoded), 15);
             if (submit) {
-                runCommand("input keyevent 66", 10);
+                runCommand(in + " keyevent 66", 10);
             }
         } else {
             // 非 ASCII（如中文）：写剪贴板 + 粘贴键，不依赖第三方输入法
             // 1) 广播给工具箱内置接收器写入剪贴板；2) KEYCODE_PASTE(279) 粘贴到焦点输入框
             runCommand("am broadcast -n com.shizuku.toolbox/.service.ClipboardSetter --es text "
                     + shellQuote(text), 15);
-            runCommand("input keyevent 279", 15);
+            runCommand(in + " keyevent 279", 15);
             if (submit) {
-                runCommand("input keyevent 66", 10);
+                runCommand(in + " keyevent 66", 10);
             }
         }
         String shown = text.length() > 60 ? text.substring(0, 60) + "…" : text;
         return textContent("已输入文本（" + (ascii ? "ASCII" : "剪贴板粘贴") + "）"
-                + (submit ? "并回车提交" : "") + "：" + shown);
+                + (submit ? "并回车提交" : "") + "：" + shown + displayNote(display));
     }
 
     private JSONArray toolUiDump(JSONObject args) throws Exception {
@@ -1011,9 +1045,15 @@ public final class McpCore {
             }
         } catch (Exception ignored) {
         }
+        String vd = "";
+        try {
+            vd = "\n-- virtual display --\n  " + shell().vdStatusSync();
+        } catch (Throwable ignored) {
+        }
         return textContent((out.isEmpty() ? "（无输出）" : out)
                 + disp
-                + "\n-- accessibility --\n  无障碍服务: " + a11y);
+                + "\n-- accessibility --\n  无障碍服务: " + a11y
+                + vd);
     }
 
     // ------------------------------------------------------------ Agent Runtime（Planner–Executor–Verifier）
@@ -1582,9 +1622,10 @@ public final class McpCore {
             throw new IllegalArgumentException("缺少参数 text（要查找的屏幕文字；text=all 或 all=true 返回全屏文字清单）");
         }
         int maxResults = Math.max(1, Math.min(30, args.optInt("limit", 8)));
+        int display = displayIdFromArgs(args);
         long t0 = System.currentTimeMillis();
 
-        Bitmap bmp = screenshotSync();
+        Bitmap bmp = screenshotSync(display);
         JSONArray lines;
         try {
             lines = OcrHelper.recognize(appContext, bmp);
@@ -1629,7 +1670,7 @@ public final class McpCore {
                 out.put("clicked", false).put("error", "未找到匹配「" + text + "」的文字，未点击");
             } else {
                 // runCommand 失败会抛异常中断本调用，能走到这里说明 tap 已成功执行
-                runCommand("input tap " + first[0] + " " + first[1], 10);
+                runCommand(inputPrefix(display) + " tap " + first[0] + " " + first[1], 10);
                 out.put("clicked", true)
                         .put("clicked_at", new JSONArray().put(first[0]).put(first[1]))
                         .put("clicked_text", firstText);
@@ -1637,6 +1678,9 @@ public final class McpCore {
         }
 
         StringBuilder sb = new StringBuilder();
+        if (display > 0) {
+            sb.append("虚拟屏（display ").append(display).append("）· ");
+        }
         sb.append("OCR 识别 ").append(lines.length()).append(" 行（").append(ocrMs).append("ms）");
         if (findAll) {
             sb.append("，全屏文字清单：\n");
@@ -1680,6 +1724,7 @@ public final class McpCore {
             throw new IllegalArgumentException("steps 最多 40 步");
         }
         requireReady();
+        int actionDisplay = displayIdFromArgs(args);
         StringBuilder log = new StringBuilder();
         for (int i = 0; i < steps.length(); i++) {
             JSONObject s = steps.optJSONObject(i);
@@ -1687,11 +1732,13 @@ public final class McpCore {
                 throw new IllegalArgumentException("steps[" + i + "] 必须是对象");
             }
             String type = s.optString("type", "").trim().toLowerCase(Locale.US);
+            int stepDisplay = s.has("display") ? displayIdFromArgs(s) : actionDisplay;
+            String in = inputPrefix(stepDisplay);
             switch (type) {
                 case "tap": {
                     int x = requireInt(s, "x");
                     int y = requireInt(s, "y");
-                    runCommand("input tap " + x + " " + y, 10);
+                    runCommand(in + " tap " + x + " " + y, 10);
                     log.append("tap(").append(x).append(",").append(y).append(")");
                     break;
                 }
@@ -1701,7 +1748,7 @@ public final class McpCore {
                     int x2 = requireInt(s, "x2");
                     int y2 = requireInt(s, "y2");
                     int duration = optIntClamped(s, "duration", Automation.DEFAULT_SWIPE_MS, 50, 5000);
-                    runCommand("input swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
+                    runCommand(in + " swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
                     log.append("swipe(").append(x1).append(",").append(y1).append("→")
                             .append(x2).append(",").append(y2).append(",").append(duration).append("ms)");
                     break;
@@ -1710,7 +1757,7 @@ public final class McpCore {
                     int x = requireInt(s, "x");
                     int y = requireInt(s, "y");
                     int duration = optIntClamped(s, "duration", 800, 300, 3000);
-                    runCommand("input swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
+                    runCommand(in + " swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
                     log.append("long_press(").append(x).append(",").append(y).append(",").append(duration).append("ms)");
                     break;
                 }
@@ -1723,7 +1770,7 @@ public final class McpCore {
                     if (code <= 0) {
                         throw new IllegalArgumentException("steps[" + i + "] 未知按键：" + raw);
                     }
-                    runCommand("input keyevent " + code, 10);
+                    runCommand(in + " keyevent " + code, 10);
                     log.append("key(").append(raw).append(")");
                     break;
                 }
@@ -1736,9 +1783,9 @@ public final class McpCore {
                         throw new IllegalArgumentException("steps[" + i + "] text 不能为空");
                     }
                     boolean submit = s.optBoolean("submit", false);
-                    runCommand("input text " + shellQuote(text.replace(" ", "%s")), 15);
+                    runCommand(in + " text " + shellQuote(text.replace(" ", "%s")), 15);
                     if (submit) {
-                        runCommand("input keyevent 66", 10);
+                        runCommand(in + " keyevent 66", 10);
                     }
                     log.append("text_input(").append(text.length() > 20 ? text.substring(0, 20) + "…" : text).append(")");
                     break;
@@ -1765,6 +1812,9 @@ public final class McpCore {
         if (withShot) {
             JSONObject shotArgs = new JSONObject();
             shotArgs.put("format", "jpeg");
+            if (actionDisplay > 0) {
+                shotArgs.put("display", String.valueOf(actionDisplay));
+            }
             if (args.has("quality")) {
                 shotArgs.put("quality", optIntClamped(args, "quality", 80, 1, 100));
             }
@@ -1782,7 +1832,8 @@ public final class McpCore {
             }
         }
         StringBuilder text = new StringBuilder();
-        text.append("已按顺序执行 ").append(steps.length()).append(" 步：").append(log).append("\n");
+        text.append("已按顺序执行 ").append(steps.length()).append(" 步").append(displayNote(actionDisplay))
+                .append("：").append(log).append("\n");
         if (!shotInfo.isEmpty()) {
             text.append(shotInfo);
         }
@@ -1828,9 +1879,20 @@ public final class McpCore {
         if (!pkg.matches("[A-Za-z0-9._]+")) {
             throw new IllegalArgumentException("包名不合法：" + pkg);
         }
-        String out = runCommand("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", 12);
-        if (out.contains("No activities found") || out.contains("monkey aborted")) {
-            throw new ToolFailure("无法启动 " + pkg + "：没有可用的入口 Activity（" + clip(out.replace('\n', ' '), 160) + "）");
+        int display = displayIdFromArgs(args);
+        String out;
+        if (display > 0) {
+            String comp = resolveLauncherComponent(pkg);
+            out = runCommand("am start --display " + display + " -n " + comp + " -f 0x10200000", 15);
+            if (out.contains("Error") || out.contains("Exception")) {
+                throw new ToolFailure("无法启动 " + pkg + " 到虚拟屏（display " + display + "）："
+                        + clip(out.replace('\n', ' '), 200));
+            }
+        } else {
+            out = runCommand("monkey -p " + pkg + " -c android.intent.category.LAUNCHER 1", 12);
+            if (out.contains("No activities found") || out.contains("monkey aborted")) {
+                throw new ToolFailure("无法启动 " + pkg + "：没有可用的入口 Activity（" + clip(out.replace('\n', ' '), 160) + "）");
+            }
         }
         int waitMs = optIntClamped(args, "wait", 2500, 0, 15000);
         if (waitMs > 0) {
@@ -1842,6 +1904,9 @@ public final class McpCore {
         if (withShot) {
             JSONObject shotArgs = new JSONObject();
             shotArgs.put("format", "jpeg");
+            if (display > 0) {
+                shotArgs.put("display", String.valueOf(display));
+            }
             if (args.has("quality")) {
                 shotArgs.put("quality", optIntClamped(args, "quality", 80, 1, 100));
             }
@@ -1861,7 +1926,7 @@ public final class McpCore {
         String namePart = matchedLabel == null ? "" : matchedLabel + "（" + pkg + "）";
         StringBuilder text = new StringBuilder();
         text.append("已打开应用 ").append(namePart.isEmpty() ? pkg : namePart)
-                .append("，等待 ").append(waitMs).append(" ms");
+                .append("，等待 ").append(waitMs).append(" ms").append(displayNote(display));
         if (!shotInfo.isEmpty()) {
             text.append("\n").append(shotInfo);
         }
@@ -1990,6 +2055,23 @@ public final class McpCore {
     }
 
     private Bitmap screenshotSync() throws Exception {
+        return screenshotSync(0);
+    }
+
+    /** 按屏截图：display=0 主屏（screencap 通道）；display>0 虚拟屏（UserService 的 ImageReader 帧） */
+    private Bitmap screenshotSync(int display) throws Exception {
+        if (display > 0) {
+            Bitmap vd;
+            try {
+                vd = shell().vdScreenshotSync();
+            } catch (Exception e) {
+                throw new ToolFailure("虚拟屏截屏失败：" + e.getMessage());
+            }
+            if (vd == null) {
+                throw new ToolFailure("虚拟屏暂无画面（虚拟屏未创建或还没有出帧，确认已 virtual_display(action=create)）");
+            }
+            return vd;
+        }
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicReference<Bitmap> bmp = new AtomicReference<>();
         final AtomicReference<String> err = new AtomicReference<>();
@@ -2007,6 +2089,145 @@ public final class McpCore {
             throw new ToolFailure("截屏失败：" + (e == null ? "未知错误" : e));
         }
         return b;
+    }
+
+    // ------------------------------------------------------------ 虚拟屏（离屏）工具与参数解析
+
+    /**
+     * 解析 display 参数：缺省 / "" / "main" / "0" = 主屏；"virtual"（或 vd）= 当前虚拟屏的 displayId；
+     * 纯数字 = 指定 displayId。
+     */
+    private int displayIdFromArgs(JSONObject args) throws Exception {
+        if (!args.has("display") || args.isNull("display")) {
+            return 0;
+        }
+        Object raw = args.opt("display");
+        if (raw instanceof Number) {
+            return ((Number) raw).intValue();
+        }
+        String s = String.valueOf(raw).trim().toLowerCase(Locale.US);
+        if (s.isEmpty() || "main".equals(s) || "0".equals(s)) {
+            return 0;
+        }
+        if ("virtual".equals(s) || "vd".equals(s) || "auto".equals(s)) {
+            JSONObject st;
+            try {
+                st = new JSONObject(shell().vdStatusSync());
+            } catch (Exception e) {
+                throw new ToolFailure("虚拟屏状态查询失败：" + e.getMessage());
+            }
+            if (!st.optBoolean("active", false) || st.optInt("displayId", -1) <= 0) {
+                throw new ToolFailure("虚拟屏未创建：先调用 virtual_display(action=create)");
+            }
+            return st.optInt("displayId");
+        }
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("display 只能是 \"main\"、\"virtual\" 或数字 displayId");
+        }
+    }
+
+    /** input 命令的按屏前缀：主屏原样，其它屏加 -d */
+    private static String inputPrefix(int display) {
+        return display > 0 ? "input -d " + display : "input";
+    }
+
+    private static String displayNote(int display) {
+        return display > 0 ? "（虚拟屏 display " + display + "）" : "";
+    }
+
+    private JSONArray toolVirtualDisplay(JSONObject args) throws Exception {
+        String action = args.optString("action", "status").toLowerCase(Locale.US).trim();
+        if (action.isEmpty()) {
+            action = "status";
+        }
+        requireReady();
+        switch (action) {
+            case "create": {
+                int[] metrics = mainScreenMetrics();
+                int width = optIntClamped(args, "width", metrics[0], 200, 4096);
+                int height = optIntClamped(args, "height", metrics[1], 200, 4096);
+                int dpi = optIntClamped(args, "dpi", metrics[2], 72, 1000);
+                String resp;
+                try {
+                    resp = shell().vdCreateSync(width, height, dpi);
+                } catch (Exception e) {
+                    throw new ToolFailure("创建虚拟屏失败：" + e.getMessage());
+                }
+                JSONObject j;
+                try {
+                    j = new JSONObject(resp);
+                } catch (Exception e) {
+                    throw new ToolFailure("创建虚拟屏返回异常：" + clip(resp, 200));
+                }
+                if (!j.optBoolean("ok", false)) {
+                    throw new ToolFailure("创建虚拟屏失败：" + j.optString("error", clip(resp, 200)));
+                }
+                int displayId = j.optInt("displayId");
+                Thread.sleep(300);
+                return textContent("虚拟屏已创建（离屏运行，不占用主屏）：displayId=" + displayId
+                        + "，分辨率 " + width + "×" + height + "，DPI " + dpi + "\n"
+                        + "接下来：open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 传 display=\"virtual\" 即只作用于虚拟屏；"
+                        + "虚拟屏内没有无障碍控件树，定位文字用 ocr_find；用完 virtual_display(action=destroy) 释放。");
+            }
+            case "status": {
+                String st;
+                try {
+                    st = shell().vdStatusSync();
+                } catch (Exception e) {
+                    throw new ToolFailure("虚拟屏状态查询失败：" + e.getMessage());
+                }
+                return textContent("虚拟屏状态：" + st);
+            }
+            case "destroy": {
+                try {
+                    shell().vdDestroySync();
+                } catch (Exception e) {
+                    throw new ToolFailure("销毁虚拟屏失败：" + e.getMessage());
+                }
+                return textContent("虚拟屏已销毁");
+            }
+            default:
+                throw new IllegalArgumentException("action 只能是 create / status / destroy");
+        }
+    }
+
+    /** 读取主屏物理分辨率与密度（虚拟屏默认取同规格，避免 App 察觉屏幕参数不一致） */
+    private int[] mainScreenMetrics() {
+        int w = 1080, h = 2400, dpi = 440;
+        try {
+            String out = runCommand("wm size; wm density", 10);
+            java.util.regex.Matcher ms = java.util.regex.Pattern
+                    .compile("(?:Physical|Override) size:\\s*(\\d+)x(\\d+)").matcher(out);
+            while (ms.find()) {
+                w = Integer.parseInt(ms.group(1));
+                h = Integer.parseInt(ms.group(2));
+            }
+            java.util.regex.Matcher md = java.util.regex.Pattern
+                    .compile("(?:Physical|Override) density:\\s*(\\d+)").matcher(out);
+            while (md.find()) {
+                dpi = Integer.parseInt(md.group(1));
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{w, h, dpi};
+    }
+
+    /** 解析应用启动入口组件（pkg/Activity），用于 am start --display */
+    private String resolveLauncherComponent(String pkg) throws Exception {
+        String out = runCommand("cmd package resolve-activity --brief -a android.intent.action.MAIN "
+                + "-c android.intent.category.LAUNCHER " + pkg, 12);
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("([A-Za-z0-9._]+/[A-Za-z0-9._$]+)").matcher(out);
+        String comp = null;
+        while (m.find()) {
+            comp = m.group(1);
+        }
+        if (comp == null) {
+            throw new ToolFailure("找不到应用入口 Activity：" + pkg + "（" + clip(out.replace('\n', ' '), 160) + "）");
+        }
+        return comp;
     }
 
     private static String describeFailure(ShellManager.ExecResult r) {

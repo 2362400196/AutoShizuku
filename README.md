@@ -14,15 +14,17 @@
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本）
+- **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具传 `display="virtual"`），截图、OCR、点击、启动 App 都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.14，共 30 个）
+## MCP 工具一览（v1.16，共 31 个）
 
 **基础操控**
 
 | 工具 | 说明 |
 |---|---|
 | `screenshot` | 截屏，返回图片（JPEG/PNG） |
+| `virtual_display` | 管理离屏虚拟屏（`action=create/status/destroy`），自动化在后台虚拟屏运行、不占用主屏 |
 | `tap` / `swipe` / `long_press` | 坐标级触控注入 |
 | `key` | 系统按键（back/home/recents/数字 keycode 等） |
 | `text_input` | 输入文本（支持中文），可回车提交 |
@@ -33,6 +35,8 @@
 | `actions` | 一次调用批量执行多步操作并附带截图 |
 | `open_app` | 按应用名/包名直接打开应用（支持 `force_stop` 强制冷启动） |
 | `shell_command` / 应用管理类 | shell 执行、应用列表、强制停止、权限管理等 |
+
+> 以上感知与操控工具（`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions`）都支持可选参数 `display`：省略或 `main` = 主屏，`virtual` = 当前离屏虚拟屏，也可直接传数字 displayId。虚拟屏内没有无障碍控件树，定位文字请用 `ocr_find`；详细用法与限制见 [MCP.md](MCP.md)。
 
 **Agent Runtime（推荐入口）**
 
@@ -83,6 +87,7 @@
 - 重复任务优先用 `agent_execute_plan` / `agent_skill_run`（本地连续执行、逐步验证），比逐个调用单步工具快一个数量级
 - 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）
 - 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`
+- 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`
 - 在可信局域网内使用，不要把服务端口暴露到公网
 
 ## 构建
@@ -94,6 +99,12 @@
 要求：Android Studio / JDK 17，compileSdk 33，minSdk 26。
 
 产物：`app`（主 App，~6MB）与 `ocr`（ShizukuOCR 插件，~47MB，含 ML Kit 中文模型）；`ocr-api` 为两者共享的 AIDL 契约模块。
+
+虚拟屏宿主是独立的小 dex（源码 `vdhost/`，产物 `app/src/main/assets/vdhost.dex`），由 Shizuku 的 shell 身份用 `app_process` 拉起，不依赖 Shizuku UserService。修改宿主源码后需重新生成：
+
+```bash
+bash vdhost/build.sh
+```
 
 ## License
 

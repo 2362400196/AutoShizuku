@@ -37,7 +37,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `screenshot` | `format`（`jpeg` 默认 / `png`）、`quality`（1–100，默认 80）、`maxWidth`（可选缩放） | 截取当前屏幕，返回 MCP ImageContent（base64）+ 尺寸说明。坐标与屏幕像素一致。 |
+| `screenshot` | `format`（`jpeg` 默认 / `png`）、`quality`（1–100，默认 80）、`maxWidth`（可选缩放）、`display`（可选） | 截取当前屏幕，返回 MCP ImageContent（base64）+ 尺寸说明。坐标与屏幕像素一致。 |
+| `virtual_display` | `action`（`create` / `status` / `destroy`）、`width` / `height` / `dpi`（可选，默认与主屏同规格） | 管理离屏虚拟屏：创建后自动化在虚拟屏内运行、不占用主屏不抢焦点；创建后各感知与操控工具传 `display="virtual"` 即只作用于虚拟屏。 |
 | `tap` | `x`, `y`、`highlight`（默认 false） | 点击坐标。`highlight=true` 时点击前在目标处闪红色高亮圈，便于肉眼确认点对了位置。 |
 | `pick_element` | `timeout`（默认 30 秒，5–60） | **【需要悬浮球】** 手机屏幕出现提示条，请用户直接点按目标控件；返回点选坐标和该处控件信息（文本/desc/类名/边界，走无障碍）。适合"用户手动指出目标，AI 再精准点击"的协作场景。 |
 | `swipe` | `x1`, `y1`, `x2`, `y2`, `duration`（默认 300ms） | 滑动 / 滚动 / 拖拽。 |
@@ -64,6 +65,23 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
+
+**按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 均支持可选 `display`：省略（或 `main` / `0`）= 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
+
+### 虚拟屏（离屏运行）
+
+需要自动化在后台跑、同时用户继续用主屏做别的事时使用：
+
+1. `virtual_display(action="create")`：创建离屏虚拟屏（默认与主屏同分辨率/DPI，可传 `width` / `height` / `dpi`），返回 displayId。也可在 App「操控」页「虚拟屏（离屏运行）」卡片一键开关。
+2. `open_app(package="...", display="virtual")` 把应用拉起在虚拟屏；`screenshot(display="virtual")`、`ocr_find(display="virtual", click=true)`、`tap/swipe/long_press/key/text_input/actions(display="virtual")` 全部只作用于虚拟屏，主屏的焦点、触摸、截图不受影响。
+3. `virtual_display(action="destroy")` 释放；应用进程退出/被杀时宿主会自动回收虚拟屏并退出。
+
+注意事项：
+
+- 虚拟屏内**没有无障碍控件树**（`ui_dump` / `find_element` 不适用），定位元素请用 `ocr_find`。
+- 默认创建为**私有屏**（未设 PUBLIC、宿主为 shell 身份），其它 App 通过 `DisplayManager` 枚举不到；但仍与主屏共享系统声音、通知、剪贴板、输入法、CPU/电量与同一份应用数据，DRM 版权视频可能黑屏。
+- 隔离性：画面/触控/截图/OCR 是独立的（SurfaceFlinger 独立合成），主屏正在用的 App 不会被打断；但不要用它做高风险/违规批量操作，风控看的是行为特征而非是否虚拟屏。
+- 实现上虚拟屏宿主是独立小 dex（源码 `vdhost/`，产物 `app/src/main/assets/vdhost.dex`），由 Shizuku 的 shell 身份通过 `app_process` 启动，不走 Shizuku UserService（部分 Android 16/17 的 HyperOS 上 UserService 启动会因 `LoadedApk.makeApplicationInner` 空指针崩溃）；宿主只监听 `127.0.0.1` 本地端口，客户端断开即自动释放并退出。
 
 ### 触摸录制（人手录制 → AI 回放）
 
@@ -191,6 +209,7 @@ curl -s "$URL" \
 - 手机必须先完成 Shizuku 授权；Shizuku 未运行或未授权时，工具会返回明确的错误提示。
 - 在 Android 17 + Shizuku 13.6 上，应用会自动使用「Shizuku 远程进程」作为执行通道（UserService 在该环境不可用），不影响 MCP 工具功能。
 - 若开启了「跨应用悬浮操控」悬浮球，截屏结果里可能会包含悬浮球；可先关闭悬浮球再自动化。
+- 虚拟屏模式下自动化在离屏屏内运行，但与主屏共享声音/通知/剪贴板/应用数据，不等于多开分身；请遵守目标应用的使用条款。
 - `text_input` 非 ASCII 文本（如中文）通过剪贴板+粘贴键注入，输入框必须已获得焦点。
 - 修改端口/令牌后点击「保存并重启服务」生效，运行中的客户端需要重新连接。
 

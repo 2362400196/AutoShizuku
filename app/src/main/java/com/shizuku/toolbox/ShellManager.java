@@ -9,12 +9,19 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.util.Base64;
 import android.util.Log;
 
 import com.shizuku.toolbox.service.ShellUserService;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -531,6 +538,310 @@ public final class ShellManager {
 
     private void postScreenshot(ScreenshotCallback callback, Bitmap bitmap, String error) {
         mainHandler.post(() -> callback.onScreenshot(bitmap, error));
+    }
+
+    // ------------------------------------------------------------ 虚拟屏（独立宿主进程）
+
+    // 虚拟屏宿主以 shell 身份由 app_process 启动，不依赖 Shizuku UserService
+    // （部分 Android 16/17 机型上 UserService 会因 LoadedApk.makeApplicationInner 空指针崩溃）。
+    // 应用与宿主通过 127.0.0.1 固定端口上的本地 socket 通信，宿主在客户端断开后自动退出。
+    private static final String VD_HOST_PORT = "28471";
+    private static final int VD_HOST_PORT_NUM = 28471;
+    private static final String VD_HOST_DEX = "/data/local/tmp/autoshizuku_vd.dex";
+    private static final String VD_HOST_PID_FILE = "/data/local/tmp/autoshizuku_vd.pid";
+    private static final String VD_HOST_NAME = "autoshizuku_vd";
+    private static final String VD_HOST_CLASS = "com.shizuku.toolbox.vd.VdHost";
+    private static final String VD_HOST_HELLO = "OK VDHOST/1";
+
+    private final Object vdLock = new Object();
+    private Process vdProcess;
+    private Socket vdSocket;
+    private BufferedInputStream vdIn;
+    private OutputStream vdOut;
+
+    /** 创建离屏虚拟屏，返回 JSON：{ok, displayId, width, height, dpi} 或 {ok:false, error}。禁止在UI线程调用 */
+    public String vdCreateSync(int width, int height, int dpi) throws Exception {
+        synchronized (vdLock) {
+            ensureVdHostLocked();
+            final String resp;
+            try {
+                resp = vdRequestLocked("CREATE " + width + " " + height + " " + dpi);
+            } catch (IOException e) {
+                closeVdLocked();
+                throw e;
+            }
+            if (resp.startsWith("OK ")) {
+                String id = resp.substring(3).trim();
+                return "{\"ok\":true,\"displayId\":" + id + ",\"width\":" + width
+                        + ",\"height\":" + height + ",\"dpi\":" + dpi + "}";
+            }
+            String err = resp.startsWith("ERR ") ? resp.substring(4) : resp;
+            return "{\"ok\":false,\"error\":\"" + jsonEscape(err) + "\"}";
+        }
+    }
+
+    /** 查询虚拟屏状态 JSON：{active, displayId, width, height, dpi}；不主动拉起宿主。禁止在UI线程调用 */
+    public String vdStatusSync() throws Exception {
+        synchronized (vdLock) {
+            if (vdSocket == null && !tryConnectVdLocked(true)) {
+                return "{\"active\":false}";
+            }
+            try {
+                String resp = vdRequestLocked("STATUS");
+                if (resp.startsWith("OK 1 ")) {
+                    String[] p = resp.split(" ");
+                    if (p.length >= 6) {
+                        return "{\"active\":true,\"displayId\":" + p[2] + ",\"width\":" + p[3]
+                                + ",\"height\":" + p[4] + ",\"dpi\":" + p[5] + "}";
+                    }
+                }
+                return "{\"active\":false}";
+            } catch (Exception e) {
+                closeVdLocked();
+                return "{\"active\":false}";
+            }
+        }
+    }
+
+    /** 销毁虚拟屏（宿主保留，下次创建可复用）。禁止在UI线程调用 */
+    public void vdDestroySync() throws Exception {
+        synchronized (vdLock) {
+            if (vdSocket == null) {
+                return;
+            }
+            try {
+                vdRequestLocked("DESTROY");
+            } catch (IOException e) {
+                closeVdLocked();
+            }
+        }
+    }
+
+    /** 截取虚拟屏当前画面；虚拟屏未创建或尚未出帧时返回 null。禁止在UI线程调用 */
+    public Bitmap vdScreenshotSync() throws Exception {
+        synchronized (vdLock) {
+            if (vdSocket == null) {
+                return null;
+            }
+            try {
+                return vdShotLocked();
+            } catch (IOException e) {
+                closeVdLocked();
+                throw e;
+            }
+        }
+    }
+
+    /** 确保宿主已启动并连接；先探测残留宿主，再写入 dex 并拉起进程 */
+    private void ensureVdHostLocked() throws Exception {
+        if (vdSocket != null) {
+            try {
+                if ("PONG".equals(vdRequestLocked("PING"))) {
+                    return;
+                }
+            } catch (IOException ignored) {
+            }
+            closeVdLocked();
+        }
+        if (!ShizukuState.isReady()) {
+            throw new IllegalStateException("Shizuku 未连接或未授权。请确认 Shizuku 正在运行，并在「概览」页完成授权。");
+        }
+        // 可能上次残留的宿主仍在监听（同一应用进程重启前）：先尝试直接接上
+        if (tryConnectVdLocked(true)) {
+            return;
+        }
+        pushVdHostDex();
+        killStaleVdHost();
+        Process p = RemoteShell.spawn("cd /data/local/tmp && CLASSPATH=" + VD_HOST_DEX
+                + " app_process /system/bin --nice-name=" + VD_HOST_NAME + " "
+                + VD_HOST_CLASS + " --port " + VD_HOST_PORT);
+        vdProcess = p;
+        long deadline = System.currentTimeMillis() + 8000;
+        while (System.currentTimeMillis() < deadline) {
+            if (tryConnectVdLocked(true)) {
+                return;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        closeVdLocked();
+        try {
+            p.destroy();
+        } catch (Throwable ignored) {
+        }
+        vdProcess = null;
+        throw new IllegalStateException("虚拟屏宿主启动失败（端口被占用或启动超时）");
+    }
+
+    /** 连接本地宿主并校验握手；失败返回 false */
+    private boolean tryConnectVdLocked(boolean verifyHello) {
+        Socket s = null;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", VD_HOST_PORT_NUM), 400);
+            s.setSoTimeout(8000);
+            s.setTcpNoDelay(true);
+            BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 8192);
+            OutputStream out = s.getOutputStream();
+            if (verifyHello) {
+                out.write("HELLO\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                String line = readLine(in);
+                if (!VD_HOST_HELLO.equals(line)) {
+                    try {
+                        s.close();
+                    } catch (Throwable ignored) {
+                    }
+                    return false;
+                }
+            }
+            vdSocket = s;
+            vdIn = in;
+            vdOut = out;
+            return true;
+        } catch (Throwable t) {
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
+    }
+
+    private String vdRequestLocked(String line) throws IOException {
+        vdOut.write((line + "\n").getBytes(StandardCharsets.US_ASCII));
+        vdOut.flush();
+        return readLine(vdIn);
+    }
+
+    private Bitmap vdShotLocked() throws IOException {
+        vdOut.write("SHOT\n".getBytes(StandardCharsets.US_ASCII));
+        vdOut.flush();
+        String head = readLine(vdIn);
+        if (head.startsWith("FRAME ")) {
+            int len;
+            try {
+                len = Integer.parseInt(head.substring(6).trim());
+            } catch (NumberFormatException e) {
+                throw new IOException("虚拟屏截图长度异常：" + head);
+            }
+            if (len <= 0 || len > MAX_SCREENSHOT_BYTES) {
+                throw new IOException("虚拟屏截图大小异常：" + len);
+            }
+            byte[] data = new byte[len];
+            int off = 0;
+            while (off < len) {
+                int n = vdIn.read(data, off, len - off);
+                if (n < 0) {
+                    throw new EOFException("虚拟屏截图数据中断");
+                }
+                off += n;
+            }
+            return BitmapFactory.decodeByteArray(data, 0, len);
+        }
+        if ("NONE".equals(head)) {
+            return null;
+        }
+        throw new IOException("虚拟屏截图失败：" + head);
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(64);
+        int c;
+        while ((c = in.read()) != -1) {
+            if (c == '\n') {
+                return new String(bos.toByteArray(), StandardCharsets.US_ASCII).trim();
+            }
+            if (c != '\r' && bos.size() < 4096) {
+                bos.write(c);
+            }
+        }
+        if (bos.size() == 0) {
+            throw new EOFException("连接已断开");
+        }
+        return new String(bos.toByteArray(), StandardCharsets.US_ASCII).trim();
+    }
+
+    private void closeVdLocked() {
+        try {
+            if (vdOut != null) {
+                vdOut.close();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (vdIn != null) {
+                vdIn.close();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (vdSocket != null) {
+                vdSocket.close();
+            }
+        } catch (Throwable ignored) {
+        }
+        vdOut = null;
+        vdIn = null;
+        vdSocket = null;
+    }
+
+    /** 把 assets 中的宿主 dex 分块写入 /data/local/tmp（shell 身份可执行/加载） */
+    private void pushVdHostDex() throws Exception {
+        byte[] dex;
+        try (InputStream in = appContext.getAssets().open("vdhost.dex")) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(16 * 1024);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            dex = bos.toByteArray();
+        }
+        String b64 = Base64.encodeToString(dex, Base64.NO_WRAP);
+        String b64Path = VD_HOST_DEX + ".b64";
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("rm -f ").append(b64Path).append("; ");
+        final int chunk = 24000;
+        for (int i = 0; i < b64.length(); i += chunk) {
+            String part = b64.substring(i, Math.min(b64.length(), i + chunk));
+            cmd.append("printf '%s' '").append(part).append("' >> ").append(b64Path).append(" && ");
+        }
+        cmd.append("base64 -d ").append(b64Path).append(" > ").append(VD_HOST_DEX)
+                .append(" && chmod 644 ").append(VD_HOST_DEX)
+                .append(" && rm -f ").append(b64Path);
+        RemoteShell.Run r = RemoteShell.run(cmd.toString(), 10, 4096);
+        if (r.exitCode != 0) {
+            String err = r.stderr != null && !r.stderr.trim().isEmpty()
+                    ? r.stderr.trim() : new String(r.stdout, StandardCharsets.UTF_8).trim();
+            throw new IllegalStateException("写入虚拟屏宿主文件失败（exit " + r.exitCode + "）：" + err);
+        }
+    }
+
+    /** 按 pid 文件清理残留宿主（nice-name 精确匹配进程名，避免误杀） */
+    private void killStaleVdHost() {
+        String script = "P=" + VD_HOST_PID_FILE + "; "
+                + "if [ -f $P ]; then pid=$(cat $P 2>/dev/null); "
+                + "comm=$(cat /proc/$pid/comm 2>/dev/null); "
+                + "if [ \"$comm\" = \"" + VD_HOST_NAME + "\" ]; then kill $pid 2>/dev/null; sleep 0.3; fi; "
+                + "rm -f $P; fi; true";
+        try {
+            RemoteShell.run(script, 5, 1024);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String jsonEscape(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
     }
 
     private IShellService awaitService(long timeoutMs) {

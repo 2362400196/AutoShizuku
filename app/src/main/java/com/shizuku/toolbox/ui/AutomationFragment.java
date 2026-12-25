@@ -66,6 +66,9 @@ public class AutomationFragment extends Fragment {
     private MaterialButton btnOverlay;
     private MaterialButton btnStream;
     private TextView tvStreamStatus;
+    private MaterialButton btnVdToggle;
+    private TextView tvVdStatus;
+    private boolean vdBusy;
     private MaterialSwitch switchAuto;
     private EditText etX;
     private EditText etY;
@@ -138,6 +141,8 @@ public class AutomationFragment extends Fragment {
         btnOverlay = view.findViewById(R.id.btn_overlay);
         btnStream = view.findViewById(R.id.btn_stream);
         tvStreamStatus = view.findViewById(R.id.tv_stream_status);
+        btnVdToggle = view.findViewById(R.id.btn_vd_toggle);
+        tvVdStatus = view.findViewById(R.id.tv_vd_status);
         switchAuto = view.findViewById(R.id.switch_auto);
         etX = view.findViewById(R.id.et_x);
         etY = view.findViewById(R.id.et_y);
@@ -175,6 +180,7 @@ public class AutomationFragment extends Fragment {
         btnTapCoord.setOnClickListener(v -> tapFromInputs());
         btnOverlay.setOnClickListener(v -> onOverlayClick());
         btnStream.setOnClickListener(v -> onStreamClick());
+        btnVdToggle.setOnClickListener(v -> onVdToggle());
 
         ShizukuState.addListener(shizukuListener);
         shell.addListener(shellListener);
@@ -192,6 +198,7 @@ public class AutomationFragment extends Fragment {
         updateStatus();
         refreshRecordings();
         updateStreamButton();
+        refreshVdStatus();
         if (overlayPending) {
             overlayPending = false;
             if (Settings.canDrawOverlays(requireContext())) {
@@ -247,7 +254,117 @@ public class AutomationFragment extends Fragment {
         btnHome.setEnabled(ready);
         btnRecents.setEnabled(ready);
         btnTapCoord.setEnabled(ready);
+        if (btnVdToggle != null) {
+            btnVdToggle.setEnabled(ready && !vdBusy);
+        }
         updateOverlayButton();
+    }
+
+    // ------------------------------------------------------------ 虚拟屏（离屏）
+
+    private void refreshVdStatus() {
+        if (getView() == null || shell == null) {
+            return;
+        }
+        Thread t = new Thread(() -> {
+            String status;
+            try {
+                status = shell.vdStatusSync();
+            } catch (Throwable e) {
+                status = null;
+            }
+            final String st = status;
+            mainHandler.post(() -> applyVdStatus(st));
+        }, "vd-status");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void applyVdStatus(String statusJson) {
+        if (getView() == null || tvVdStatus == null || btnVdToggle == null) {
+            return;
+        }
+        boolean active = false;
+        String text = "未开启 · 开启后自动化在离屏虚拟屏里运行，不占用主屏";
+        if (statusJson != null && statusJson.contains("\"active\":true")) {
+            active = true;
+            try {
+                org.json.JSONObject j = new org.json.JSONObject(statusJson);
+                text = "运行中 · displayId=" + j.optInt("displayId")
+                        + " · " + j.optInt("width") + "×" + j.optInt("height")
+                        + " · 不占用主屏，MCP 传 display=\"virtual\" 操控";
+            } catch (Throwable ignored) {
+                text = "运行中";
+            }
+        } else if (statusJson == null) {
+            text = "状态未知（Shizuku / UserService 未就绪）";
+        }
+        tvVdStatus.setText(text);
+        btnVdToggle.setText(active ? "关闭" : "开启");
+        btnVdToggle.setEnabled(ShizukuState.isReady() && !vdBusy);
+    }
+
+    private void onVdToggle() {
+        if (vdBusy || shell == null) {
+            return;
+        }
+        if (!ensureReady()) {
+            return;
+        }
+        final int[] metrics = mainScreenMetrics();
+        vdBusy = true;
+        btnVdToggle.setEnabled(false);
+        tvVdStatus.setText("处理中…");
+        Thread t = new Thread(() -> {
+            String resultText;
+            try {
+                String st = shell.vdStatusSync();
+                boolean active = st != null && st.contains("\"active\":true");
+                if (active) {
+                    shell.vdDestroySync();
+                    resultText = "虚拟屏已关闭";
+                } else {
+                    String resp = shell.vdCreateSync(metrics[0], metrics[1], metrics[2]);
+                    org.json.JSONObject j = new org.json.JSONObject(resp);
+                    if (j.optBoolean("ok", false)) {
+                        resultText = "虚拟屏已开启（displayId=" + j.optInt("displayId") + "）";
+                    } else {
+                        resultText = "开启失败：" + j.optString("error", resp);
+                    }
+                }
+            } catch (Throwable e) {
+                resultText = "操作失败：" + (e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            final String msg = resultText;
+            mainHandler.post(() -> {
+                vdBusy = false;
+                if (getView() != null) {
+                    setLog(msg);
+                    refreshVdStatus();
+                }
+            });
+        }, "vd-toggle");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 主屏物理分辨率与密度（与 MCP 虚拟屏默认参数口径一致） */
+    private int[] mainScreenMetrics() {
+        int w = 1080, h = 2400, dpi = 440;
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    requireContext().getSystemService(Context.DISPLAY_SERVICE);
+            android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+            d.getRealMetrics(m);
+            if (m.widthPixels > 0 && m.heightPixels > 0) {
+                w = m.widthPixels;
+                h = m.heightPixels;
+                dpi = m.densityDpi;
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{w, h, dpi};
     }
 
     private void capture() {

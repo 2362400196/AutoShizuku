@@ -1,6 +1,5 @@
 package com.shizuku.toolbox.service;
 
-import android.content.Context;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.system.Os;
@@ -30,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 public class ShellUserService extends IShellService.Stub {
 
     private static final int MAX_OUTPUT = 120_000;
+    private static final String TAG = "ShellUserService";
 
     /** 用于延迟关闭服务端已返回给客户端的管道读端，避免 fd 泄漏 */
     private static final ScheduledExecutorService PIPE_CLOSER = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -40,11 +40,6 @@ public class ShellUserService extends IShellService.Stub {
 
     @Keep
     public ShellUserService() {
-    }
-
-    /** Shizuku API v13 起会优先使用带 Context 的构造方法 */
-    @Keep
-    public ShellUserService(Context context) {
     }
 
     @Override
