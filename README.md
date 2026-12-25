@@ -7,7 +7,7 @@
 ## 功能
 
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
-- **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入）
+- **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入；输入前自动检测语音输入模式「按住 说话」并切回键盘聚焦，避免点输入框不弹键盘导致静默失败）
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，「设置」页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
 - **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理；需确认的高风险动作在手机桌面弹出悬浮确认卡片（取消 / 确认执行 + 倒计时），不依赖系统通知栏样式
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
@@ -27,7 +27,7 @@
 | `virtual_display` | 管理离屏虚拟屏（`action=create/status/destroy`），自动化在后台虚拟屏运行、不占用主屏 |
 | `tap` / `swipe` / `long_press` | 坐标级触控注入 |
 | `key` | 系统按键（back/home/recents/数字 keycode 等） |
-| `text_input` | 输入文本（支持中文），可回车提交 |
+| `text_input` | 输入文本（支持中文），可回车提交；输入前自动检测并切回键盘输入（语音输入模式兼容，v1.21） |
 | `find_element` | 【需要无障碍】按文字/描述查找控件并返回中心坐标 |
 | `ocr_find` | 【离线 OCR·依赖 ShizukuOCR 插件】截屏识别文字并返回像素坐标，`click=true` 一步找+点，适合无控件树的应用 |
 | `ui_dump` | 导出控件树（无障碍开启时毫秒级直读） |

@@ -31,6 +31,7 @@ import com.shizuku.toolbox.agent.PlanValidator;
 import com.shizuku.toolbox.agent.TraceRecorder;
 import com.shizuku.toolbox.agent.TrajectoryStore;
 import com.shizuku.toolbox.agent.Verifier;
+import com.shizuku.toolbox.agent.VoiceInputSwitcher;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.UiTreeService;
@@ -124,6 +125,8 @@ public final class McpCore {
                     + "连续失败过多会熔断（SKILL_CIRCUIT_OPEN），重放次数超限返回 SKILL_REPLAY_LIMIT；用 agent_skill_cleanup 清理过期 recorded 轨迹，agent_metrics 查看端到端指标。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
+                    + "微信等应用聊天输入栏可能停留在语音输入模式（底部是「按住 说话」按钮）：该模式点输入框不弹键盘、直接输入也不会生效；"
+                    + "text_input / input_text 会在输入前自动识别并点击左侧键盘切换按钮、聚焦输入框后再输入（返回说明里带自动切换提示）；若返回语音输入模式相关错误，请先点输入框左侧的键盘图标切回键盘输入再重试。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。"
             + "【虚拟屏】需要后台离屏跑任务、不占用用户手机主屏时：先 virtual_display(action=create) 创建虚拟屏，然后 open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 以及 Agent 路径（agent_get_state/agent_execute_plan/agent_skill_run/agent_verify_condition）传 display=\"virtual\"（或数字 displayId）即只作用于虚拟屏，用户可继续用主屏；虚拟屏内没有无障碍控件树：定位文字用 ocr_find 或 agent_get_state 返回的 OCR 可见文本，操作改用 tap/swipe；Agent 计划在虚拟屏可用 launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until（visible_text/foreground_package 条件可用，文本来自 OCR），click_node/find_node/resource_id/focused_edit 不可用；用完 virtual_display(action=destroy) 释放。"
@@ -214,7 +217,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"text_input\","
-            + "  \"description\": \"向当前获得输入焦点的输入框键入文本，可同时按回车提交。支持中文：非 ASCII 通过写剪贴板+粘贴键注入（输入框必须已聚焦）。\","
+            + "  \"description\": \"向当前获得输入焦点的输入框键入文本，可同时按回车提交。支持中文：非 ASCII 通过写剪贴板+粘贴键注入（输入框必须已聚焦）。输入前会自动预检：若输入框处于语音输入模式（如微信底部为「按住 说话」按钮，点输入框不弹键盘），自动点击左侧键盘切换按钮并聚焦输入框后再输入，返回说明会注明已自动切换；无法自动切换时返回明确错误而不是假装成功。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -379,7 +382,7 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest），需用 agent_confirm_action 逐动作确认后原样重发；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest），需用 agent_confirm_action 逐动作确认后原样重发；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1003,6 +1006,13 @@ public final class McpCore {
         }
         String in = inputPrefix(display);
         guardVirtualIme(display);
+        // 文本输入前预检：输入框若停留在语音输入模式（如微信「按住 说话」：点输入框不弹键盘、文字静默丢失），
+        // 自动点击左侧键盘切换按钮并聚焦输入框；切不回来则明确报错，而不是假装输入成功
+        VoiceInputSwitcher.Result sw = VoiceInputSwitcher.ensureKeyboardMode(appContext, shell(), display);
+        if (sw.detected && !sw.switched) {
+            throw new ToolFailure(sw.message);
+        }
+        String autoNote = sw.message == null || sw.message.isEmpty() ? "" : "（" + sw.message + "）";
         if (ascii) {
             // input text 用 %s 表示空格，且只支持 ASCII 字符
             String encoded = text.replace(" ", "%s");
@@ -1022,6 +1032,7 @@ public final class McpCore {
         }
         String shown = text.length() > 60 ? text.substring(0, 60) + "…" : text;
         return textContent("已输入文本（" + (ascii ? "ASCII" : "剪贴板粘贴") + "）"
+                + autoNote
                 + (submit ? "并回车提交" : "") + "：" + shown + displayNote(display));
     }
 
@@ -2336,11 +2347,18 @@ public final class McpCore {
                     }
                     boolean submit = s.optBoolean("submit", false);
                     guardVirtualIme(stepDisplay);
+                    VoiceInputSwitcher.Result sw = VoiceInputSwitcher.ensureKeyboardMode(appContext, shell(), stepDisplay);
+                    if (sw.detected && !sw.switched) {
+                        throw new ToolFailure(sw.message);
+                    }
                     runCommand(in + " text " + shellQuote(text.replace(" ", "%s")), 15);
                     if (submit) {
                         runCommand(in + " keyevent 66", 10);
                     }
                     log.append("text_input(").append(text.length() > 20 ? text.substring(0, 20) + "…" : text).append(")");
+                    if (sw.message != null && !sw.message.isEmpty()) {
+                        log.append("〔").append(sw.message).append("〕");
+                    }
                     break;
                 }
                 case "wait": {

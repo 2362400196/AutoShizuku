@@ -719,6 +719,9 @@ public final class AgentRuntime {
                 if (retryCapped) {
                     putQuiet(actionResult, "retry_capped", true);
                 }
+                if (dr.note != null && !dr.note.isEmpty()) {
+                    putQuiet(actionResult, "note", dr.note);
+                }
                 if (dr.candidates != null) {
                     actionResult.put("candidates", dr.candidates);
                 }

@@ -41,6 +41,8 @@ public final class ActionDispatcher {
     public static final class DispatchResult {
         public String status = S_SUCCESS;
         public String error;
+        /** 执行说明（如输入前自动把语音输入模式切回键盘并聚焦输入框） */
+        public String note;
         public JSONObject resolvedTarget;
         public String imageBase64;        // capture_screen 时非空
         public String imageMime = "image/jpeg";
@@ -332,6 +334,17 @@ public final class ActionDispatcher {
                 ascii = false;
                 break;
             }
+        }
+        // 文本输入前预检：输入框若停留在语音输入模式（如微信「按住 说话」：点输入框不弹键盘、文字静默丢失），
+        // 自动点击左侧键盘切换按钮并聚焦输入框；切不回来则明确失败，而不是假装输入成功
+        VoiceInputSwitcher.Result sw = VoiceInputSwitcher.ensureKeyboardMode(appContext, shell, display);
+        if (sw.detected && !sw.switched) {
+            r.status = S_PRECONDITION_FAILED;
+            r.error = sw.message;
+            return;
+        }
+        if (sw.message != null && !sw.message.isEmpty()) {
+            r.note = sw.message;
         }
         if (ascii) {
             runInput("text '" + text.replace("'", "'\\''").replace(" ", "%s") + "'", 15, r);

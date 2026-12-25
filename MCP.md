@@ -55,7 +55,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `swipe` | `x1`, `y1`, `x2`, `y2`, `duration`（默认 300ms） | 滑动 / 滚动 / 拖拽。 |
 | `long_press` | `x`, `y`, `duration`（默认 800ms）、`highlight`（默认 false） | 长按。`highlight=true` 时长按前闪红色高亮圈。 |
 | `key` | `key` | 按键名（`back`、`home`、`recents`、`enter`、`delete`、`menu`、`power`、`volume_up`、`volume_down`、`wakeup`、`dpad_up/down/left/right`、`center`、`tab`、`escape`、`search`）或数字 keycode。 |
-| `text_input` | `text`, `submit`（默认 false） | 向焦点输入框键入文本，支持中文（非 ASCII 通过剪贴板+粘贴键注入，输入框需已聚焦），可选回车提交。 |
+| `text_input` | `text`, `submit`（默认 false） | 向焦点输入框键入文本，支持中文（非 ASCII 通过剪贴板+粘贴键注入，输入框需已聚焦），可选回车提交。**输入前自动预检语音输入模式（v1.21）**：若输入框停留在语音输入模式（如微信聊天栏底部是「按住 说话」按钮，点击不弹键盘、文字会被静默丢弃），会先自动点击输入栏左侧的键盘切换按钮并聚焦输入框再输入，返回说明里带自动切换提示；无法自动切换时返回明确错误而不是假装成功。 |
 | `find_element` | `text`（必填）、`regex`（默认 false，按正则匹配）、`limit`（默认 8，最多返回数） | **【需要无障碍服务】** 按文本 / content-desc 在控件树中查找元素并返回中心坐标，找到后可直接 tap 该坐标。走无障碍直读，无需等待界面空闲。 |
 | `ui_dump` | `raw`（默认 false） | 导出控件树；默认返回精简列表（坐标范围、文本、`resource-id`、`content-desc`、`clickable` 等），`raw=true` 返回原始 XML。开启无障碍服务后直读更快（可选）。 |
 | `device_info` | 无 | 屏幕分辨率、密度、当前前台窗口/应用。 |
@@ -238,6 +238,7 @@ curl -s "$URL" \
 - 若开启了「跨应用悬浮操控」悬浮球，截屏结果里可能会包含悬浮球；可先关闭悬浮球再自动化。
 - 虚拟屏模式下自动化在离屏屏内运行，但与主屏共享声音/通知/剪贴板/应用数据，不等于多开分身；请遵守目标应用的使用条款。
 - `text_input` 非 ASCII 文本（如中文）通过剪贴板+粘贴键注入，输入框必须已获得焦点。
+- **语音输入模式自动切换（v1.21）**：微信等应用聊天输入栏若停留在语音输入模式（底部为「按住 说话」按钮），点输入框不会弹出键盘，直接输入文本会静默失效。`text_input`、`actions` 的 `text_input` 步骤与 Agent `input_text` 在输入前都会自动预检：主屏优先读无障碍控件树（输入框已聚焦且无语音按钮则跳过；存在语音提示则找同水平带的键盘切换控件点击并聚焦）；无障碍树为空（微信屏蔽）或虚拟屏时走截图 + 离线 OCR 识别底部「按住 说话」，再用像素聚类定位其左侧的键盘切换图标点击、点击语音按钮位置聚焦。切换成功时返回/动作结果带说明（MCP `text_input` 附带在返回文本括号里，`actions` 计入 log，Agent 结果写入 `note`）；确认无法切换时不伪造成功：`text_input` 返回错误、Agent `input_text` 返回 `PRECONDITION_FAILED` 并提示先手动点击输入框左侧键盘图标再重试。
 - 修改端口/令牌后点击「保存并重启服务」生效，运行中的客户端需要重新连接。
 
 ## 8. Agent Runtime：ActionPlan 协议（v1.0）
@@ -291,7 +292,7 @@ curl -s "$URL" \
 | `click_node` | `selector`；可选 `tap_offset_x`/`tap_offset_y` | 无障碍点击控件，失败自动回退坐标点击。设置偏移后强制坐标注入（相对节点中心），用于「锁定文本节点所在行，点行内其他区域」（如以「抖音号：xxx」锁定列表行后偏移点行左侧进主页）。 |
 | `long_click_node` | `selector`，`duration_ms` | 长按控件 |
 | `find_node` | `selector` | 只查找不操作，返回候选信息与坐标 |
-| `input_text` | `text`，`submit`，`target_selector`（可选：先点输入框） | 输入文本，支持中文（剪贴板通道） |
+| `input_text` | `text`，`submit`，`target_selector`（可选：先点输入框） | 输入文本，支持中文（剪贴板通道）；输入前自动预检语音输入模式并切回键盘聚焦（结果带 `note`；无法切换返回 `PRECONDITION_FAILED`） |
 | `scroll` | `direction`(up/down/left/right)，`distance_px`，`container_selector` | 滚动 |
 | `tap` | `x`, `y` | 坐标点击（视觉兜底；有节点时优先 click_node） |
 | `swipe` | `x1,y1,x2,y2`，`duration_ms` | 手势滑动 |
@@ -397,12 +398,12 @@ curl -s "$URL" \
 | 工具 | 说明 |
 |---|---|
 | `ocr_find` | **【设备端离线 OCR·ML Kit 中文·由 ShizukuOCR 插件提供】** 截屏→把截图经 AIDL 发给独立插件 App（com.shizuku.ocrplugin）识别→按关键词返回文字块像素坐标。`text=all` 返回全屏文字清单；`click=true` 找到后立即点击首个匹配中心（找+点一步完成）；未匹配时附带前 30 行可用文字。插件未安装/被自启动管控拦截时会返回明确的解决提示 |
-| `text_input` | 中文注入（剪贴板粘贴），输入框需先用坐标 tap 聚焦 |
+| `text_input` | 中文注入（剪贴板粘贴），输入框需先用坐标 tap 聚焦；若输入栏处于语音输入模式（底部「按住 说话」）会自动点左侧键盘切换按钮并聚焦后再输入（v1.21） |
 | `key` (delete) | 输入法级退格，可逐字清除输入框内容 |
 
 微信实操要点（K40/主力机通用经验）：
 1. 会话列表/搜索结果用 `ocr_find("联系人名", click=true)` 直达聊天页；
-2. 发消息流程：tap 输入框 → `text_input` → **按一次 back 收起键盘**（否则输入法窗口遮挡发送按钮区域，注入点击落在 IME 透明区被吞）→ `ocr_find("发送", click=true)`；
+2. 发消息流程：tap 输入框（若输入栏是语音模式会自动切键盘）→ `text_input` → **按一次 back 收起键盘**（否则输入法窗口遮挡发送按钮区域，注入点击落在 IME 透明区被吞）→ `ocr_find("发送", click=true)`；
 3. 微信「回车键发送」默认关闭，`key 66` 只会换行；
 4. ⚠️ HyperOS 的「USB调试（安全设置）」未开启时，对微信发送按钮的注入点击（tap/swipe）会被系统层静默拦截（同屏其他按钮正常）——开启路径：设置 → 更多设置 → 开发者选项 → USB调试（安全设置）；
 5. OCR 架构（v1.15.0 起）：识别走独立插件 App **ShizukuOCR**（com.shizuku.ocrplugin，内置 ML Kit 中文 bundled 模型），主包与模型解耦。**MIUI/HyperOS 必须给插件开「自启动」**（设置 → 应用管理 → ShizukuOCR 插件 → 自启动），否则插件进程未运行时跨应用绑定被拦截；插件进程存活期间绑定正常。冷启动绑定+模型初始化约 4.6s，稳态约 400-650ms；中文识别整体准确率高，个别小字有误但坐标恒准（定位用途不受影响）。
