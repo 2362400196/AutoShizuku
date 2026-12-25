@@ -78,6 +78,10 @@ public class ScreenPreviewView extends androidx.appcompat.widget.AppCompatImageV
         this.touchEnabled = enabled;
     }
 
+    public boolean isInteracting() {
+        return touching;
+    }
+
     public void showBitmap(Bitmap bitmap) {
         screenBitmap = bitmap;
         tapMarker = null;

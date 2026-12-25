@@ -74,6 +74,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 1. `virtual_display(action="create")`：创建离屏虚拟屏（默认与主屏同分辨率/DPI，可传 `width` / `height` / `dpi`），返回 displayId。也可在 App「操控」页「虚拟屏（离屏运行）」卡片一键开关。
 2. `open_app(package="...", display="virtual")` 把应用拉起在虚拟屏；`screenshot(display="virtual")`、`ocr_find(display="virtual", click=true)`、`tap/swipe/long_press/key/text_input/actions(display="virtual")` 全部只作用于虚拟屏，主屏的焦点、触摸、截图不受影响。
+   也可以在 App「操控」页开启虚拟屏后点「在虚拟屏打开应用」从已安装应用列表里选 App（等价于 `open_app(display="virtual")`）；此时操控页的预览卡片会切到虚拟屏并约每秒自动刷新，在预览上点按/拖动以及「返回 / 主页 / 最近」按钮只作用于虚拟屏，关闭虚拟屏后预览自动回到主屏。
 3. `virtual_display(action="destroy")` 释放；应用进程退出/被杀时宿主会自动回收虚拟屏并退出。
 
 注意事项：

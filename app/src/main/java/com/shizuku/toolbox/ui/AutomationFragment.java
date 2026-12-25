@@ -3,10 +3,15 @@ package com.shizuku.toolbox.ui;
 import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Drawable;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -15,11 +20,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -31,6 +39,7 @@ import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.R;
@@ -44,6 +53,14 @@ import com.shizuku.toolbox.util.Ui;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+
+import java.text.Collator;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 「操控」页面：截屏预览 + 点按/滑动/按键，演示 UI 自动化。
@@ -67,13 +84,57 @@ public class AutomationFragment extends Fragment {
     private MaterialButton btnStream;
     private TextView tvStreamStatus;
     private MaterialButton btnVdToggle;
+    private MaterialButton btnVdOpenApp;
     private TextView tvVdStatus;
+    private TextView tvGestureHint;
+    private TextView tvEmptyTitle;
+    private TextView tvEmptyHint;
     private boolean vdBusy;
+    /** 当前预览/操控是否指向虚拟屏（由 vdStatusSync 结果驱动） */
+    private boolean vdActive;
+    private int vdDisplayId;
+    private boolean vdFrameInFlight;
     private MaterialSwitch switchAuto;
     private EditText etX;
     private EditText etY;
     private LinearLayout recordingsContainer;
     private TextView tvRecordingsEmpty;
+
+    /** 虚拟屏开启期间定时抓帧刷新预览（类似镜像）；用户正在预览上拖动时不覆盖画面 */
+    private final Runnable vdPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (getView() == null || !vdActive || shell == null) {
+                return;
+            }
+            boolean resumed = isResumed();
+            if (resumed && !capturing && !vdFrameInFlight && preview != null
+                    && !preview.isInteracting()) {
+                vdFrameInFlight = true;
+                Thread t = new Thread(() -> {
+                    Bitmap bmp = null;
+                    try {
+                        bmp = shell.vdScreenshotSync();
+                    } catch (Throwable ignored) {
+                    }
+                    final Bitmap fb = bmp;
+                    mainHandler.post(() -> {
+                        vdFrameInFlight = false;
+                        if (getView() == null || !vdActive || !isResumed() || fb == null
+                                || capturing || preview == null || preview.isInteracting()) {
+                            return;
+                        }
+                        showPreview(fb, true);
+                    });
+                }, "vd-poll");
+                t.setDaemon(true);
+                t.start();
+            }
+            if (resumed) {
+                mainHandler.postDelayed(this, 900);
+            }
+        }
+    };
 
     /** 悬浮球保存录制后收到广播 → 刷新录制列表（录制时页面可能一直在前台，onResume 不触发） */
     private final BroadcastReceiver recordingSavedReceiver = new BroadcastReceiver() {
@@ -142,7 +203,11 @@ public class AutomationFragment extends Fragment {
         btnStream = view.findViewById(R.id.btn_stream);
         tvStreamStatus = view.findViewById(R.id.tv_stream_status);
         btnVdToggle = view.findViewById(R.id.btn_vd_toggle);
+        btnVdOpenApp = view.findViewById(R.id.btn_vd_open_app);
         tvVdStatus = view.findViewById(R.id.tv_vd_status);
+        tvGestureHint = view.findViewById(R.id.tv_gesture_hint);
+        tvEmptyTitle = view.findViewById(R.id.tv_empty_title);
+        tvEmptyHint = view.findViewById(R.id.tv_empty_hint);
         switchAuto = view.findViewById(R.id.switch_auto);
         etX = view.findViewById(R.id.et_x);
         etY = view.findViewById(R.id.et_y);
@@ -181,6 +246,7 @@ public class AutomationFragment extends Fragment {
         btnOverlay.setOnClickListener(v -> onOverlayClick());
         btnStream.setOnClickListener(v -> onStreamClick());
         btnVdToggle.setOnClickListener(v -> onVdToggle());
+        btnVdOpenApp.setOnClickListener(v -> onVdOpenAppClick());
 
         ShizukuState.addListener(shizukuListener);
         shell.addListener(shellListener);
@@ -211,6 +277,12 @@ public class AutomationFragment extends Fragment {
     }
 
     @Override
+    public void onPause() {
+        stopVdPolling();
+        super.onPause();
+    }
+
+    @Override
     public void onDestroyView() {
         ShizukuState.removeListener(shizukuListener);
         if (shell != null) {
@@ -220,6 +292,10 @@ public class AutomationFragment extends Fragment {
             requireContext().unregisterReceiver(recordingSavedReceiver);
         } catch (Throwable ignored) {
         }
+        capturing = false;
+        vdFrameInFlight = false;
+        vdActive = false;
+        vdDisplayId = 0;
         mainHandler.removeCallbacksAndMessages(null);
         super.onDestroyView();
     }
@@ -254,9 +330,7 @@ public class AutomationFragment extends Fragment {
         btnHome.setEnabled(ready);
         btnRecents.setEnabled(ready);
         btnTapCoord.setEnabled(ready);
-        if (btnVdToggle != null) {
-            btnVdToggle.setEnabled(ready && !vdBusy);
-        }
+        updateVdButtons();
         updateOverlayButton();
     }
 
@@ -284,24 +358,124 @@ public class AutomationFragment extends Fragment {
         if (getView() == null || tvVdStatus == null || btnVdToggle == null) {
             return;
         }
+        boolean parsed = false;
         boolean active = false;
-        String text = "未开启 · 开启后自动化在离屏虚拟屏里运行，不占用主屏";
-        if (statusJson != null && statusJson.contains("\"active\":true")) {
-            active = true;
+        int displayId = 0;
+        int width = 0;
+        int height = 0;
+        if (statusJson != null) {
             try {
-                org.json.JSONObject j = new org.json.JSONObject(statusJson);
-                text = "运行中 · displayId=" + j.optInt("displayId")
-                        + " · " + j.optInt("width") + "×" + j.optInt("height")
-                        + " · 不占用主屏，MCP 传 display=\"virtual\" 操控";
+                JSONObject j = new JSONObject(statusJson);
+                parsed = true;
+                active = j.optBoolean("active", false);
+                if (active) {
+                    displayId = j.optInt("displayId", 0);
+                    width = j.optInt("width", 0);
+                    height = j.optInt("height", 0);
+                }
             } catch (Throwable ignored) {
-                text = "运行中";
             }
-        } else if (statusJson == null) {
-            text = "状态未知（Shizuku / UserService 未就绪）";
+        }
+        String text;
+        if (!parsed) {
+            text = "状态未知（Shizuku 未就绪或虚拟屏宿主未连接）";
+        } else if (active) {
+            text = "运行中 · displayId=" + displayId + " · " + width + "×" + height
+                    + " · 预览与操控已切到虚拟屏，主屏不受影响";
+        } else {
+            text = "未开启 · 开启后可把应用放到虚拟屏里运行，不占用主屏";
         }
         tvVdStatus.setText(text);
         btnVdToggle.setText(active ? "关闭" : "开启");
-        btnVdToggle.setEnabled(ShizukuState.isReady() && !vdBusy);
+
+        boolean changed = active != vdActive || (active && displayId != vdDisplayId);
+        vdActive = active;
+        vdDisplayId = active ? displayId : 0;
+        updateVdButtons();
+        applyPreviewModeUi();
+        if (changed) {
+            onVdModeChanged();
+        } else if (active && isResumed()) {
+            startVdPolling();
+        }
+    }
+
+    /** 虚拟屏/主屏状态变化或忙碌状态变化时刷新虚拟屏相关按钮 */
+    private void updateVdButtons() {
+        boolean ready = ShizukuState.isReady();
+        if (btnVdToggle != null) {
+            btnVdToggle.setEnabled(ready && !vdBusy);
+        }
+        if (btnVdOpenApp != null) {
+            btnVdOpenApp.setEnabled(ready && vdActive && vdDisplayId > 0 && !vdBusy);
+        }
+    }
+
+    /** 预览/操控切到虚拟屏后更新界面提示文案（空态、手势说明） */
+    private void applyPreviewModeUi() {
+        if (getView() == null) {
+            return;
+        }
+        if (vdActive) {
+            if (tvGestureHint != null) {
+                tvGestureHint.setText("当前预览：虚拟屏（displayId=" + vdDisplayId
+                        + "）· 点按 / 拖动只作用于虚拟屏，主屏不受影响");
+            }
+            if (tvEmptyTitle != null) {
+                tvEmptyTitle.setText("虚拟屏暂无画面");
+            }
+            if (tvEmptyHint != null) {
+                tvEmptyHint.setText("点下方「在虚拟屏打开应用」选择 App\n虚拟屏画面会自动刷新到这里");
+            }
+        } else {
+            if (tvGestureHint != null) {
+                tvGestureHint.setText("在画面上点按 / 拖动会作用于当前屏幕，跨应用请用悬浮球");
+            }
+            if (tvEmptyTitle != null) {
+                tvEmptyTitle.setText("尚未截屏");
+            }
+            if (tvEmptyHint != null) {
+                tvEmptyHint.setText("点击下方「截屏」获取当前画面\n在画面上点按或拖动即可操控屏幕");
+            }
+        }
+    }
+
+    private void startVdPolling() {
+        mainHandler.removeCallbacks(vdPollRunnable);
+        mainHandler.postDelayed(vdPollRunnable, 250);
+    }
+
+    private void stopVdPolling() {
+        mainHandler.removeCallbacks(vdPollRunnable);
+    }
+
+    /** 主屏 ↔ 虚拟屏切换：丢弃旧画面并立即刷新预览；虚拟屏开启期间定时轮询画面 */
+    private void onVdModeChanged() {
+        if (getView() == null || preview == null) {
+            return;
+        }
+        preview.clearBitmap();
+        emptyState.setVisibility(View.VISIBLE);
+        tvPreviewSize.setText("");
+        applyPreviewModeUi();
+        if (vdActive) {
+            startVdPolling();
+        } else {
+            stopVdPolling();
+            if (ShizukuState.isReady() && isResumed()) {
+                capture();
+            }
+        }
+    }
+
+    private void showPreview(Bitmap bitmap, boolean virtual) {
+        if (preview == null || getView() == null) {
+            return;
+        }
+        preview.showBitmap(bitmap);
+        emptyState.setVisibility(View.GONE);
+        tvPreviewSize.setText(bitmap.getWidth() + " × " + bitmap.getHeight()
+                + (virtual ? " · 虚拟屏" : ""));
     }
 
     private void onVdToggle() {
@@ -313,7 +487,7 @@ public class AutomationFragment extends Fragment {
         }
         final int[] metrics = mainScreenMetrics();
         vdBusy = true;
-        btnVdToggle.setEnabled(false);
+        updateVdButtons();
         tvVdStatus.setText("处理中…");
         Thread t = new Thread(() -> {
             String resultText;
@@ -348,6 +522,161 @@ public class AutomationFragment extends Fragment {
         t.start();
     }
 
+    // ------------------------------------------------------------ 在虚拟屏打开应用
+
+    private static final class AppEntry {
+        String label;
+        String component;
+        Drawable icon;
+    }
+
+    private void onVdOpenAppClick() {
+        if (!vdActive || vdDisplayId <= 0) {
+            toast("请先开启虚拟屏");
+            return;
+        }
+        if (!ensureReady()) {
+            return;
+        }
+        final List<AppEntry> apps = loadLauncherApps();
+        if (apps.isEmpty()) {
+            toast("没有找到可启动的应用");
+            return;
+        }
+        final float density = getResources().getDisplayMetrics().density;
+        ArrayAdapter<AppEntry> adapter = new ArrayAdapter<AppEntry>(requireContext(), 0, apps) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                LinearLayout row;
+                if (convertView instanceof LinearLayout) {
+                    row = (LinearLayout) convertView;
+                } else {
+                    row = new LinearLayout(requireContext());
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    int pad = Math.round(12 * density);
+                    row.setPadding(pad, pad, pad, pad);
+                    ImageView iv = new ImageView(requireContext());
+                    int iconSize = Math.round(36 * density);
+                    row.addView(iv, new LinearLayout.LayoutParams(iconSize, iconSize));
+                    TextView tv = new TextView(requireContext());
+                    tv.setTextColor(ContextCompat.getColor(requireContext(), R.color.onSurface));
+                    tv.setTextSize(15);
+                    tv.setSingleLine(true);
+                    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    lp.setMarginStart(Math.round(14 * density));
+                    row.addView(tv, lp);
+                }
+                AppEntry e = getItem(position);
+                ImageView iv = (ImageView) row.getChildAt(0);
+                TextView tv = (TextView) row.getChildAt(1);
+                if (e != null) {
+                    iv.setImageDrawable(e.icon);
+                    tv.setText(e.label);
+                }
+                return row;
+            }
+        };
+        new MaterialAlertDialogBuilder(requireContext())
+                .setTitle("在虚拟屏打开应用")
+                .setAdapter(adapter, (dialog, which) -> {
+                    AppEntry e = apps.get(which);
+                    launchAppInVirtualDisplay(e);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 已安装的可启动应用（按包名去重、按名称排序，排除本应用自身） */
+    private List<AppEntry> loadLauncherApps() {
+        List<AppEntry> result = new ArrayList<>();
+        try {
+            PackageManager pm = requireContext().getPackageManager();
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> ris = pm.queryIntentActivities(launcher, 0);
+            Set<String> seen = new HashSet<>();
+            String self = requireContext().getPackageName();
+            for (ResolveInfo ri : ris) {
+                if (ri.activityInfo == null) {
+                    continue;
+                }
+                String pkg = ri.activityInfo.packageName;
+                if (pkg.equals(self) || !seen.add(pkg)) {
+                    continue;
+                }
+                ActivityInfo ai = ri.activityInfo;
+                try {
+                    ResolveInfo pref = pm.resolveActivity(new Intent(launcher).setPackage(pkg), 0);
+                    if (pref != null && pref.activityInfo != null
+                            && pkg.equals(pref.activityInfo.packageName)) {
+                        ai = pref.activityInfo;
+                    }
+                } catch (Throwable ignored) {
+                }
+                AppEntry e = new AppEntry();
+                e.label = ai.loadLabel(pm).toString();
+                e.icon = ai.loadIcon(pm);
+                e.component = new ComponentName(ai.packageName, ai.name).flattenToShortString();
+                result.add(e);
+            }
+            final Collator collator = Collator.getInstance(Locale.CHINA);
+            Collections.sort(result, (a, b) -> collator.compare(a.label, b.label));
+        } catch (Throwable ignored) {
+        }
+        return result;
+    }
+
+    private void launchAppInVirtualDisplay(AppEntry app) {
+        final int display = vdDisplayId;
+        if (!vdActive || display <= 0) {
+            toast("请先开启虚拟屏");
+            return;
+        }
+        if (!ensureReady()) {
+            return;
+        }
+        final String label = app.label;
+        setLog("正在虚拟屏打开「" + label + "」…");
+        Thread t = new Thread(() -> {
+            String err = null;
+            try {
+                ShellManager.ExecResult r = shell.execSync(
+                        "am start --display " + display + " -n " + app.component + " -f 0x10200000", 15);
+                String out = r.output == null ? "" : r.output.trim();
+                if (out.contains("Error") || out.contains("Exception")) {
+                    err = out.replace('\n', ' ');
+                }
+            } catch (Throwable e) {
+                err = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            final String fe = err;
+            if (fe == null) {
+                try {
+                    Thread.sleep(1800);
+                } catch (InterruptedException ignored) {
+                }
+            }
+            mainHandler.post(() -> {
+                if (getView() == null) {
+                    return;
+                }
+                if (fe != null) {
+                    setLog("打开失败：" + fe);
+                    toast("打开失败：" + fe);
+                    return;
+                }
+                setLog("已在虚拟屏打开「" + label + "」");
+                if (vdActive) {
+                    capture();
+                }
+            });
+        }, "vd-launch");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** 主屏物理分辨率与密度（与 MCP 虚拟屏默认参数口径一致） */
     private int[] mainScreenMetrics() {
         int w = 1080, h = 2400, dpi = 440;
@@ -374,26 +703,55 @@ public class AutomationFragment extends Fragment {
         if (!ensureReady()) {
             return;
         }
+        // 虚拟屏开启时预览切到虚拟屏：截图走宿主 ImageReader，主屏仍可自由使用
+        final int display = vdActive ? vdDisplayId : 0;
         capturing = true;
         progress.setVisibility(View.VISIBLE);
         btnCapture.setEnabled(false);
 
-        shell.screenshot((bitmap, error) -> {
-            capturing = false;
-            if (getView() == null) {
-                return;
-            }
-            progress.setVisibility(View.GONE);
-            if (bitmap == null) {
-                updateStatus();
-                toast("截屏失败：" + error);
-                return;
-            }
-            preview.showBitmap(bitmap);
-            emptyState.setVisibility(View.GONE);
-            tvPreviewSize.setText(bitmap.getWidth() + " × " + bitmap.getHeight());
+        if (display > 0) {
+            Thread t = new Thread(() -> {
+                Bitmap bmp = null;
+                String err = null;
+                try {
+                    bmp = shell.vdScreenshotSync();
+                } catch (Throwable e) {
+                    err = e.getMessage() == null ? e.toString() : e.getMessage();
+                }
+                final Bitmap fb = bmp;
+                final String fe = err;
+                mainHandler.post(() -> finishCapture(fb, fe, display));
+            }, "vd-capture");
+            t.setDaemon(true);
+            t.start();
+        } else {
+            shell.screenshot((bitmap, error) -> finishCapture(bitmap, error, 0));
+        }
+    }
+
+    private void finishCapture(Bitmap bitmap, String error, int display) {
+        capturing = false;
+        if (getView() == null) {
+            return;
+        }
+        progress.setVisibility(View.GONE);
+        if (bitmap == null) {
             updateStatus();
-        });
+            if (display > 0) {
+                setLog(error != null ? "虚拟屏截屏失败：" + error
+                        : "虚拟屏暂无画面，先用「在虚拟屏打开应用」选一个 App");
+            } else {
+                toast("截屏失败：" + error);
+            }
+            return;
+        }
+        showPreview(bitmap, display > 0);
+        updateStatus();
+    }
+
+    /** 按当前预览目标屏拼 input 命令（虚拟屏带 -d displayId） */
+    private static String inputForDisplay(int display, String rest) {
+        return display > 0 ? "input -d " + display + " " + rest : "input " + rest;
     }
 
     private void injectTap(int x, int y) {
@@ -405,8 +763,14 @@ public class AutomationFragment extends Fragment {
         lastTapY = y;
         etX.setText(String.valueOf(x));
         etY.setText(String.valueOf(y));
-        setLog("点击 (" + x + ", " + y + ")");
-        Automation.tap(shell, x, y, result -> finishAction("点击", result));
+        boolean virtual = vdActive && vdDisplayId > 0;
+        setLog((virtual ? "虚拟屏点击 (" : "点击 (") + x + ", " + y + ")");
+        if (virtual) {
+            shell.exec(inputForDisplay(vdDisplayId, "tap " + x + " " + y), 10,
+                    result -> finishAction("点击", result));
+        } else {
+            Automation.tap(shell, x, y, result -> finishAction("点击", result));
+        }
     }
 
     private void injectSwipe(int x1, int y1, int x2, int y2, int durationMs) {
@@ -418,9 +782,16 @@ public class AutomationFragment extends Fragment {
         lastSwipeY1 = y1;
         lastSwipeX2 = x2;
         lastSwipeY2 = y2;
-        setLog("滑动 (" + x1 + ", " + y1 + ") → (" + x2 + ", " + y2 + ")");
-        Automation.swipe(shell, x1, y1, x2, y2, durationMs,
-                result -> finishAction("滑动", result));
+        boolean virtual = vdActive && vdDisplayId > 0;
+        setLog((virtual ? "虚拟屏滑动 (" : "滑动 (") + x1 + ", " + y1 + ") → (" + x2 + ", " + y2 + ")");
+        if (virtual) {
+            int duration = Math.max(50, Math.min(durationMs, 5000));
+            shell.exec(inputForDisplay(vdDisplayId, "swipe " + x1 + " " + y1 + " "
+                    + x2 + " " + y2 + " " + duration), 12, result -> finishAction("滑动", result));
+        } else {
+            Automation.swipe(shell, x1, y1, x2, y2, durationMs,
+                    result -> finishAction("滑动", result));
+        }
     }
 
     private void injectKey(int keyCode, String label) {
@@ -428,8 +799,14 @@ public class AutomationFragment extends Fragment {
             return;
         }
         hideKeyboard();
-        setLog(label);
-        Automation.key(shell, keyCode, result -> finishAction(label, result));
+        boolean virtual = vdActive && vdDisplayId > 0;
+        setLog(virtual ? label + "（虚拟屏）" : label);
+        if (virtual) {
+            shell.exec(inputForDisplay(vdDisplayId, "keyevent " + keyCode), 10,
+                    result -> finishAction(label, result));
+        } else {
+            Automation.key(shell, keyCode, result -> finishAction(label, result));
+        }
     }
 
     private void finishAction(String action, ShellManager.ExecResult result) {
