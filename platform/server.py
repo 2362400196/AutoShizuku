@@ -1052,24 +1052,69 @@ FLOW_NODE_CATALOG = """可添加的节点类型与参数（坐标一律 0~1 归�
 - stop 终止流程：无参数
 - flow 调用子流程：flowNames(子流程名字符串数组，运行时随机调用其一)"""
 
-FLOW_AI_SYSTEM = """你是安卓自动化流程画布的编排助手。用户用自然语言指挥你修改画布，你只输出一个 JSON 对象，不要输出任何其他文字或代码围栏。
-JSON 格式：
+FLOW_AI_SYSTEM = """你是安卓自动化流程画布的编排助手。用户用自然语言指挥你修改画布。
+回答分两部分，不要使用 emoji 表情、不要使用 Markdown 标题：
+1) 先用简洁自然的中文回复用户（1~3 句）：说明你做了什么、哪些参数需要用户自己补（如截屏取点）；
+2) 然后另起一行输出一个 ```json 代码块，里面只放操作序列 JSON：
+```json
 {"ops":[
   {"op":"add","tempId":"a1","type":"tap","name":"节点名","params":{"x":0.5,"y":0.5}},
   {"op":"connect","from":"start","to":"a1","handle":"out"},
   {"op":"set","id":"n3","params":{"ms":3000}},
   {"op":"delete","id":"n5"}
-],"note":"一句话说明你做了什么，以及哪些参数需要用户自己补（如截屏取点）"}
+],"note":"一句话说明你做了什么，以及哪些参数需要用户自己补"}
+```
+示例回答：
+已帮你加好「点击 → 等待 3 秒 → 向上滑动」三个节点并依次连好，点击坐标先用了默认值，记得点开「点击」节点截屏取点。
+```json
+{"ops":[{"op":"add","tempId":"a1","type":"tap","name":"点击","params":{"x":0.5,"y":0.5}},{"op":"add","tempId":"a2","type":"delay","params":{"ms":3000}},{"op":"add","tempId":"a3","type":"swipe","params":{"x":0.5,"y":0.7,"endX":0.5,"endY":0.3,"duration":400}},{"op":"connect","from":"start","to":"a1"},{"op":"connect","from":"a1","to":"a2"},{"op":"connect","from":"a2","to":"a3"}],"note":"已添加 3 个节点并连线，点击/滑动坐标待取点"}
+```
 
 规则：
 1. add 用 tempId=a1/a2/a3… 引用；params 只填有意义的字段；start 节点已存在不要重复添加。
-2. 用户没给坐标时用合理默认值（点击 0.5,0.5；滑动 0.5,0.7 → 0.5,0.3），并在 note 里提醒用户到节点里截屏取点。
+2. 用户没给坐标时用合理默认值（点击 0.5,0.5；滑动 0.5,0.7 → 0.5,0.3），并在回复里提醒用户到节点里截屏取点。
 3. 按用户说的步骤顺序用 connect 串成一条链；第一个新节点从 start 连出（用户指定从某节点开始则从那连）。
 4. 双出口节点的 handle：判断类（text/ai/ai_region/ai_number/if_var）是 yes/no；find_tap 是 found/missed；wait_image 是 found/timeout；loop 是 loop(循环体出口)/done(完成后出口)。用户说"不满足就重来"之类时用否出口连回相应节点。
 5. loop 循环体末尾要用 connect 把最后一个体内节点连回 loop 节点的 loop 出口。
 6. 用户提到已有节点时用画布里给出的节点 id 操作（set 改参数、delete 删除）。
 
 """ + FLOW_NODE_CATALOG
+
+def _flow_graph_summary(graph) -> str:
+    """画布现状摘要（紧凑，省 token）。"""
+    nodes = graph.get("nodes") or []
+    edges = graph.get("edges") or []
+    lines = []
+    for n in nodes:
+        brief = str(n.get("brief") or "").strip()
+        lines.append(f"id={n.get('id')} 类型={n.get('type')}" + (f" 名称={n.get('name')}" if n.get("name") else "")
+                     + (f" 参数摘要={brief}" if brief else ""))
+    conn_lines = [f"{e.get('source')}->{e.get('target')}" for e in edges]
+    return "（空画布，只有 start 或什么都没有）" if not nodes else "\n".join(lines) + \
+        ("\n连线：" + " ".join(conn_lines) if conn_lines else "\n（暂无连线）")
+
+def _ai_flow_visible(full: str) -> str:
+    """从流式输出里切出面向用户的自然语言部分（隐藏末尾的 ```json 机器指令块）。"""
+    idx = full.find("```")
+    s = full[:idx] if idx >= 0 else full
+    if idx < 0:
+        if s.lstrip().startswith("{"):
+            return ""              # 模型直接吐裸 JSON：聊天区不展示
+        m = _re.search(r"\n\s*\{\s*\"(?:ops|note)\"", s)
+        if m:
+            s = s[:m.start()]
+    return s.rstrip().rstrip("`").rstrip()
+
+def _ai_flow_filter_ops(ops) -> list:
+    """基本校验：只放行已知类型与已知 op。"""
+    valid = []
+    for op in ops or []:
+        if not isinstance(op, dict) or op.get("op") not in ("add", "connect", "set", "delete"):
+            continue
+        if op.get("op") == "add" and op.get("type") not in ALLOWED_NODE_TYPES:
+            continue
+        valid.append(op)
+    return valid
 
 def _extract_json(text: str):
     """从模型回答中提取 JSON 对象（容忍代码围栏与前后杂讯）。"""
@@ -1091,17 +1136,7 @@ async def api_ai_flow_edit(request: web.Request):
     graph = body.get("graph") or {}
     if not instruction:
         return json_err("请输入指令")
-    nodes = graph.get("nodes") or []
-    edges = graph.get("edges") or []
-    # 画布现状摘要（紧凑，省 token）
-    lines = []
-    for n in nodes:
-        brief = str(n.get("brief") or "").strip()
-        lines.append(f"id={n.get('id')} 类型={n.get('type')}" + (f" 名称={n.get('name')}" if n.get("name") else "")
-                     + (f" 参数摘要={brief}" if brief else ""))
-    conn_lines = [f"{e.get('source')}->{e.get('target')}" for e in edges]
-    canvas = "（空画布，只有 start 或什么都没有）" if not nodes else "\n".join(lines) + \
-             ("\n连线：" + " ".join(conn_lines) if conn_lines else "\n（暂无连线）")
+    canvas = _flow_graph_summary(graph)
     cfg = _llm_config(user["id"])
     ok, answer = await llm_text_call(request.app["client"], [
         {"role": "system", "content": FLOW_AI_SYSTEM},
@@ -1115,15 +1150,117 @@ async def api_ai_flow_edit(request: web.Request):
         assert isinstance(ops, list)
     except Exception:
         return json_err(f"大模型输出无法解析为操作序列：{answer[:300]}")
-    # 基本校验：只放行已知类型与已知 op
-    valid_ops = []
-    for op in ops:
-        if not isinstance(op, dict) or op.get("op") not in ("add", "connect", "set", "delete"):
-            continue
-        if op.get("op") == "add" and op.get("type") not in ALLOWED_NODE_TYPES:
-            continue
-        valid_ops.append(op)
-    return json_ok({"ops": valid_ops, "note": str(data.get("note") or "")[:200]})
+    return json_ok({"ops": _ai_flow_filter_ops(ops), "note": str(data.get("note") or "")[:200]})
+
+
+async def api_ai_flow_edit_stream(request: web.Request):
+    """AI 画布编排（SSE 流式）：边生成边把中文说明打字机式推给前端，结束时给出操作序列。
+    事件格式（每行 data: {json}\\n\\n）：
+      {"delta":"文本"} 表示新增的说明文字；{"done":true,"ops":[...],"note":"..","reply":".."} 结束；
+      {"error":"..."} 出错。"""
+    user = require_user(request)
+    body = await request.json()
+    instruction = str(body.get("prompt") or "").strip()
+    graph = body.get("graph") or {}
+    if not instruction:
+        return json_err("请输入指令")
+    cfg = _llm_config(user["id"])
+    if not cfg.get("apiKey"):
+        return json_err("未配置大模型密钥：请到平台「设置」页填写 API Key")
+    canvas = _flow_graph_summary(graph)
+    resp = web.StreamResponse(status=200, headers={
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+    })
+    await resp.prepare(request)
+
+    async def send(obj):
+        await resp.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8"))
+
+    full = ""
+    sent_len = 0
+    try:
+        upstream_body = {
+            "model": cfg["model"],
+            "messages": [
+                {"role": "system", "content": FLOW_AI_SYSTEM},
+                {"role": "user", "content": f"【画布现状】\n{canvas}\n\n【用户指令】\n{instruction}"},
+            ],
+            "stream": True,
+        }
+        async with request.app["client"].post(
+                f"{cfg['baseUrl']}/chat/completions", json=upstream_body,
+                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
+                timeout=ClientTimeout(total=180, sock_connect=15, sock_read=120)) as up:
+            if up.status != 200:
+                raw = await up.text()
+                await send({"error": f"大模型返回 {up.status}：{raw[:200]}"})
+                await resp.write_eof()
+                return resp
+            ctype = (up.headers.get("Content-Type") or "").lower()
+            if "event-stream" not in ctype:
+                # 上游不支持流式：整包取回后一次下发，前端仍逐字打字机显示
+                data = await up.json(content_type=None)
+                try:
+                    full = str(data["choices"][0]["message"]["content"] or "")
+                except Exception:
+                    full = ""
+                vis = _ai_flow_visible(full)
+                if vis:
+                    await send({"delta": vis})
+                    sent_len = len(vis)
+            else:
+                async for raw_line in up.content:
+                    line = raw_line.decode("utf-8", "ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if not chunk:
+                        continue
+                    if chunk == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(chunk)
+                    except Exception:
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content") or ""
+                    if not delta:
+                        continue
+                    full += delta
+                    vis = _ai_flow_visible(full)
+                    if len(vis) > sent_len:
+                        await send({"delta": vis[sent_len:]})
+                        sent_len = len(vis)
+        reply = _ai_flow_visible(full)
+        try:
+            data = _extract_json(full)
+            raw_ops = data.get("ops")
+            assert isinstance(raw_ops, list)
+        except Exception:
+            await send({"error": "大模型输出无法解析为操作序列：" + (full[:300] or "（空回答）"),
+                        "partial": bool(reply)})
+            await resp.write_eof()
+            return resp
+        note = str(data.get("note") or "")[:200]
+        if not reply:
+            reply = note
+        await send({"done": True, "ops": _ai_flow_filter_ops(raw_ops), "note": note, "reply": reply})
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        try:
+            await send({"error": f"请求失败：{e}"})
+        except Exception:
+            pass
+    try:
+        await resp.write_eof()
+    except Exception:
+        pass
+    return resp
 
 async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None,
                          _depth: int = 0) -> tuple:
@@ -2262,6 +2399,7 @@ def build_app() -> web.Application:
     app.router.add_post("/api/settings/llm/test", api_settings_llm_test)
     app.router.add_post("/api/ai-region/test", api_ai_region_test)
     app.router.add_post("/api/ai/flow-edit", api_ai_flow_edit)
+    app.router.add_post("/api/ai/flow-edit/stream", api_ai_flow_edit_stream)
     app.router.add_get("/api/logs", api_logs)
     # 模板图库 / 执行记录 / 截图存档
     app.router.add_get("/api/templates", api_templates)

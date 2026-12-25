@@ -631,9 +631,7 @@ function renderToolbar() {
     <button class="btn tiny" id="fl-save-tool">存为工具</button>
     <button class="btn tiny" id="fl-tools">工具库</button>
     <span class="pts-sep"></span>
-    <input type="text" id="fl-ai-input" class="fl-ai-input" autocomplete="off"
-           placeholder="AI 编排：如“加一个点击，等3秒，再向上滑动”" maxlength="300">
-    <button class="btn tiny ai" id="fl-ai-go" title="AI 根据你的指令自动添加节点并连线">🤖 AI 添加</button>
+    <button class="btn tiny ai" id="fl-ai-open" title="AI 编排助手：用对话描述步骤，自动添加节点并连线">AI 编排</button>
     <span class="pts-sep"></span>
     <span class="fl-tb-label">整图循环</span>
     <input type="number" id="fl-loops" min="1" max="999" value="${FL.loops}" style="width:56px"> 次
@@ -652,8 +650,7 @@ function renderToolbar() {
   $("#fl-save-tool").onclick = saveSelectionAsTool;
   $("#fl-tools").onclick = openToolLibrary;
   $("#fl-run").onclick = () => runFlowById(FL.curId);
-  $("#fl-ai-go").onclick = aiFlowEdit;
-  $("#fl-ai-input").addEventListener("keydown", e => { if (e.key === "Enter") aiFlowEdit(); });
+  $("#fl-ai-open").onclick = openAiChat;
   if (FL.runDevRow) $("#fl-run-dev").value = FL.runDevRow;
   $("#fl-run-dev").onchange = () => { FL.runDevRow = +$("#fl-run-dev").value || null; };
 }
@@ -1014,28 +1011,269 @@ function addNode(type) {
   markDirty(); redrawEdges();
 }
 
-// ---- AI 编排助手 ----
-async function aiFlowEdit() {
-  const inp = $("#fl-ai-input");
-  const text = (inp && inp.value || "").trim();
-  if (!text) { toast("先输入要让 AI 做什么，如“加一个点击，等3秒，再向上滑动”", true); return; }
-  const btn = $("#fl-ai-go");
-  btn.disabled = true; btn.textContent = "思考中…";
+// ---- AI 编排助手：ChatGPT 风格对话框 + 流式打字机输出 ----
+const AI_CHAT = { history: [], busy: false, ctrl: null, els: null };
+
+function openAiChat() {
+  if (!FL.curId) { toast("先选择或新建一个流程", true); return; }
+  const host = document.getElementById("view") || document.body;
+  const existed = host.querySelector("#ai-chat-mask");
+  if (existed) { const i = $("#ai-chat-input", existed); if (i) i.focus(); return; }
+  const mask = document.createElement("div");
+  mask.id = "ai-chat-mask";
+  mask.className = "ai-chat-mask";
+  mask.innerHTML = `
+    <div class="ai-chat" role="dialog" aria-label="AI 编排助手">
+      <div class="ai-chat-head">
+        <div class="ai-chat-brand">
+          <span class="ai-chat-avatar">AI</span>
+          <div class="ai-chat-title">
+            <b>AI 编排助手</b>
+            <span>描述你想做的步骤，自动添加节点并连线</span>
+          </div>
+        </div>
+        <button class="ai-chat-x" id="ai-chat-close" title="关闭">×</button>
+      </div>
+      <div class="ai-chat-msgs" id="ai-chat-msgs"></div>
+      <div class="ai-chat-compose">
+        <div class="ai-chat-box">
+          <textarea id="ai-chat-input" rows="1" placeholder="描述你想要的步骤，例如：加一个点击，等 3 秒，再向上滑动"></textarea>
+          <button class="ai-chat-send" id="ai-chat-send">发送</button>
+        </div>
+        <div class="ai-chat-hint">Enter 发送 · Shift+Enter 换行 · 结果会直接应用到当前画布，完成后记得点「保存」</div>
+      </div>
+    </div>`;
+  host.appendChild(mask);
+
+  const box = $("#ai-chat-msgs", mask);
+  const input = $("#ai-chat-input", mask);
+  const sendBtn = $("#ai-chat-send", mask);
+  AI_CHAT.els = { mask, box, input, sendBtn };
+
+  mask.onclick = e => { if (e.target === mask) closeAiChat(); };
+  $("#ai-chat-close", mask).onclick = closeAiChat;
+  sendBtn.onclick = () => { AI_CHAT.busy ? aiChatAbort() : aiChatSend(); };
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (!AI_CHAT.busy) aiChatSend();
+    }
+    if (e.key === "Escape") closeAiChat();
+  });
+  input.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(120, input.scrollHeight) + "px";
+  });
+
+  if (!AI_CHAT.history.length) {
+    box.innerHTML = `
+      <div class="ai-chat-empty">
+        <span class="ai-chat-avatar">AI</span>
+        <h4>想让画布做什么？直接说就行</h4>
+        <p>我会把自然语言变成节点和连线，边生成边显示，完成后直接应用到当前画布。</p>
+        <div class="ai-chat-sugs">
+          <button class="ai-chat-sug" data-sug="加一个点击，等 3 秒，再向上滑动">加一个点击，等 3 秒，再向上滑动</button>
+          <button class="ai-chat-sug" data-sug="删除画布里最后一个节点">删除画布里最后一个节点</button>
+          <button class="ai-chat-sug" data-sug="点击之后加一个等待文字，找不到重试 10 次">点击之后加一个等待文字，找不到重试 10 次</button>
+        </div>
+      </div>`;
+    $$(".ai-chat-sug", box).forEach(b => b.onclick = () => {
+      input.value = b.dataset.sug;
+      input.focus();
+      input.dispatchEvent(new Event("input"));
+    });
+  } else {
+    box.innerHTML = "";
+    AI_CHAT.history.forEach(m => aiChatRenderMsg(m));
+    aiChatScroll();
+  }
+  setTimeout(() => input.focus(), 30);
+}
+
+function closeAiChat() {
+  if (AI_CHAT.busy) aiChatAbort();
+  const m = document.getElementById("ai-chat-mask");
+  if (m) m.remove();
+  AI_CHAT.els = null;
+}
+
+function aiChatScroll() {
+  const box = AI_CHAT.els && AI_CHAT.els.box;
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+function aiChatRenderMsg(msg) {
+  const box = AI_CHAT.els && AI_CHAT.els.box;
+  if (!box) return null;
+  const empty = box.querySelector(".ai-chat-empty");
+  if (empty) empty.remove();
+  const row = document.createElement("div");
+  row.className = "ai-msg " + msg.role + (msg.error ? " err" : "") + (msg.thinking ? " thinking" : "") + (msg.streaming ? " streaming" : "");
+  if (msg.role === "user") {
+    row.innerHTML = `<div class="ai-bubble"></div>`;
+    row.querySelector(".ai-bubble").textContent = msg.text;
+  } else {
+    row.innerHTML = `
+      <span class="ai-msg-avatar">AI</span>
+      <div class="ai-msg-main">
+        <div class="ai-msg-think"><i></i><i></i><i></i></div>
+        <div class="ai-msg-text"></div>
+        <div class="ai-msg-meta"></div>
+      </div>`;
+    row.querySelector(".ai-msg-text").textContent = msg.text || "";
+    row.querySelector(".ai-msg-meta").textContent = msg.meta || "";
+  }
+  box.appendChild(row);
+  msg._row = row;
+  return row;
+}
+
+function aiChatSyncMsg(msg) {
+  const row = msg._row;
+  if (!row) return;
+  const txt = row.querySelector(".ai-msg-text");
+  const meta = row.querySelector(".ai-msg-meta");
+  if (txt) txt.textContent = msg.text || "";
+  if (meta) meta.textContent = msg.meta || "";
+  row.classList.toggle("thinking", !!msg.thinking);
+  row.classList.toggle("streaming", !!msg.streaming);
+  row.classList.toggle("err", !!msg.error);
+  aiChatScroll();
+}
+
+function aiChatAbort() {
+  if (AI_CHAT.ctrl) { try { AI_CHAT.ctrl.abort(); } catch (e) { /* ignore */ } }
+}
+
+async function aiChatSend() {
+  if (AI_CHAT.busy || !AI_CHAT.els) return;
+  const { input, sendBtn } = AI_CHAT.els;
+  const text = (input.value || "").trim();
+  if (!text) { input.focus(); return; }
+  if (!FL.curId) { toast("先选择或新建一个流程", true); return; }
+  input.value = "";
+  input.style.height = "auto";
+
+  const userMsg = { role: "user", text };
+  AI_CHAT.history.push(userMsg);
+  aiChatRenderMsg(userMsg);
+
+  const aiMsg = { role: "assistant", text: "", thinking: true, streaming: false };
+  AI_CHAT.history.push(aiMsg);
+  aiChatRenderMsg(aiMsg);
+
+  AI_CHAT.busy = true;
+  AI_CHAT.ctrl = new AbortController();
+  sendBtn.textContent = "停止";
+  sendBtn.classList.add("stop");
+  aiChatScroll();
+
+  let target = "";
+  let shown = 0;
+  let finished = false;
+  let outcome = null;
+  let aborted = false;
+  const pump = setInterval(() => {
+    if (shown < target.length) {
+      const step = Math.max(1, Math.ceil((target.length - shown) / 6));
+      shown = Math.min(target.length, shown + step);
+      aiMsg.text = target.slice(0, shown);
+      aiMsg.thinking = false;
+      aiMsg.streaming = true;
+      aiChatSyncMsg(aiMsg);
+    }
+    if (finished && shown >= target.length) {
+      clearInterval(pump);
+      aiMsg.streaming = false;
+      aiMsg.thinking = false;
+      aiChatFinish(aiMsg, outcome, aborted);
+    }
+  }, 22);
+
+  const graph = {
+    nodes: FL.nodes.map(n => ({ id: n.id, type: n.nodeType, name: n.name || "", brief: nodeSummary(n) })),
+    edges: FL.edges.map(e => ({ source: e.source, target: e.target })),
+  };
   try {
-    const graph = {
-      nodes: FL.nodes.map(n => ({ id: n.id, type: n.nodeType, name: n.name || "", brief: nodeSummary(n) })),
-      edges: FL.edges.map(e => ({ source: e.source, target: e.target })),
-    };
-    const r = await api("/api/ai/flow-edit", { method: "POST", body: { prompt: text, graph }, timeout: 180000 });
-    const ops = r.ops || [];
-    if (!ops.length) { toast("AI 没有生成可执行的操作，请换种说法试试", true); return; }
-    const applied = applyAiOps(ops);
-    FL.sel = new Set(applied.newIds); updateSelection();
-    renderCanvas(); redrawEdges(); markDirty();
-    toast(`AI 已完成：${r.note || "操作已应用"}（新增 ${applied.added} 个节点）`);
-    if (inp) inp.value = "";
-  } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; btn.textContent = "🤖 AI 添加"; }
+    const resp = await fetch("/api/ai/flow-edit/stream", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: text, graph }),
+      signal: AI_CHAT.ctrl.signal,
+    });
+    if (!resp.ok || !resp.body) {
+      let err = "";
+      try { err = (await resp.json()).error || ""; } catch (e) { /* ignore */ }
+      throw new Error(err || `请求失败 (${resp.status})`);
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let ev; try { ev = JSON.parse(payload); } catch (e) { continue; }
+          if (ev.delta) target += ev.delta;
+          else if (ev.done) { if (ev.reply && !target) target = ev.reply; outcome = { done: ev }; }
+          else if (ev.error) outcome = { error: ev.error };
+        }
+      }
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") aborted = true;
+    else outcome = { error: (e && e.message) || String(e) };
+  } finally {
+    finished = true;
+    AI_CHAT.busy = false;
+    AI_CHAT.ctrl = null;
+    if (AI_CHAT.els && AI_CHAT.els.sendBtn === sendBtn) {
+      sendBtn.textContent = "发送";
+      sendBtn.classList.remove("stop");
+    }
+  }
+}
+
+function aiChatFinish(msg, outcome, aborted) {
+  if (aborted) {
+    msg.meta = "已停止生成";
+  } else if (outcome && outcome.done) {
+    const ops = outcome.done.ops || [];
+    if (ops.length) {
+      try {
+        const applied = applyAiOps(ops);
+        FL.sel = new Set(applied.newIds); updateSelection();
+        renderCanvas(); redrawEdges(); markDirty();
+        const bits = [];
+        if (applied.added) bits.push(`新增 ${applied.added} 个节点`);
+        const rest = ops.length - ops.filter(o => o.op === "add").length;
+        if (rest > 0) bits.push(`连线/修改 ${rest} 处`);
+        msg.meta = `已应用到画布：${bits.join("，") || "操作已完成"}（记得点「保存」）`;
+      } catch (e) {
+        msg.error = true;
+        msg.meta = `应用失败：${(e && e.message) || e}`;
+      }
+    } else {
+      msg.meta = "没有可应用到画布的操作" + (outcome.done.note ? `：${outcome.done.note}` : "");
+    }
+    if (!msg.text && outcome.done.reply) msg.text = outcome.done.reply;
+  } else if (outcome && outcome.error) {
+    if (!msg.text) { msg.text = outcome.error; msg.error = true; }
+    else msg.meta = outcome.error;
+  } else if (!msg.text) {
+    msg.text = "（没有返回内容）";
+  }
+  aiChatSyncMsg(msg);
+  if (!AI_CHAT.busy && AI_CHAT.els) AI_CHAT.els.input.focus();
 }
 
 /** 应用 AI 返回的操作序列：add/connect/set/delete。返回 {added, newIds} */
