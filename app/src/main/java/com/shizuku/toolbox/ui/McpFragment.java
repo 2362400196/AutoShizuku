@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -54,6 +55,10 @@ public class McpFragment extends Fragment {
     private TextView tvA11y;
     private MaterialButton btnA11y;
     private TextView tvRelayStatus;
+    private View rowRelayKeepalive;
+    private View dotRelayKeepalive;
+    private TextView tvRelayKeepalive;
+    private MaterialButton btnRelayKeepalive;
     private EditText etRelayUrl;
     private EditText etRelayToken;
     private EditText etRelayDeviceId;
@@ -66,6 +71,16 @@ public class McpFragment extends Fragment {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ShizukuState.Listener shizukuListener = this::updateUi;
+    /** 页面可见时每 2 秒刷新一次中继连接状态与息屏保活状态 */
+    private final Runnable relayTick = new Runnable() {
+        @Override
+        public void run() {
+            if (getView() != null && isAdded()) {
+                updateRelayUi();
+                mainHandler.postDelayed(this, 2000);
+            }
+        }
+    };
 
     @Nullable
     @Override
@@ -94,6 +109,10 @@ public class McpFragment extends Fragment {
         tvA11y = view.findViewById(R.id.tv_a11y_status);
         btnA11y = view.findViewById(R.id.btn_a11y_open);
         tvRelayStatus = view.findViewById(R.id.tv_relay_status);
+        rowRelayKeepalive = view.findViewById(R.id.row_relay_keepalive);
+        dotRelayKeepalive = view.findViewById(R.id.dot_relay_keepalive);
+        tvRelayKeepalive = view.findViewById(R.id.tv_relay_keepalive);
+        btnRelayKeepalive = view.findViewById(R.id.btn_relay_keepalive);
         etRelayUrl = view.findViewById(R.id.et_relay_url);
         etRelayToken = view.findViewById(R.id.et_relay_token);
         etRelayDeviceId = view.findViewById(R.id.et_relay_device_id);
@@ -102,6 +121,7 @@ public class McpFragment extends Fragment {
 
         btnA11y.setOnClickListener(v -> openAccessibilitySettings());
         btnRelaySave.setOnClickListener(v -> onRelaySaveClick());
+        btnRelayKeepalive.setOnClickListener(v -> requestIgnoreBatteryOptimization());
         switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(requireContext()));
         switchDefaultVirtual.setOnCheckedChangeListener((buttonView, checked) -> {
             McpConfig.setDefaultVirtualDisplay(requireContext(), checked);
@@ -146,6 +166,14 @@ public class McpFragment extends Fragment {
         updateUi();
         // 从无障碍设置返回时，连接需要一点时间，延迟刷新一次状态
         mainHandler.postDelayed(this::updateUi, 1200);
+        mainHandler.removeCallbacks(relayTick);
+        mainHandler.postDelayed(relayTick, 2000);
+    }
+
+    @Override
+    public void onPause() {
+        mainHandler.removeCallbacks(relayTick);
+        super.onPause();
     }
 
     @Override
@@ -168,7 +196,8 @@ public class McpFragment extends Fragment {
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
         }
-        if (!Settings.canDrawOverlays(ctx)) {
+        boolean overlayOk = Settings.canDrawOverlays(ctx);
+        if (!overlayOk) {
             toast("建议授予「显示在其他应用上层」权限以保持后台响应，正在打开授权页…");
             try {
                 Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -179,9 +208,16 @@ public class McpFragment extends Fragment {
             }
         }
         McpServerService.start(ctx);
-        toast(ShizukuState.isReady()
-                ? "正在启动 MCP 服务…"
-                : "正在启动 MCP 服务，但尚未授权 Shizuku，工具调用会失败");
+        if (overlayOk && isRelayOn(ctx) && !isPowerUnrestricted(ctx)) {
+            toast(isMiui()
+                    ? "中继已启用：请把省电策略设为「无限制」，否则熄屏约 1 分钟后中继会断开"
+                    : "中继已启用：请允许忽略电池优化，否则熄屏约 1 分钟后中继会断开");
+            requestIgnoreBatteryOptimization();
+        } else {
+            toast(ShizukuState.isReady()
+                    ? "正在启动 MCP 服务…"
+                    : "正在启动 MCP 服务，但尚未授权 Shizuku，工具调用会失败");
+        }
         mainHandler.postDelayed(this::updateUi, 700);
     }
 
@@ -302,7 +338,8 @@ public class McpFragment extends Fragment {
             etRelayDeviceId.setText(McpConfig.getDeviceId(ctx));
         }
         String detail = McpServerService.getRelayDetail();
-        if (McpServerService.isRunning() && McpConfig.isRelayEnabled(ctx)) {
+        if (McpServerService.isRunning() && McpConfig.isRelayEnabled(ctx)
+                && !McpConfig.getRelayUrl(ctx).trim().isEmpty()) {
             boolean connected = McpServerService.isRelayConnected();
             tvRelayStatus.setText("状态：" + (connected ? "已连接 ✓" : detail));
             tvRelayStatus.setTextColor(ContextCompat.getColor(ctx,
@@ -310,6 +347,110 @@ public class McpFragment extends Fragment {
         } else {
             tvRelayStatus.setText("状态：未启用（先启动 MCP 服务再开启中继）");
             tvRelayStatus.setTextColor(ContextCompat.getColor(ctx, R.color.onSurfaceVariant));
+        }
+        updateRelayKeepAlive(ctx, isRelayOn(ctx));
+    }
+
+    private static boolean isRelayOn(Context ctx) {
+        return McpConfig.isRelayEnabled(ctx) && !McpConfig.getRelayUrl(ctx).trim().isEmpty();
+    }
+
+    private static boolean isIgnoringBattery(Context ctx) {
+        PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+    }
+
+    private static boolean isMiui() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object v = sp.getMethod("get", String.class).invoke(null, "ro.miui.ui.version.name");
+            if (v != null && !String.valueOf(v).isEmpty()) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        String m = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase();
+        return m.contains("xiaomi") || m.contains("redmi");
+    }
+
+    /**
+     * 是否已不受省电限制：普通 Android 看「忽略电池优化」；
+     * HyperOS / MIUI 的「省电策略：无限制」不会同步到 AOSP 白名单，
+     * 额外读取系统设置 MILLET_NO_RESTRICT_APP（若存在）确认。
+     */
+    private static boolean isPowerUnrestricted(Context ctx) {
+        if (isIgnoringBattery(ctx)) {
+            return true;
+        }
+        if (isMiui()) {
+            try {
+                String list = Settings.System.getString(ctx.getContentResolver(),
+                        "MILLET_NO_RESTRICT_APP");
+                if (list != null) {
+                    for (String s : list.split(",")) {
+                        if (s.trim().equals(ctx.getPackageName())) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** 息屏保活提示：中继在线依赖「省电策略无限制」+ 中继唤醒锁，否则熄屏约 1 分钟后会被系统断开 */
+    private void updateRelayKeepAlive(Context ctx, boolean relayOn) {
+        if (rowRelayKeepalive == null || tvRelayKeepalive == null) {
+            return;
+        }
+        if (!relayOn) {
+            rowRelayKeepalive.setVisibility(View.GONE);
+            return;
+        }
+        rowRelayKeepalive.setVisibility(View.VISIBLE);
+        boolean unrestricted = isPowerUnrestricted(ctx);
+        boolean wake = McpServerService.isRelayWakeLockHeld();
+        if (unrestricted) {
+            tvRelayKeepalive.setText(wake
+                    ? "息屏保活：省电策略已无限制 ✓，熄屏时中继保持在线"
+                    : "息屏保活：省电策略已无限制 ✓（MCP 服务启动后生效）");
+            Ui.setDot(dotRelayKeepalive, ContextCompat.getColor(ctx, R.color.success));
+            btnRelayKeepalive.setVisibility(View.GONE);
+        } else {
+            tvRelayKeepalive.setText(isMiui()
+                    ? "息屏保活：请把本应用「省电策略」设为「无限制」，否则熄屏约 1 分钟后中继会断开"
+                    : "息屏保活：未忽略电池优化，熄屏约 1 分钟后中继会断开（HyperOS 还需允许自启动）");
+            Ui.setDot(dotRelayKeepalive, ContextCompat.getColor(ctx, R.color.warning));
+            btnRelayKeepalive.setVisibility(View.VISIBLE);
+            btnRelayKeepalive.setEnabled(true);
+            btnRelayKeepalive.setText("去设置");
+        }
+    }
+
+    private void requestIgnoreBatteryOptimization() {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + ctx.getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            toast(isMiui()
+                    ? "请在「省电策略」中选择「无限制」"
+                    : "请在弹窗中选择「允许」，让系统不再限制后台联网");
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                toast(isMiui()
+                        ? "请在「省电策略」中选择「无限制」"
+                        : "请在本应用条目上选择「不优化 / 无限制」");
+            } catch (Throwable t2) {
+                toast("请到 系统设置 → 省电与电池 手动为本应用设置无限制");
+            }
         }
     }
 
@@ -329,6 +470,9 @@ public class McpFragment extends Fragment {
         if (McpServerService.isRunning()) {
             McpServerService.start(ctx, true);   // 触发服务重启，按新配置连接中继
             toast(relayEnabled ? "已保存，正在连接中继…" : "已停用中继");
+            if (relayEnabled && !isPowerUnrestricted(ctx)) {
+                requestIgnoreBatteryOptimization();
+            }
         } else {
             toast(relayEnabled
                     ? "已保存，启动 MCP 服务后即会连接中继"

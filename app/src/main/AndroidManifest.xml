@@ -21,6 +21,9 @@
     <!-- 开机自启（拉起 MCP 服务） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- 云端中继保活：熄屏期间保持心跳与重连 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- 插件页下载 APK 后调起系统安装器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 权限检查：一键申请忽略电池优化 -->

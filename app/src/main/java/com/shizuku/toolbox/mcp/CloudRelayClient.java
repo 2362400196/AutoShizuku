@@ -1,6 +1,8 @@
 package com.shizuku.toolbox.mcp;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -12,6 +14,9 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.Iterator;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
@@ -34,12 +39,21 @@ import okhttp3.WebSocketListener;
  *
  * 因为连接是手机主动发起的出站连接，手机不需要公网 IP、不需要端口映射，
  * 换任何网络（Wi-Fi / 流量）都能自动重连。
+ *
+ * 稳定性设计（v1.19.5）：
+ *   - 每次 connect 递增 generation，旧 socket 的迟到回调一律忽略，避免新旧连接互相干扰；
+ *   - 重连统一由单线程调度器执行，同一时刻只有一个待执行的重连任务，不会叠加多条重连线程；
+ *   - 网络可用/切换时立即重连，不等退避计时；
+ *   - 看门狗每 12 秒巡检：未连接且没有在途连接/重连（如被系统冻结后恢复）时立即重连。
  */
 public class CloudRelayClient {
 
     private static final String TAG = "CloudRelayClient";
-    private static final long RECONNECT_BASE_MS = 2000;
-    private static final long RECONNECT_MAX_MS = 60_000;
+    private static final long RECONNECT_BASE_MS = 1000;
+    private static final long RECONNECT_MAX_MS = 30_000;
+    private static final long WATCHDOG_MS = 12_000;
+    /** 一次连接尝试超过该时长仍未回调，视为卡死，允许看门狗强制重连 */
+    private static final long CONNECT_STUCK_MS = 25_000;
 
     public interface StateListener {
         /** state: 0=连接中, 1=已连接, 2=断开（reconnectScheduled 时会自动重试） */
@@ -50,23 +64,69 @@ public class CloudRelayClient {
     private final OkHttpClient wsClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)      // WebSocket 长连接不读超时
-            .pingInterval(20, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
             .build();
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(190, TimeUnit.SECONDS)         // 工具调用可能耗时较长
             .writeTimeout(15, TimeUnit.SECONDS)
             .build();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "relay-scheduler");
+        t.setDaemon(true);
+        return t;
+    });
 
     private volatile WebSocket socket;
     private volatile boolean shouldRun;
     private volatile boolean connected;
+    /** 正在等待连接建立/失败回调 */
+    private volatile boolean connecting;
+    private volatile long connectStartedAt;
+    /** 连接代次：每次新建/重连递增，用于丢弃旧 socket 的迟到回调 */
+    private volatile int generation;
+
     private long reconnectAttempt;
+    @Nullable
+    private ScheduledFuture<?> pendingReconnect;
+    @Nullable
+    private ScheduledFuture<?> watchdog;
     @Nullable
     private volatile StateListener listener;
 
+    private final ConnectivityManager.NetworkCallback netCallback;
+    private boolean netCallbackRegistered;
+
     public CloudRelayClient(Context context) {
         this.appContext = context.getApplicationContext();
+        this.netCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(@NonNull Network network) {
+                synchronized (CloudRelayClient.this) {
+                    if (!shouldRun) {
+                        return;
+                    }
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (connecting && now - connectStartedAt < 8_000) {
+                        return;     // 刚发起的连接还在进行中，不重复建连
+                    }
+                    Log.i(TAG, "network available -> reconnect");
+                    reconnectNowLocked("网络可用");
+                }
+            }
+
+            @Override
+            public void onLost(@NonNull Network network) {
+                synchronized (CloudRelayClient.this) {
+                    if (!shouldRun) {
+                        return;
+                    }
+                    Log.i(TAG, "network lost");
+                    connected = false;
+                    notifyState(2, "网络已断开，等待恢复…");
+                }
+            }
+        };
     }
 
     public void setListener(@Nullable StateListener l) {
@@ -78,37 +138,141 @@ public class CloudRelayClient {
     }
 
     public synchronized void start() {
-        if (shouldRun && socket != null) {
+        if (shouldRun) {
+            if (connected || connecting || (pendingReconnect != null && !pendingReconnect.isDone())) {
+                return;
+            }
+            // 已在运行但当前没有任何在途连接：立即重连
+            reconnectAttempt = 0;
+            connectLocked();
             return;
         }
         shouldRun = true;
         reconnectAttempt = 0;
-        connect();
+        registerNetworkCallbackLocked();
+        startWatchdogLocked();
+        connectLocked();
     }
 
     public synchronized void stop() {
         shouldRun = false;
-        WebSocket s = socket;
-        socket = null;
+        cancelPendingReconnectLocked();
+        stopWatchdogLocked();
+        unregisterNetworkCallbackLocked();
+        generation++;
         connected = false;
-        if (s != null) {
-            try {
-                s.close(1000, "client stop");
-            } catch (Throwable ignored) {
-            }
-        }
+        connecting = false;
+        closeSocketLocked("client stop");
         notifyState(2, "已停止");
     }
 
-    private void connect() {
+    private void registerNetworkCallbackLocked() {
+        if (netCallbackRegistered) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                cm.registerDefaultNetworkCallback(netCallback);
+                netCallbackRegistered = true;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "register network callback failed", t);
+        }
+    }
+
+    private void unregisterNetworkCallbackLocked() {
+        if (!netCallbackRegistered) {
+            return;
+        }
+        netCallbackRegistered = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                cm.unregisterNetworkCallback(netCallback);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startWatchdogLocked() {
+        stopWatchdogLocked();
+        try {
+            watchdog = scheduler.scheduleWithFixedDelay(() -> {
+                synchronized (CloudRelayClient.this) {
+                    if (!shouldRun) {
+                        return;
+                    }
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (connected) {
+                        return;
+                    }
+                    boolean inFlight = connecting && now - connectStartedAt < CONNECT_STUCK_MS;
+                    boolean waiting = pendingReconnect != null && !pendingReconnect.isDone();
+                    if (!inFlight && !waiting) {
+                        // 连接卡死或重连任务丢失（常见于熄屏被冻结后恢复）：强制重连
+                        Log.i(TAG, "watchdog: not connected, reconnect now");
+                        reconnectNowLocked("看门狗巡检");
+                    }
+                }
+            }, WATCHDOG_MS, WATCHDOG_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "start watchdog failed", t);
+        }
+    }
+
+    private void stopWatchdogLocked() {
+        if (watchdog != null) {
+            watchdog.cancel(false);
+            watchdog = null;
+        }
+    }
+
+    private void cancelPendingReconnectLocked() {
+        if (pendingReconnect != null) {
+            pendingReconnect.cancel(false);
+            pendingReconnect = null;
+        }
+    }
+
+    private void closeSocketLocked(String reason) {
+        WebSocket s = socket;
+        socket = null;
+        if (s != null) {
+            try {
+                s.close(1000, reason);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 立即放弃当前连接并重新建连（调用方需持有锁） */
+    private void reconnectNowLocked(String reason) {
         if (!shouldRun) {
             return;
         }
+        reconnectAttempt = 0;
+        cancelPendingReconnectLocked();
+        generation++;
+        connected = false;
+        connecting = false;
+        closeSocketLocked(reason);
+        Log.i(TAG, "reconnect now (" + reason + ")");
+        connectLocked();
+    }
+
+    private void connectLocked() {
+        if (!shouldRun) {
+            return;
+        }
+        cancelPendingReconnectLocked();
         String base = McpConfig.getRelayUrl(appContext).trim();
         String token = McpConfig.getRelayToken(appContext);
         if (base.isEmpty()) {
             notifyState(2, "未配置服务器地址");
-            scheduleReconnect();
+            scheduleReconnectLocked();
             return;
         }
         String wsUrl = base.replaceFirst("^http://", "ws://")
@@ -117,65 +281,111 @@ public class CloudRelayClient {
             wsUrl = wsUrl.replaceAll("/+$", "") + "/ws";
         }
 
+        final int gen = ++generation;
+        connecting = true;
+        connectStartedAt = android.os.SystemClock.uptimeMillis();
         notifyState(0, "正在连接 " + base);
+        Log.i(TAG, "connecting to " + wsUrl + " (gen=" + gen + ")");
         Request.Builder rb = new Request.Builder().url(wsUrl)
                 .header("X-Device-Id", McpConfig.getDeviceId(appContext));
         if (!token.isEmpty()) {
             rb.header("X-Relay-Token", token);
         }
 
-        socket = wsClient.newWebSocket(rb.build(), new WebSocketListener() {
-            @Override
-            public void onOpen(@NonNull WebSocket webSocket, @NonNull Response response) {
-                reconnectAttempt = 0;
-                connected = true;
-                notifyState(1, "已连接中继服务器");
-            }
-
-            @Override
-            public void onMessage(@NonNull WebSocket webSocket, @NonNull String text) {
-                handleEnvelope(text);
-            }
-
-            @Override
-            public void onFailure(@NonNull WebSocket webSocket, @NonNull Throwable t,
-                                  @Nullable Response response) {
-                connected = false;
-                notifyState(2, "连接失败：" + brief(t));
-                scheduleReconnect();
-            }
-
-            @Override
-            public void onClosed(@NonNull WebSocket webSocket, int code,
-                                 @NonNull String reason) {
-                connected = false;
-                if (shouldRun) {
-                    notifyState(2, "连接被关闭（" + code + " " + reason + "）");
-                    scheduleReconnect();
+        try {
+            socket = wsClient.newWebSocket(rb.build(), new WebSocketListener() {
+                @Override
+                public void onOpen(@NonNull WebSocket webSocket, @NonNull Response response) {
+                    synchronized (CloudRelayClient.this) {
+                        if (gen != generation || !shouldRun) {
+                            try {
+                                webSocket.close(1000, "stale");
+                            } catch (Throwable ignored) {
+                            }
+                            return;
+                        }
+                        reconnectAttempt = 0;
+                        connecting = false;
+                        connected = true;
+                        notifyState(1, "已连接中继服务器");
+                    }
                 }
-            }
-        });
+
+                @Override
+                public void onMessage(@NonNull WebSocket webSocket, @NonNull String text) {
+                    if (gen != generation) {
+                        return;
+                    }
+                    handleEnvelope(text);
+                }
+
+                @Override
+                public void onFailure(@NonNull WebSocket webSocket, @NonNull Throwable t,
+                                      @Nullable Response response) {
+                    synchronized (CloudRelayClient.this) {
+                        if (gen != generation) {
+                            return;     // 旧连接的回调，忽略
+                        }
+                        connecting = false;
+                        connected = false;
+                        Log.w(TAG, "connection failed: " + brief(t));
+                        notifyState(2, "连接失败：" + brief(t));
+                        scheduleReconnectLocked();
+                    }
+                }
+
+                @Override
+                public void onClosed(@NonNull WebSocket webSocket, int code,
+                                     @NonNull String reason) {
+                    synchronized (CloudRelayClient.this) {
+                        if (gen != generation) {
+                            return;
+                        }
+                        connecting = false;
+                        connected = false;
+                        if (shouldRun) {
+                            Log.w(TAG, "closed by peer: " + code + " " + reason);
+                            notifyState(2, "连接被关闭（" + code + " " + reason + "）");
+                            scheduleReconnectLocked();
+                        }
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            connecting = false;
+            connected = false;
+            socket = null;
+            Log.w(TAG, "newWebSocket failed", t);
+            notifyState(2, "连接失败：" + brief(t));
+            scheduleReconnectLocked();
+        }
     }
 
-    private void scheduleReconnect() {
+    /** 安排一次重连（调用方需持有锁）；已有待执行任务时直接复用，避免叠加 */
+    private void scheduleReconnectLocked() {
         if (!shouldRun) {
             return;
         }
+        if (pendingReconnect != null && !pendingReconnect.isDone()) {
+            return;
+        }
+        socket = null;
         long delay = Math.min(RECONNECT_BASE_MS * (1L << Math.min(reconnectAttempt, 5)),
                 RECONNECT_MAX_MS);
         reconnectAttempt++;
-        socket = null;
-        new Thread(() -> {
-            try {
-                Thread.sleep(delay);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            if (shouldRun) {
-                connect();
-            }
-        }, "relay-reconnect").start();
+        Log.i(TAG, "reconnect scheduled in " + delay + "ms");
+        try {
+            pendingReconnect = scheduler.schedule(() -> {
+                synchronized (CloudRelayClient.this) {
+                    pendingReconnect = null;
+                    if (shouldRun && !connected && !connecting) {
+                        connectLocked();
+                    }
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "schedule reconnect failed", t);
+        }
     }
 
     /** 处理服务器转发来的 HTTP 请求信封：本地回环执行后推回响应。 */
@@ -346,6 +556,11 @@ public class CloudRelayClient {
     }
 
     private void notifyState(int state, @Nullable String detail) {
+        if (state == 1) {
+            Log.i(TAG, "relay connected");
+        } else if (state == 2) {
+            Log.i(TAG, "relay state: " + detail);
+        }
         StateListener l = listener;
         if (l != null) {
             l.onStateChange(state, detail);

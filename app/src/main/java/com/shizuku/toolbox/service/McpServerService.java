@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.graphics.PixelFormat;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
@@ -39,6 +40,7 @@ public class McpServerService extends Service {
 
     private static volatile boolean running;
     private static volatile boolean keepAliveActive;
+    private static volatile boolean relayWakeLockHeld;
     private static volatile String lastError;
     @Nullable
     private static McpServerService instance;
@@ -50,6 +52,8 @@ public class McpServerService extends Service {
 
     @Nullable
     private CloudRelayClient relayClient;
+    @Nullable
+    private PowerManager.WakeLock relayWakeLock;
     private static volatile String relayDetail = "未启用";
 
     public static boolean isRunning() {
@@ -72,6 +76,11 @@ public class McpServerService extends Service {
 
     public static String getRelayDetail() {
         return relayDetail;
+    }
+
+    /** 中继保活唤醒锁是否生效（防止熄屏后 CPU 休眠导致 WebSocket 心跳停止、被服务器断开） */
+    public static boolean isRelayWakeLockHeld() {
+        return relayWakeLockHeld;
     }
 
     /** 实时视频流推帧入口（StreamService 调用）；MCP 服务未运行时返回 false。 */
@@ -243,6 +252,8 @@ public class McpServerService extends Service {
         CloudRelayClient client = new CloudRelayClient(this);
         client.setListener((state, detail) -> relayDetail = detail == null ? "" : detail);
         relayClient = client;
+        // 保持 CPU 唤醒：熄屏休眠时 OkHttp 心跳协程不会运行，服务器约 30 秒收不到心跳会关闭连接
+        acquireRelayWakeLock();
         client.start();
         relayDetail = "连接中…";
         Log.i(TAG, "cloud relay started: " + urlCfg);
@@ -257,6 +268,40 @@ public class McpServerService extends Service {
             } catch (Throwable ignored) {
             }
         }
+        releaseRelayWakeLock();
+    }
+
+    /** 中继开启期间持有 PARTIAL_WAKE_LOCK，保证熄屏后心跳与重连仍能运行 */
+    private void acquireRelayWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) {
+                return;
+            }
+            if (relayWakeLock == null) {
+                relayWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "shizuku:relay");
+                relayWakeLock.setReferenceCounted(false);
+            }
+            if (!relayWakeLock.isHeld()) {
+                relayWakeLock.acquire();
+                relayWakeLockHeld = true;
+                Log.i(TAG, "relay wakelock acquired");
+            }
+        } catch (Throwable t) {
+            relayWakeLockHeld = false;
+            Log.w(TAG, "acquire relay wakelock failed", t);
+        }
+    }
+
+    private void releaseRelayWakeLock() {
+        try {
+            if (relayWakeLock != null && relayWakeLock.isHeld()) {
+                relayWakeLock.release();
+                Log.i(TAG, "relay wakelock released");
+            }
+        } catch (Throwable ignored) {
+        }
+        relayWakeLockHeld = false;
     }
 
     private void removeKeepAliveOverlay() {        keepAliveActive = false;
