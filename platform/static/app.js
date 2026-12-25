@@ -110,7 +110,9 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "我的设备", workbench: "用户工作台", devices: "设备管理", tasks: "定时任务", flows: "流程编排", points: "取点工具", history: "执行记录", settings: "平台设置" };
+const PAGE_NAMES = { home: "我的设备", workbench: "用户工作台", devices: "设备管理", tasks: "工作台 · 定时任务", flows: "工作台 · 流程编排", points: "工作台 · 取点工具", history: "执行记录", settings: "平台设置" };
+// 工作台的页签路由（不再单独占侧边栏；导航高亮统一落在「工作台」上）
+const WB_TAB_ROUTES = ["flows", "points", "tasks"];
 
 function enterApp() {
   $("#login-root").classList.add("hidden");
@@ -129,16 +131,54 @@ function route() {
     location.hash = "#/home";
     return;
   }
-  $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.route === name));
+  $$(".nav-item").forEach(el => {
+    const r = el.dataset.route;
+    el.classList.toggle("active", r === name || (r === "workbench" && WB_TAB_ROUTES.includes(name)));
+  });
   $("#crumb-page").textContent = PAGE_NAMES[name] || name;
   if (name === "home") renderHome(view);
   else if (name === "workbench") renderWorkbench(view);
   else if (name === "devices") renderDevices(view);
-  else if (name === "tasks") renderTasks(view);
-  else if (name === "flows") renderFlows(view);
-  else if (name === "points") renderPoints(view);
+  else if (name === "tasks") renderTasks(wbShell(view, "tasks"));
+  else if (name === "flows") renderFlows(wbShell(view, "flows"));
+  else if (name === "points") renderPoints(wbShell(view, "points"));
   else if (name === "history") renderHistory(view);
   else if (name === "settings") renderSettings(view);
+}
+
+// ---------------------------------------------------------------- 工作台页签外壳
+
+const WB_TABS = [
+  { key: "live", id: "tab-live", route: "workbench", t: "实时监控", d: "远程连接 · 实时操作" },
+  { key: "flows", id: "tab-flows", route: "flows", t: "流程编排", d: "画布编排 · 工具库" },
+  { key: "points", id: "tab-points", route: "points", t: "取点工具", d: "截图取点 · 点位区域库" },
+  { key: "tasks", id: "tab-tasks", route: "tasks", t: "定时任务", d: "定时执行 · 运行历史" },
+];
+
+/** 工作台页签 HTML（active = workbench / flows / points / tasks） */
+function wbTabsHtml(active) {
+  return `<div class="wb-tabs">${WB_TABS.map(x => `
+      <div class="wb-tab${x.key === active ? " active" : ""}" id="${x.id}" data-route="${x.route}">
+        <div class="t">${x.t}</div><div class="d">${x.d}</div>
+      </div>`).join("")}
+    </div>`;
+}
+
+function wireWbTabs(root) {
+  $$(".wb-tab", root || document).forEach(el => {
+    el.onclick = () => {
+      const r = el.dataset.route;
+      if (r && location.hash !== "#/" + r) location.hash = "#/" + r;
+    };
+  });
+}
+
+/** 工作台子页外壳：顶部固定渲染工作台页签，返回 #wb-sub 容器供子页填充内容 */
+function wbShell(view, active) {
+  view.innerHTML = wbTabsHtml(active) + `<div id="wb-sub"></div>`;
+  wireWbTabs(view);
+  const sub = $("#wb-sub", view);
+  return sub;
 }
 
 // ---------------------------------------------------------------- 首页
@@ -278,12 +318,7 @@ async function renderWorkbench(view) {
   window.__wbDevices = devices;
   const online = devices.filter(d => d.online);
   view.innerHTML = `
-    <div class="wb-tabs">
-      <div class="wb-tab active"><div class="t">实时监控</div><div class="d">远程连接 · 实时操作</div></div>
-      <div class="wb-tab" id="tab-flows"><div class="t">流程编排</div><div class="d">画布编排 · 工具库</div></div>
-      <div class="wb-tab" id="tab-points"><div class="t">取点工具</div><div class="d">截图取点 · 点位区域库</div></div>
-      <div class="wb-tab" id="tab-tasks"><div class="t">定时任务</div><div class="d">定时执行 · 运行历史</div></div>
-    </div>
+    ${wbTabsHtml("live")}
     <div class="wb-head">
       <div>
         <div class="page-title">实时监控</div>
@@ -334,9 +369,7 @@ async function renderWorkbench(view) {
       <span id="s-extra"></span>
     </div>`;
 
-  $("#tab-tasks").onclick = () => { location.hash = "#/tasks"; };
-  $("#tab-flows").onclick = () => { location.hash = "#/flows"; };
-  $("#tab-points").onclick = () => { location.hash = "#/points"; };
+  wireWbTabs(view);
   $$("#w-fps button").forEach(b => b.onclick = () => {
     MON.fps = +b.dataset.f;
     $$("#w-fps button").forEach(x => x.classList.toggle("active", x === b));
