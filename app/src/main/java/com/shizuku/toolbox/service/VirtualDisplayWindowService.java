@@ -34,6 +34,7 @@ import android.widget.Toast;
 
 import androidx.appcompat.view.ContextThemeWrapper;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 import com.google.android.material.card.MaterialCardView;
 import com.shizuku.toolbox.R;
@@ -49,7 +50,7 @@ import java.util.concurrent.Executors;
 /**
  * 虚拟屏悬浮小窗：在主屏任意界面（桌面、其他应用）上方叠加一个可拖动的小窗，
  * 定时抓取虚拟屏画面并显示，方便一边用主屏一边观察虚拟屏里的自动化。
- * - 标题栏可拖动；尺寸按钮点按缩小一档（大 → 中 → 小 → 球）、长按放大一档（小 → 中 → 大），「×」关闭；
+ * - 标题栏可拖动；点尺寸标签展开「小 / 中 / 大 / 球」选择行直接点选，「×」关闭；
  *   点球恢复为进入球之前的尺寸，恢复后仍可再点尺寸按钮缩回球
  * - 虚拟屏销毁后自动收起
  * 画面由 Shizuku 侧虚拟屏宿主提供（ShellManager.vdScreenshotSync）。
@@ -72,7 +73,7 @@ public class VirtualDisplayWindowService extends Service {
     private static final float DEFAULT_ASPECT = 2772f / 1280f;
     /**
      * 尺寸档位：小 → 中 → 大 → 球（球与悬浮球同大，点按恢复为进入球之前的小窗，长按关闭）。
-     * 标题栏尺寸按钮：点按缩小一档（大 → 中 → 小 → 球），长按放大一档（小 → 中 → 大）。
+     * 点标题栏尺寸标签展开选择行：小 / 中 / 大 / 球，直接点选目标尺寸。
      */
     private static final int[] WIDTH_DP = {120, 168, 220, 40};
     private static final String[] SIZE_LABELS = {"小", "中", "大", "球"};
@@ -80,7 +81,12 @@ public class VirtualDisplayWindowService extends Service {
     private static final int DEFAULT_SIZE_INDEX = 1;
     private static final int BALL_INDEX = 3;
     private static final int TITLE_BAR_DP = 32;
+    private static final int SIZE_MENU_DP = 30;
     private static final long LONG_PRESS_MS = 550;
+    /** 尺寸选择菜单：小 / 中 / 大 / 球 */
+    private static final int[] SIZE_MENU_IDS = {
+            R.id.btn_vdw_size_small, R.id.btn_vdw_size_medium,
+            R.id.btn_vdw_size_large, R.id.btn_vdw_size_ball};
 
     private static volatile boolean running;
 
@@ -122,6 +128,7 @@ public class VirtualDisplayWindowService extends Service {
     private TextView placeholderView;
     private TextView titleView;
     private TextView sizeButton;
+    private View sizeMenu;
     private View frameView;
     private boolean windowAdded;
 
@@ -300,6 +307,7 @@ public class VirtualDisplayWindowService extends Service {
         placeholderView = null;
         titleView = null;
         sizeButton = null;
+        sizeMenu = null;
         frameView = null;
         lp = null;
         if (currentBitmap != null) {
@@ -336,6 +344,7 @@ public class VirtualDisplayWindowService extends Service {
             placeholderView = rootView.findViewById(R.id.tv_vdw_placeholder);
             titleView = rootView.findViewById(R.id.tv_vdw_title);
             sizeButton = rootView.findViewById(R.id.btn_vdw_size);
+            sizeMenu = rootView.findViewById(R.id.vdw_size_menu);
             frameView = rootView.findViewById(R.id.vdw_frame);
 
             windowW = dp(WIDTH_DP[sizeIndex]);
@@ -412,11 +421,16 @@ public class VirtualDisplayWindowService extends Service {
                 }
             });
 
-            sizeButton.setOnClickListener(v -> cycleSize());
-            sizeButton.setOnLongClickListener(v -> {
-                enlargeSize();
-                return true;
-            });
+            sizeButton.setOnClickListener(v -> toggleSizeMenu());
+            if (sizeMenu != null) {
+                for (int i = 0; i < SIZE_MENU_IDS.length; i++) {
+                    final int pick = i;
+                    View item = sizeMenu.findViewById(SIZE_MENU_IDS[i]);
+                    if (item != null) {
+                        item.setOnClickListener(v -> pickSize(pick));
+                    }
+                }
+            }
             rootView.findViewById(R.id.btn_vdw_close).setOnClickListener(v -> stopSelf());
             applyModeUi();
 
@@ -438,45 +452,51 @@ public class VirtualDisplayWindowService extends Service {
         }
     }
 
-    /** 尺寸按钮：每次点击缩小一档（大 → 中 → 小 → 球），到球后标题栏隐藏，点球恢复为进入球之前的档位 */
-    private void cycleSize() {
-        if (isBallMode()) {
+    /** 点尺寸标签：展开 / 收起「小 / 中 / 大 / 球」选择行，直接点选目标尺寸 */
+    private void toggleSizeMenu() {
+        if (isBallMode() || sizeMenu == null) {
             return;
         }
-        int next = (sizeIndex + WIDTH_DP.length - 1) % WIDTH_DP.length;
-        boolean toBall = next == BALL_INDEX;
-        if (toBall) {
-            prevSizeIndex = sizeIndex;
-            prefs().edit().putInt("prev_size_index", prevSizeIndex).apply();
+        boolean show = sizeMenu.getVisibility() != View.VISIBLE;
+        if (show) {
+            for (int i = 0; i < SIZE_MENU_IDS.length; i++) {
+                View item = sizeMenu.findViewById(SIZE_MENU_IDS[i]);
+                if (item instanceof TextView) {
+                    ((TextView) item).setTextColor(i == sizeIndex
+                            ? ContextCompat.getColor(this, R.color.primary)
+                            : ContextCompat.getColor(this, R.color.onSurface));
+                }
+            }
         }
-        applySizeIndex(next);
-        if (toBall) {
+        sizeMenu.setVisibility(show ? View.VISIBLE : View.GONE);
+        layoutWindow();
+    }
+
+    /** 从尺寸选择行点选某档：小 / 中 / 大直接切换；「球」缩小并记住当前档位以便点球恢复 */
+    private void pickSize(int index) {
+        if (sizeMenu != null) {
+            sizeMenu.setVisibility(View.GONE);
+        }
+        if (index == BALL_INDEX) {
+            if (!isBallMode()) {
+                prevSizeIndex = sizeIndex;
+                prefs().edit().putInt("prev_size_index", prevSizeIndex).apply();
+            }
+            applySizeIndex(BALL_INDEX);
             toast("已缩成悬浮球大小：拖动移动，点按恢复小窗，长按关闭");
-        }
-    }
-
-    /** 长按尺寸按钮：放大一档（小 → 中 → 大），用于缩小后调回更大的窗口 */
-    private void enlargeSize() {
-        if (isBallMode()) {
             return;
         }
-        if (sizeIndex >= BALL_INDEX - 1) {
-            toast("已是最大尺寸");
-            return;
-        }
-        int next = sizeIndex + 1;
-        applySizeIndex(next);
-        toast("已放大到「" + SIZE_LABELS[next] + "」");
+        applySizeIndex(index);
     }
 
-    /** 从「球」恢复为进入球之前的小窗尺寸（点球放大后仍可再点尺寸按钮缩回球） */
+    /** 从「球」恢复为进入球之前的小窗尺寸（点球放大后仍可再点尺寸标签直接选球） */
     private void expandFromBall() {
         if (!isBallMode()) {
             return;
         }
         int target = (prevSizeIndex >= 0 && prevSizeIndex < BALL_INDEX) ? prevSizeIndex : SMALL_INDEX;
         applySizeIndex(target);
-        toast("已恢复小窗（" + SIZE_LABELS[target] + "）：点尺寸按钮缩小，长按放大");
+        toast("已恢复小窗（" + SIZE_LABELS[target] + "）：点尺寸标签可切换 小/中/大/球");
     }
 
     private void applySizeIndex(int index) {
@@ -507,6 +527,9 @@ public class VirtualDisplayWindowService extends Service {
         View titleBar = rootView.findViewById(R.id.vdw_title_bar);
         if (titleBar != null) {
             titleBar.setVisibility(ball ? View.GONE : View.VISIBLE);
+        }
+        if (ball && sizeMenu != null) {
+            sizeMenu.setVisibility(View.GONE);
         }
         if (rootView instanceof MaterialCardView) {
             ((MaterialCardView) rootView).setRadius(ball
@@ -564,7 +587,8 @@ public class VirtualDisplayWindowService extends Service {
         if (isBallMode()) {
             return windowW;
         }
-        return Math.max(1, Math.round(windowW * aspect)) + dp(TITLE_BAR_DP);
+        int menuH = (sizeMenu != null && sizeMenu.getVisibility() == View.VISIBLE) ? dp(SIZE_MENU_DP) : 0;
+        return Math.max(1, Math.round(windowW * aspect)) + dp(TITLE_BAR_DP) + menuH;
     }
 
     private void clampPosition() {

@@ -72,6 +72,69 @@
                 android:textSize="16sp" />
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/vdw_size_menu"
+            android:layout_width="match_parent"
+            android:layout_height="30dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/btn_vdw_size_small"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="小"
+                android:textColor="@color/onSurface"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/btn_vdw_size_medium"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="中"
+                android:textColor="@color/onSurface"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/btn_vdw_size_large"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="大"
+                android:textColor="@color/onSurface"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/btn_vdw_size_ball"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="球"
+                android:textColor="@color/onSurface"
+                android:textSize="11sp" />
+        </LinearLayout>
+
         <FrameLayout
             android:id="@+id/vdw_frame"
             android:layout_width="match_parent"
