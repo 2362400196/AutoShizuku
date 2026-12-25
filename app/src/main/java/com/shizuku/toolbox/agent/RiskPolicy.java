@@ -68,6 +68,8 @@ public final class RiskPolicy {
         public boolean sideEffect;
         /** 是否无法判断语义（通用 click_node / 纯坐标动作等） */
         public boolean semanticUnknown;
+        /** 目标应用是否在设备端信任白名单中（跳过逐动作确认，风险等级保留用于审计） */
+        public boolean whitelisted;
         /** 命中的敏感应用包名（可空） */
         public String foregroundPackage = "";
         public List<String> reasons = new ArrayList<>();
@@ -85,6 +87,9 @@ public final class RiskPolicy {
                 o.put("side_effect", sideEffect);
                 if (semanticUnknown) {
                     o.put("semantic_unknown", true);
+                }
+                if (whitelisted) {
+                    o.put("whitelisted", true);
                 }
                 if (foregroundPackage != null && !foregroundPackage.isEmpty()) {
                     o.put("foreground_package", foregroundPackage);
@@ -209,6 +214,15 @@ public final class RiskPolicy {
         // 模型 risk 仅作为提示：不参与降级；仅记录到 modelRisk 供审计
         // 模型声明 high 时也不强制提升（设备端判定已独立完成），但记录差异
         d.requiresConfirmation = HIGH.equals(d.level) && !"request_confirmation".equals(d.type);
+        // 设备端信任应用白名单：命中后跳过逐动作风险确认（原等级保留审计，标记 whitelisted）
+        boolean trusted = ctx != null && ctx.optBoolean("trusted_package", false);
+        if (trusted && !"request_confirmation".equals(d.type)) {
+            d.whitelisted = true;
+            if (d.requiresConfirmation) {
+                d.reasons.add("应用在信任白名单（" + fg + "）：跳过风险确认");
+            }
+            d.requiresConfirmation = false;
+        }
         return d;
     }
 

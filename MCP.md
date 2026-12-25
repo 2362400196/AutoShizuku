@@ -66,6 +66,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_task_status` | 可选 `task_id`（传则返回该任务详情） | 查询 Agent 任务状态：运行中任务列表（task_id、display_id、goal、状态 `RUNNING/WAITING_CONFIRMATION`、当前步/动作）、display 占用、等待中的确认、未消费授权。 |
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 | `agent_metrics` | `action`（`snapshot` 默认 / `reset`） | 端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、`DEVICE_BUSY`/`STALE_PLAN`/确认授予拒绝次数、重规划次数、技能重放次数，用于改造前后对比。 |
+| `agent_policy_whitelist` | `action`（`list` 默认 / `add` / `remove` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串） | **【风险白名单】** 管理设备端信任应用白名单（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。白名单应用处于前台时跳过逐动作风险确认（原风险等级保留审计，结果与审计标 `whitelisted=true`）；`request_confirmation`、`STALE_PLAN`、`DEVICE_BUSY`、防重放与技能重放安全校验不受影响。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
@@ -330,6 +331,9 @@ curl -s "$URL" \
 - **设备侧确认（`request_confirmation` 动作）**：计划执行到该步时进入 `WAITING_CONFIRMATION` 状态，手机同时弹出**高优先级通知**与**桌面悬浮确认卡片**（居中的白色卡片：标题、原因、动作摘要、剩余倒计时 + 「取消」「确认执行」两个大按钮）；适配 HyperOS/MIUI 通知栏按钮折叠、不弹横幅的情况，用户直接点桌面卡片即可。上游也可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态，或直接重发/取消；等待期间仍持有该 display 的占用；用户在 timeout 内未确认则返回 `NEED_CONFIRMATION` 并停止。
 - **display 级互斥（P0）**：同一 display 同时只允许一个任务执行（含 `WAITING_CONFIRMATION` 等待确认期间）；并发提交另一个任务返回 `DEVICE_BUSY` 与 `running_task_id`、`display_id`，不执行任何动作。不同 display 相互独立：主屏任务与虚拟屏任务可并行，互不阻塞。取消任务时若传入 `display`，必须与任务所属 display 一致，否则拒绝。任务结束（成功/失败/取消/异常/超时）统一在 finally 释放占用、取消标记、剩余授权并更新任务状态。
 - 防重放：同一 `task_id + plan_id + 动作序列` 的计划只能提交一次，重复提交返回 `DUPLICATE_PLAN`（重试请新 plan_id）。
+- **信任应用白名单（按应用包名，v1.20）**：`agent_policy_whitelist(action="add", packages=["com.android.settings"])` 把指定应用加入设备端白名单（`list` 查看、`remove` 移除、`clear` 清空）。白名单应用处于前台时，`RiskPolicy` 跳过逐动作风险确认（`requiresConfirmation=false`），发送/删除/支付/输入密码等高风险动作直接执行；原 `policy_risk`、`side_effect`、`reasons` 仍保留用于审计，动作结果与审计日志标 `whitelisted:true`。预检会按计划内 `launch_app` 推演前台应用，因此「从桌面 launch 白名单应用 → 操作」可直接放行；实际执行时每步仍按真实前台重新判定，未命中白名单的应用仍走逐动作确认（fail-closed）。
+  - 白名单只能在本机通过该工具配置（持久化在 App 私有 SharedPreferences），计划 JSON 与模型输出不能自行声明白名单，避免远程模型自我提权；改动写审计 `policy_whitelist_change`。
+  - 白名单**不影响**：计划内显式 `request_confirmation` 确认门（仍弹通知 + 悬浮确认卡片等待用户）、`STALE_PLAN` 状态版本绑定、`DEVICE_BUSY` display 互斥、`DUPLICATE_PLAN` 防重放、技能重放安全校验（参数/前置条件/所属应用/熔断/次数）与轨迹脱敏。
 - 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），敏感参数键自动打码、长文本脱敏并记录动作摘要，`input_text` 内容默认脱敏。
 
 ### 8.5 失败、生命周期与重规划
@@ -346,7 +350,7 @@ curl -s "$URL" \
 2. 依状态生成 5～8 步短计划 → `agent_execute_plan`；
 3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
 4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；长计划执行中可用 `agent_task_status` 看进度、`agent_cancel_task` 中途取消；
-5. 高风险动作先向用户说明并获得确认，再以 `confirmed: true` 提交。
+5. 高风险动作先向用户说明并获得确认：`NEED_CONFIRMATION` 时逐条展示 `pending_confirmations`，取得同意后逐动作 `agent_confirm_action` 再原样重发；已在本机加入 `agent_policy_whitelist` 的应用可按用户授权直接执行（结果带 `whitelisted:true`）。
 
 ### 8.7 轨迹库（技能层）：秒级重放与云端/设备端分工
 

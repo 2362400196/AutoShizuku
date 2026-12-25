@@ -354,7 +354,9 @@ public final class AgentRuntime {
             // 先获取当前快照（版本校验与风险预检共用同一观察）
             PerceptionProvider.Snapshot s0 = perception.snapshotLight();
             JSONObject ctx = new JSONObject();
-            putQuiet(ctx, "foreground_package", s0.foregroundPackage == null ? "" : s0.foregroundPackage);
+            String initialFg = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
+            putQuiet(ctx, "foreground_package", initialFg);
+            putQuiet(ctx, "trusted_package", AgentPolicy.isTrusted(appContext, initialFg));
             // ---- 2) 状态版本绑定校验（过期计划在任何动作执行前拒绝，先于确认提示）
             legacyNoBinding = plan.basedOnStateVersion < 0;
             if (!legacyNoBinding) {
@@ -383,9 +385,20 @@ public final class AgentRuntime {
 
             // ---- 3) 设备端风险策略：逐动作预检（模型 risk 与 plan.confirmed 均不能放行）
             JSONArray pending = new JSONArray();
+            String preFg = initialFg;
             for (int i = 0; i < plan.actions.size(); i++) {
                 AgentModels.Action a = plan.actions.get(i);
-                RiskPolicy.Decision d = RiskPolicy.evaluate(a, ctx);
+                // 预检时按计划内 launch_app 推演前台应用，便于白名单应用在「从桌面 launch → 操作」计划中生效
+                if ("launch_app".equals(a.type)) {
+                    String lp = a.argString("package", "").trim();
+                    if (!lp.isEmpty()) {
+                        preFg = lp;
+                    }
+                }
+                JSONObject preCtx = new JSONObject();
+                putQuiet(preCtx, "foreground_package", preFg);
+                putQuiet(preCtx, "trusted_package", AgentPolicy.isTrusted(appContext, preFg));
+                RiskPolicy.Decision d = RiskPolicy.evaluate(a, preCtx);
                 if (!d.requiresConfirmation) {
                     continue;
                 }
@@ -504,7 +517,7 @@ public final class AgentRuntime {
                     .put("based_on_state_hash", plan.basedOnStateHash == null ? "" : plan.basedOnStateHash)
                     .put("legacy_no_state_binding", legacyNoBinding)
                     .put("model_confirmed_flag", plan.confirmed)
-                    .put("policy", policySummaryJson(plan, ctx)));
+                    .put("policy", policySummaryJson(plan, ctx, appContext)));
 
             // ---- 7) 动作循环
             for (int i = 0; i < plan.actions.size(); i++) {
@@ -528,6 +541,7 @@ public final class AgentRuntime {
                 }
                 JSONObject actx = new JSONObject();
                 putQuiet(actx, "foreground_package", fgNow);
+                putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
                 RiskPolicy.Decision decision = RiskPolicy.evaluate(a, actx);
                 String digest = RiskPolicy.actionDigest(a);
 
@@ -678,6 +692,9 @@ public final class AgentRuntime {
                 if (decision.requiresConfirmation) {
                     putQuiet(actionResult, "grant_bound", true);
                 }
+                if (decision.whitelisted) {
+                    putQuiet(actionResult, "whitelisted", true);
+                }
                 if (retryCapped) {
                     putQuiet(actionResult, "retry_capped", true);
                 }
@@ -698,6 +715,7 @@ public final class AgentRuntime {
                         .put("side_effect", decision.sideEffect)
                         .put("semantic_unknown", decision.semanticUnknown)
                         .put("requires_confirmation", decision.requiresConfirmation)
+                        .put("whitelisted", decision.whitelisted)
                         .put("grant_consumed", grantConsumed)
                         .put("action_digest", RiskPolicy.shortDigest(digest))
                         .put("policy_reasons", new JSONArray(decision.reasons))
@@ -824,12 +842,23 @@ public final class AgentRuntime {
         return out;
     }
 
-    private static JSONArray policySummaryJson(AgentModels.ActionPlan plan, JSONObject ctx) {
+    private static JSONArray policySummaryJson(AgentModels.ActionPlan plan, JSONObject ctx,
+                                                android.content.Context appContext) {
         JSONArray arr = new JSONArray();
         try {
             if (plan != null) {
+                String fg = ctx == null ? "" : ctx.optString("foreground_package", "");
                 for (AgentModels.Action a : plan.actions) {
-                    RiskPolicy.Decision d = RiskPolicy.evaluate(a, ctx);
+                    if ("launch_app".equals(a.type)) {
+                        String lp = a.argString("package", "").trim();
+                        if (!lp.isEmpty()) {
+                            fg = lp;
+                        }
+                    }
+                    JSONObject ac = new JSONObject();
+                    putQuiet(ac, "foreground_package", fg);
+                    putQuiet(ac, "trusted_package", AgentPolicy.isTrusted(appContext, fg));
+                    RiskPolicy.Decision d = RiskPolicy.evaluate(a, ac);
                     JSONObject o = new JSONObject();
                     o.put("action_id", a.id).put("type", a.type)
                             .put("policy_risk", d.level)
@@ -837,6 +866,9 @@ public final class AgentRuntime {
                             .put("requires_confirmation", d.requiresConfirmation);
                     if (d.modelRisk != null && !d.modelRisk.isEmpty()) {
                         o.put("model_risk", d.modelRisk);
+                    }
+                    if (d.whitelisted) {
+                        o.put("whitelisted", true);
                     }
                     arr.put(o);
                 }

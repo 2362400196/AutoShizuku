@@ -18,6 +18,7 @@ import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.agent.ActionGrants;
 import com.shizuku.toolbox.agent.AgentModels;
+import com.shizuku.toolbox.agent.AgentPolicy;
 import com.shizuku.toolbox.agent.AgentRuntime;
 import com.shizuku.toolbox.agent.AuditLog;
 import com.shizuku.toolbox.agent.RiskPolicy;
@@ -47,6 +48,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -105,6 +107,9 @@ public final class McpCore {
                     + "返回 NEED_CONFIRMATION 时向用户逐条展示 pending_confirmations 的 action_summary，取得同意后逐个调用 agent_confirm_action(task_id, plan_id, action_id, action_digest) 登记授权（绑定动作摘要、默认 120 秒有效、单次消费），"
                     + "再原样重发同一计划（相同 task_id 与 plan_id）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
                     + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
+                    + "设备本机可用 agent_policy_whitelist 为指定应用包名配置信任白名单（仅本机持久化配置，计划与模型不能自声明）："
+                    + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true；"
+                    + "request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能安全校验不受白名单影响。"
                     + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
                     + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
@@ -507,6 +512,17 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_policy_whitelist\","
+            + "  \"description\": \"【风险白名单】管理设备端信任应用白名单（按应用包名，SharedPreferences 持久化，仅本机配置，计划/模型不能自行声明）：action=list 查看当前白名单（默认）；add 加入包名；remove 移除；clear 清空。白名单应用处于前台时，设备端 RiskPolicy 跳过逐动作风险确认（发送/删除/支付/输入密码等高风险动作直接执行），原风险等级仍保留用于审计并在动作结果与审计中标记 whitelisted=true；但 request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能重放安全校验不受影响。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"action\": {\"type\": \"string\", \"enum\": [\"list\", \"add\", \"remove\", \"clear\"], \"description\": \"默认 list 查看当前白名单；add/remove 需配合 packages；clear 清空\"},"
+            + "      \"packages\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"应用包名列表（如 [\\\"com.android.settings\\\"]），也兼容逗号分隔字符串\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_verify_condition\","
             + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / all / any。用于确认上一步操作是否真的生效。支持 display 参数（virtual=虚拟屏：可用 visible_text/foreground_package，文本来自 OCR；resource_id/focused_edit 不可用）。\","
             + "  \"inputSchema\": {"
@@ -660,6 +676,8 @@ public final class McpCore {
                     content = toolAgentConfirmAction(args);
                 } else if ("agent_metrics".equals(name)) {
                     content = toolAgentMetrics(args);
+                } else if ("agent_policy_whitelist".equals(name)) {
+                    content = toolAgentPolicyWhitelist(args);
                 } else if ("agent_task_status".equals(name)) {
                     content = toolAgentTaskStatus(args);
                 } else if ("agent_get_trace".equals(name)) {
@@ -1697,6 +1715,10 @@ public final class McpCore {
         }
 
         sb.append("\n").append(PlanValidator.describeWhitelist());
+        List<String> trustedPkgs = AgentPolicy.list(appContext);
+        sb.append("\n信任应用白名单（agent_policy_whitelist 管理）：")
+                .append(trustedPkgs.isEmpty() ? "（空，全部应用均按 RiskPolicy 逐动作确认）" : trustedPkgs.toString())
+                .append("；白名单应用在前台时跳过逐动作风险确认（原风险等级保留审计，仍保留 request_confirmation / STALE_PLAN / DEVICE_BUSY / 防重放）。");
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
@@ -1866,6 +1888,91 @@ public final class McpCore {
             return textContent("端到端指标已重置。\n" + RuntimeMetrics.snapshot().toString(2));
         }
         return textContent("端到端运行指标：\n" + RuntimeMetrics.snapshot().toString(2));
+    }
+
+    /** 设备端信任应用白名单：仅本机配置，白名单应用前台操作时跳过逐动作风险确认 */
+    private JSONArray toolAgentPolicyWhitelist(JSONObject args) throws Exception {
+        String action = args == null ? "" : args.optString("action", "list").trim().toLowerCase(Locale.US);
+        List<String> packages = parsePackageList(args == null ? null : args.opt("packages"));
+        StringBuilder sb = new StringBuilder();
+        List<String> added = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        if (action.isEmpty() || "list".equals(action)) {
+            // 仅查询
+        } else if ("add".equals(action)) {
+            if (packages.isEmpty()) {
+                throw new IllegalArgumentException("缺少参数 packages：请传要加入白名单的应用包名数组或逗号分隔字符串，例如 [\"com.android.settings\"]");
+            }
+            List<String> invalid = new ArrayList<>();
+            for (String p : packages) {
+                if (!AgentPolicy.isValidPackage(p)) {
+                    invalid.add(p);
+                }
+            }
+            added = AgentPolicy.add(appContext, packages);
+            sb.append("已加入信任白名单 ").append(added.size()).append(" 个应用");
+            if (!invalid.isEmpty()) {
+                sb.append("（忽略无效包名：").append(invalid).append("）");
+            }
+            sb.append("。\n");
+            AuditLog.write("policy_whitelist_change", new JSONObject()
+                    .put("action", "add")
+                    .put("added", new JSONArray(added))
+                    .put("invalid", new JSONArray(invalid))
+                    .put("trusted_packages", new JSONArray(AgentPolicy.list(appContext))));
+        } else if ("remove".equals(action)) {
+            if (packages.isEmpty()) {
+                throw new IllegalArgumentException("缺少参数 packages：请传要移出白名单的应用包名数组或逗号分隔字符串");
+            }
+            removed = AgentPolicy.remove(appContext, packages);
+            sb.append("已移出信任白名单 ").append(removed.size()).append(" 个应用。\n");
+            AuditLog.write("policy_whitelist_change", new JSONObject()
+                    .put("action", "remove")
+                    .put("removed", new JSONArray(removed))
+                    .put("trusted_packages", new JSONArray(AgentPolicy.list(appContext))));
+        } else if ("clear".equals(action)) {
+            removed = AgentPolicy.list(appContext);
+            AgentPolicy.clear(appContext);
+            sb.append("已清空信任白名单（原有 ").append(removed.size()).append(" 个应用）。\n");
+            AuditLog.write("policy_whitelist_change", new JSONObject()
+                    .put("action", "clear")
+                    .put("removed", new JSONArray(removed)));
+        } else {
+            throw new IllegalArgumentException("未知 action：" + action + "（支持 list / add / remove / clear）");
+        }
+        List<String> current = AgentPolicy.list(appContext);
+        sb.append("当前信任白名单（").append(current.size()).append(" 个）：").append(current).append("\n")
+                .append("说明：白名单按应用包名生效，仅当该应用处于前台时由设备端 RiskPolicy 跳过逐动作风险确认；")
+                .append("原风险等级仍保留并在动作结果/审计中标记 whitelisted=true。\n")
+                .append("不受白名单影响：request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放（DUPLICATE_PLAN）、技能重放安全校验与轨迹脱敏。\n")
+                .append("白名单只能通过本工具在本机配置（计划/模型不能自声明），改动已写入审计日志 policy_whitelist_change。");
+        return textContent(sb.toString());
+    }
+
+    /** 解析 packages 参数：支持 JSON 数组或逗号/空白/分号分隔字符串 */
+    private static List<String> parsePackageList(Object raw) {
+        List<String> out = new ArrayList<>();
+        if (raw == null || raw == JSONObject.NULL) {
+            return out;
+        }
+        if (raw instanceof JSONArray) {
+            JSONArray arr = (JSONArray) raw;
+            for (int i = 0; i < arr.length(); i++) {
+                String p = arr.optString(i, "").trim();
+                if (!p.isEmpty()) {
+                    out.add(p);
+                }
+            }
+            return out;
+        }
+        String s = String.valueOf(raw);
+        for (String p : s.split("[,;\\s]+")) {
+            String t = p.trim();
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        return out;
     }
 
     /** 清理过期/超量的 recorded 轨迹；taught 技能不受影响 */
