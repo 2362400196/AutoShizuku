@@ -35,6 +35,13 @@ public final class PerceptionProvider {
     /** state_version → state_hash 历史（变更检测 since_version 用） */
     private final java.util.Map<Long, String> hashHistory =
             new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * 全局版本语义（第二轮改造 P0-3）：同一 display 内容指纹未变时复用同一 state_version，
+     * 内容变化时才分配新版本；跨实例（虚拟屏每次新建感知层）也保持一致。
+     */
+    private static final Object VERSION_LOCK = new Object();
+    private static final java.util.Map<Integer, String> LAST_HASH = new java.util.HashMap<>();
+    private static final java.util.Map<Integer, Long> LAST_VERSION = new java.util.HashMap<>();
 
     public PerceptionProvider(Context appContext) {
         this(appContext, 0);
@@ -55,26 +62,51 @@ public final class PerceptionProvider {
      */
     public synchronized Snapshot snapshotLight() {
         long now = android.os.SystemClock.uptimeMillis();
-        long epoch = com.shizuku.toolbox.service.UiTreeService.stateEpoch();
+        long epoch = display <= 0 ? com.shizuku.toolbox.service.UiTreeService.stateEpoch() : 0L;
         long ttl = display > 0 ? VIRTUAL_CACHE_TTL_MS : CACHE_TTL_MS;
         if (cache != null && now - cacheAt < ttl && epoch == cacheEpoch) {
-            // 缓存命中：版本号仍递增，供观察引用，但内容复用
-            Snapshot s = cache;
-            s.stateVersion = nextVersion();
+            // 缓存命中：返回保留原版本号的不可变副本，不修改缓存对象，同步登记 hash 历史
+            Snapshot s = cache.copy();
+            rememberHash(s.stateVersion, s.stateHash);
             return s;
         }
         Snapshot s = buildSnapshot();
-        cache = s;
+        assignVersion(s);
+        cache = s.copy();
         cacheAt = now;
         cacheEpoch = epoch;
-        hashHistory.put(s.stateVersion, s.stateHash);
-        if (hashHistory.size() > 30) {
-            for (Long k : hashHistory.keySet()) {
-                hashHistory.remove(k);
-                break;
+        rememberHash(s.stateVersion, s.stateHash);
+        return s;
+    }
+
+    /** 按内容指纹分配版本：内容未变复用原版本，变化才递增（全局按 display 维度） */
+    private static void assignVersion(Snapshot s) {
+        synchronized (VERSION_LOCK) {
+            String last = LAST_HASH.get(s.display);
+            Long lastVer = LAST_VERSION.get(s.display);
+            if (last != null && lastVer != null && last.equals(s.stateHash)) {
+                s.stateVersion = lastVer;
+            } else {
+                s.stateVersion = STATE_VERSION.incrementAndGet();
+                LAST_HASH.put(s.display, s.stateHash);
+                LAST_VERSION.put(s.display, s.stateVersion);
             }
         }
-        return s;
+    }
+
+    private void rememberHash(long version, String hash) {
+        hashHistory.put(version, hash == null ? "" : hash);
+        if (hashHistory.size() > 60) {
+            Long oldest = null;
+            for (Long k : hashHistory.keySet()) {
+                if (oldest == null || k < oldest) {
+                    oldest = k;
+                }
+            }
+            if (oldest != null) {
+                hashHistory.remove(oldest);
+            }
+        }
     }
 
     /**
@@ -119,6 +151,29 @@ public final class PerceptionProvider {
         /** 页面内容指纹：前台包名 + 可见文本（Phase 7 变更检测） */
         public String stateHash = "";
 
+        /** 不可变副本：缓存命中时返回副本，避免外部修改缓存快照的内容或版本 */
+        public Snapshot copy() {
+            Snapshot c = new Snapshot();
+            c.stateVersion = stateVersion;
+            c.a11yConnected = a11yConnected;
+            c.display = display;
+            c.ocrUsed = ocrUsed;
+            c.ocrError = ocrError;
+            c.foregroundPackage = foregroundPackage;
+            c.foregroundWindow = foregroundWindow;
+            try {
+                c.focusedNode = focusedNode == null ? null : new JSONObject(focusedNode.toString());
+            } catch (Exception ignored) {
+                c.focusedNode = focusedNode;
+            }
+            c.visibleTexts = new ArrayList<>(visibleTexts);
+            c.editableTexts = new ArrayList<>(editableTexts);
+            c.nodeCount = nodeCount;
+            c.captureMs = captureMs;
+            c.stateHash = stateHash;
+            return c;
+        }
+
         public JSONObject toJson() {
             JSONObject o = new JSONObject();
             try {
@@ -145,9 +200,7 @@ public final class PerceptionProvider {
                     o.put("editable_texts", eds);
                 }
                 o.put("node_count", nodeCount);
-                if (!stateHash.isEmpty()) {
-                    o.put("state_hash", stateHash);
-                }
+                o.put("state_hash", stateHash == null ? "" : stateHash);
             } catch (Exception ignored) {
             }
             return o;
@@ -189,7 +242,6 @@ public final class PerceptionProvider {
     private Snapshot buildSnapshot() {
         long t0 = android.os.SystemClock.uptimeMillis();
         Snapshot s = new Snapshot();
-        s.stateVersion = nextVersion();
         s.display = display;
         if (display > 0) {
             s.a11yConnected = false;
@@ -203,6 +255,7 @@ public final class PerceptionProvider {
             s.a11yConnected = false;
             s.foregroundPackage = foregroundPackageFallback();
             s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+            s.stateHash = stateHash(s);
             return s;
         }
         s.a11yConnected = true;
@@ -463,6 +516,9 @@ public final class PerceptionProvider {
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
             md.update(s.foregroundPackage.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (s.display > 0) {
+                md.update(("#d" + s.display).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
             for (String t : s.visibleTexts) {
                 md.update(('|' + t).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }

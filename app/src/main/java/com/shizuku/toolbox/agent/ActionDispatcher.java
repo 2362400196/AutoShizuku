@@ -496,7 +496,8 @@ public final class ActionDispatcher {
             }
             ConditionEvaluator.MatchResult m = finder.evaluate(c);
             if (m.success) {
-                return; // SUCCESS
+                r.status = S_SUCCESS;
+                break; // 走 dispatch() 末尾统一计算 durationMs，避免成功等待耗时恒为 0
             }
             if (android.os.SystemClock.uptimeMillis() >= deadline) {
                 r.status = S_TIMEOUT;

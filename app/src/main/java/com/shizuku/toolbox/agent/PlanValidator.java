@@ -144,16 +144,35 @@ public final class PlanValidator {
     }
 
     /**
-     * 风险检查：未 confirmed 的计划里不允许执行高风险动作（返回需确认动作列表）。
-     * request_confirmation 豁免——它本身就是设备侧确认机制，执行到该步时弹通知等待授权。
+     * 设备端风险策略判定（第二轮改造 P0-1）：
+     * 返回每个动作的 RiskPolicy.Decision。模型 risk 字段只记录不参与放行；
+     * 是否需要确认由 RiskPolicy 的独立判定结果（requiresConfirmation）决定。
      */
-    public static List<AgentModels.Action> unconfirmedHighRisk(AgentModels.ActionPlan plan) {
+    public static List<RiskPolicy.Decision> policyDecisions(AgentModels.ActionPlan plan,
+                                                            JSONObject context) {
+        List<RiskPolicy.Decision> out = new ArrayList<>();
+        if (plan == null) {
+            return out;
+        }
+        for (AgentModels.Action a : plan.actions) {
+            out.add(RiskPolicy.evaluate(a, context));
+        }
+        return out;
+    }
+
+    /**
+     * 需确认动作列表：由设备端 RiskPolicy 判定的高风险动作（不含 request_confirmation 确认门）。
+     * 注意：plan.confirmed 不再参与此判断。
+     */
+    public static List<AgentModels.Action> actionsRequiringConfirmation(AgentModels.ActionPlan plan,
+                                                                        JSONObject context) {
         List<AgentModels.Action> need = new ArrayList<>();
-        if (plan.confirmed) {
+        if (plan == null) {
             return need;
         }
         for (AgentModels.Action a : plan.actions) {
-            if ("high".equals(a.risk) && !"request_confirmation".equals(a.type)) {
+            RiskPolicy.Decision d = RiskPolicy.evaluate(a, context);
+            if (d.requiresConfirmation) {
                 need.add(a);
             }
         }
@@ -177,11 +196,16 @@ public final class PlanValidator {
                 {"press_back", "（无参数）"},
                 {"wait_until", "condition, timeout_ms, poll_interval_ms（本地轮询，不调模型）"},
                 {"capture_screen", "quality, maxWidth"},
-                {"request_confirmation", "reason, summary（高风险动作：暂停计划等用户确认）"}
+                {"request_confirmation", "reason, summary（确认门：暂停计划弹设备通知等用户确认）"},
+                {"_plan_fields", "based_on_state_version（来自 agent_get_state 的 state_version，过期返回 STALE_PLAN）、"
+                        + "based_on_state_hash（可选）、risk（仅提示，设备端按 RiskPolicy 独立判定，不能降级）"}
         };
         for (String[] row : table) {
             sb.append("· ").append(row[0]).append("：").append(row[1]).append('\n');
         }
+        sb.append("风险确认（设备端 RiskPolicy）：发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high，"
+                + "逐动作确认（agent_confirm_action 绑定 task_id+plan_id+action_id+action_digest+有效期，单次有效）；"
+                + "通用 click_node / tap / swipe 至少 medium，不按低风险处理。");
         JSONArray arr = new JSONArray();
         for (String t : AgentModels.ACTION_WHITELIST) arr.put(t);
         return sb.toString();

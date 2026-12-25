@@ -9,15 +9,15 @@
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
 - **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入）
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，MCP 页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
-- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消
-- **轨迹库（技能层）**：计划执行成功自动录制轨迹；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；支持失败自动复位重试（auto_reset_retry）
+- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理
+- **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本；「操控」页可设**循环次数**，回放时按次数重复、可随时点「停止」中断）
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「MCP」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.19，共 31 个）
+## MCP 工具一览（v1.20，共 34 个）
 
 **基础操控**
 
@@ -42,20 +42,22 @@
 
 | 工具 | 说明 |
 |---|---|
-| `agent_execute_plan` | 提交 ActionPlan（带 selector 定位、wait_until 验证、失败即停），手机端本地连续执行；支持 `display="virtual"`（虚拟屏感知走 dumpsys+OCR，动作走按屏 input/am start） |
-| `agent_get_state` | 当前前台应用 + 可见文本 + 可用动作白名单（AI 规划依据） |
-| `agent_get_trace` | 查看历史执行轨迹（每步状态/耗时），失败定位 |
-| `agent_task_status` / `agent_cancel_task` | 并发查询执行进度 / 取消执行中的计划 |
+| `agent_execute_plan` | 提交 ActionPlan（须带 `based_on_state_version`，selector 定位、wait_until 验证、失败即停），手机端本地连续执行；同屏互斥、状态过期返回 `STALE_PLAN`、高风险动作逐动作授权；支持 `display="virtual"`（虚拟屏感知走 dumpsys+OCR，动作走按屏 input/am start） |
+| `agent_get_state` | 当前前台应用 + 可见文本 + `state_version`（内容不变复用、变化才递增）+ 动作白名单（AI 规划依据） |
+| `agent_get_trace` | 查看历史执行轨迹（每步状态/分段耗时），失败定位 |
+| `agent_task_status` / `agent_cancel_task` | 并发查询执行进度/占用/待确认 / 取消执行中的计划（可校验 display） |
+| `agent_confirm_action` | 动作级确认授权：绑定 task_id + plan_id + action_id + 摘要，单次消费、有效期可控 |
+| `agent_metrics` | 端到端指标：成功率、任务耗时 P50/P95、动作/等待/验证耗时、MCP 往返、截图、互斥/过期/确认/重规划次数 |
 | `debug_shizuku_apps` | 检查 Shizuku 授权状态 |
 
 **轨迹库（技能层）**
 
 | 工具 | 说明 |
 |---|---|
-| `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹） |
-| `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符） |
-| `agent_skill_run` | 传参秒级重放技能；声明 `auto_reset_retry` 的技能失败后自动强杀冷启动重跑 |
-| `agent_skill_delete` | 删除技能 |
+| `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹），含版本/重放/连败/脱敏/过期信息 |
+| `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符，可配 `precondition`/`max_replays`/`max_fail_streak`/`total_timeout_ms`） |
+| `agent_skill_run` | 传参秒级重放技能；校验参数/过期/重放上限/熔断/前置条件，副作用动作重走风险确认；`auto_reset_retry` 仅对无副作用技能生效 |
+| `agent_skill_delete` / `agent_skill_cleanup` | 删除技能 / 清理过期与超量的 recorded 轨迹 |
 
 ## 快速开始
 

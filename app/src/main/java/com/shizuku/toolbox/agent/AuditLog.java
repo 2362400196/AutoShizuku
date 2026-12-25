@@ -71,4 +71,61 @@ public final class AuditLog {
         }
         return text.charAt(0) + "…" + "(" + text.length() + "字)";
     }
+
+    /** 键名是否属于敏感字段（密码/验证码/令牌/支付/身份信息等） */
+    public static boolean isSensitiveKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return false;
+        }
+        String k = key.toLowerCase(Locale.US);
+        String[] hints = {"password", "passwd", "pwd", "passcode", "otp", "verify_code",
+                "verifycode", "sms_code", "smscode", "token", "secret", "apikey", "api_key",
+                "credit", "cvv", "card_no", "cardno", "idcard", "id_card", "bank", "account",
+                "密码", "验证码", "令牌", "银行卡", "卡号", "身份证", "支付", "手机号", "邮箱"};
+        for (String h : hints) {
+            if (k.contains(h)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 深拷贝参数并脱敏敏感字段（密码/验证码/令牌/支付/身份信息等），
+     * 无法判断的键保留原值；供审计与轨迹录制使用。
+     */
+    public static JSONObject sanitizeArgs(JSONObject args) {
+        if (args == null) {
+            return new JSONObject();
+        }
+        JSONObject out = new JSONObject();
+        try {
+            java.util.Iterator<String> it = args.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                Object v = args.opt(k);
+                if (isSensitiveKey(k)) {
+                    out.put(k, "***");
+                } else if (v instanceof JSONObject) {
+                    out.put(k, sanitizeArgs((JSONObject) v));
+                } else if (v instanceof org.json.JSONArray) {
+                    org.json.JSONArray arr = (org.json.JSONArray) v;
+                    org.json.JSONArray na = new org.json.JSONArray();
+                    for (int i = 0; i < arr.length(); i++) {
+                        Object item = arr.opt(i);
+                        na.put(item instanceof JSONObject ? sanitizeArgs((JSONObject) item)
+                                : item instanceof String ? maskText((String) item) : item);
+                    }
+                    out.put(k, na);
+                } else if (v instanceof String) {
+                    String sv = (String) v;
+                    out.put(k, sv.length() > 120 ? maskText(sv) : sv);
+                } else {
+                    out.put(k, v);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
 }

@@ -92,12 +92,19 @@ public final class AgentConfirmation {
     public static boolean respond(String taskId, String actionId, boolean grant) {
         Pending p = PENDING.get(taskId + "|" + actionId);
         if (p == null) {
-            // 只给 taskId 也允许（上游可能不知道 actionId）
+            // 只给 taskId（上游可能不知道 actionId）：仅当该任务只有一个等待中的确认时允许，
+            // 避免一个应答误放行同任务的多个不同动作
+            Pending only = null;
+            int count = 0;
             for (Pending q : PENDING.values()) {
                 if (q.taskId.equals(taskId)) {
-                    q.respond(grant);
-                    return true;
+                    only = q;
+                    count++;
                 }
+            }
+            if (count == 1) {
+                only.respond(grant);
+                return true;
             }
             return false;
         }

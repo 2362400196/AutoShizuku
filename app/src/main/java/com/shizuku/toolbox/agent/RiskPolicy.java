@@ -1,0 +1,422 @@
+package com.shizuku.toolbox.agent;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+
+/**
+ * 设备端风险策略（第二轮改造 P0-1）：
+ * 由设备端根据动作类型、目标应用、目标控件语义、参数与任务上下文独立计算风险等级。
+ *
+ * 规则：
+ * - 模型输出的 action.risk 只是提示（仅记录到 model_risk），不能降低设备端判定结果；
+ * - 无法可靠判断语义的通用 click_node / tap / swipe 不会简单认定为 low；
+ * - 发送、删除、支付、转账、发布、授权、敏感输入等动作固定判为 high，需逐动作确认；
+ * - request_confirmation 本身是确认门，不是风险动作（requiresConfirmation=false）。
+ */
+public final class RiskPolicy {
+
+    public static final String LOW = "low";
+    public static final String MEDIUM = "medium";
+    public static final String HIGH = "high";
+
+    /** 具有外部副作用的语义关键词（命中即 high） */
+    private static final String[] SIDE_EFFECT_WORDS = {
+            "发送", "发送给", "发给", "立即发送", "确认发送",
+            "删除", "移除", "清空", "卸载", "注销", "退出登录", "退出账号", "解绑",
+            "支付", "付款", "确认支付", "立即支付", "去支付", "购买", "下单", "提交订单",
+            "结算", "转账", "汇款", "提现", "充值", "打赏", "发红包",
+            "发布", "发表", "分享", "转发", "评论", "提交", "保存修改", "确认修改",
+            "授权", "授予", "允许", "同意并", "开通", "续费", "订阅", "修改密码", "重置密码",
+            "拉黑", "举报", "加入黑名单", "清除数据", "格式化",
+            "send", "delete", "remove", "pay", "payment", "transfer", "publish", "post",
+            "share", "submit", "grant", "allow", "uninstall", "logout", "checkout", "buy now"
+    };
+
+    /** 敏感输入语义（input_text 命中即 high） */
+    private static final String[] SENSITIVE_INPUT_WORDS = {
+            "密码", "验证码", "支付密码", "取款密码", "短信验证码",
+            "身份证", "银行卡", "卡号", "有效期", "安全码", "cvv", "口令", "私钥", "助记词",
+            "password", "passwd", "passcode", "otp", "verify code", "verification code"
+    };
+
+    /** 支付/金融类应用包名特征：在这些应用内输入或点击默认提高风险 */
+    private static final String[] SENSITIVE_PACKAGE_HINTS = {
+            "alipay", "tenpay", "wallet", "unionpay", "bank", "pay", "ccb", "icbc",
+            "cmb", "abc", "boc", "psbc", "cebbank", "spdb", "cgb", "hxb"
+    };
+
+    public static final class Decision {
+        public String actionId = "";
+        public String type = "";
+        /** 设备端判定等级（最终依据，忽略模型 risk 的降级） */
+        public String level = LOW;
+        /** 模型声明值，仅作审计提示 */
+        public String modelRisk = "";
+        /** 是否需要动作级用户确认（high 且非 request_confirmation） */
+        public boolean requiresConfirmation;
+        /** 是否具有外部副作用（发送/删除/支付/发布/授权/敏感输入等） */
+        public boolean sideEffect;
+        /** 是否无法判断语义（通用 click_node / 纯坐标动作等） */
+        public boolean semanticUnknown;
+        /** 命中的敏感应用包名（可空） */
+        public String foregroundPackage = "";
+        public List<String> reasons = new ArrayList<>();
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("action_id", actionId);
+                o.put("type", type);
+                o.put("policy_risk", level);
+                if (modelRisk != null && !modelRisk.isEmpty()) {
+                    o.put("model_risk", modelRisk);
+                }
+                o.put("requires_confirmation", requiresConfirmation);
+                o.put("side_effect", sideEffect);
+                if (semanticUnknown) {
+                    o.put("semantic_unknown", true);
+                }
+                if (foregroundPackage != null && !foregroundPackage.isEmpty()) {
+                    o.put("foreground_package", foregroundPackage);
+                }
+                if (!reasons.isEmpty()) {
+                    JSONArray arr = new JSONArray();
+                    for (String r : reasons) {
+                        arr.put(r);
+                    }
+                    o.put("reasons", arr);
+                }
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
+    }
+
+    private RiskPolicy() {
+    }
+
+    /**
+     * 设备端独立判定一个动作的风险。
+     *
+     * @param a   动作
+     * @param ctx 可选上下文：foreground_package（当前前台应用包名）
+     */
+    public static Decision evaluate(AgentModels.Action a, JSONObject ctx) {
+        Decision d = new Decision();
+        if (a == null) {
+            return d;
+        }
+        d.actionId = a.id == null ? "" : a.id;
+        d.type = a.type == null ? "" : a.type;
+        d.modelRisk = a.risk == null ? "" : a.risk.toLowerCase(Locale.US);
+        String fg = ctx == null ? "" : ctx.optString("foreground_package", "").trim();
+        d.foregroundPackage = fg;
+        boolean sensitiveApp = isSensitivePackage(fg);
+
+        switch (d.type) {
+            case "request_confirmation":
+                // 确认门动作本身：由设备通知等待用户应答，不要求额外 grant
+                d.level = HIGH;
+                d.requiresConfirmation = false;
+                d.reasons.add("确认门动作：暂停计划等待用户确认");
+                break;
+            case "launch_app":
+                d.level = LOW;
+                break;
+            case "find_node":
+            case "wait_until":
+            case "capture_screen":
+            case "press_back":
+                d.level = LOW;
+                break;
+            case "scroll":
+                d.level = MEDIUM;
+                d.semanticUnknown = true;
+                d.reasons.add("滚动可能触发列表中的可点击项，语义不完全可控");
+                break;
+            case "tap":
+            case "swipe":
+                d.level = MEDIUM;
+                d.semanticUnknown = true;
+                d.reasons.add("坐标动作无法判断目标语义，不按低风险处理");
+                break;
+            case "input_text": {
+                String text = a.argString("text", "");
+                String selLabel = selectorLabel(a.selector);
+                boolean submit = a.argBool("submit", false);
+                if (submit) {
+                    d.level = HIGH;
+                    d.sideEffect = true;
+                    d.reasons.add("input_text 带 submit=true，回车可能直接发送/提交");
+                } else if (mentionsSensitiveInput(text) || mentionsSensitiveInput(selLabel)) {
+                    d.level = HIGH;
+                    d.sideEffect = true;
+                    d.reasons.add("输入内容或目标控件疑似密码/验证码/银行卡等敏感信息");
+                } else if (sensitiveApp) {
+                    d.level = HIGH;
+                    d.sideEffect = true;
+                    d.reasons.add("在前台敏感应用（" + fg + "）中输入文本");
+                } else {
+                    d.level = MEDIUM;
+                    d.reasons.add("文本输入可能改变应用状态，至少按中风险处理");
+                }
+                break;
+            }
+            case "click_node":
+            case "long_click_node": {
+                String label = selectorLabel(a.selector);
+                boolean semanticUnknown = label.trim().isEmpty();
+                // 资源 id 中的语义线索（如 btn_send / delete / pay）也纳入判定
+                String resource = a.selector == null || a.selector.resourceId == null
+                        ? "" : a.selector.resourceId;
+                String probe = (label + " " + resource).toLowerCase(Locale.US);
+                if (mentionsSideEffect(probe)) {
+                    d.level = HIGH;
+                    d.sideEffect = true;
+                    d.reasons.add("目标控件语义命中高风险关键词（发送/删除/支付/发布/授权等）");
+                } else if (semanticUnknown) {
+                    d.level = MEDIUM;
+                    d.semanticUnknown = true;
+                    d.reasons.add("通用 click_node 无法判断目标语义，不按低风险处理");
+                } else if (sensitiveApp) {
+                    d.level = HIGH;
+                    d.sideEffect = true;
+                    d.reasons.add("在前台敏感应用（" + fg + "）中点击控件");
+                } else {
+                    d.level = MEDIUM;
+                    d.reasons.add("控件语义未命中高风险关键词，按中风险处理");
+                }
+                break;
+            }
+            default:
+                // 未知类型由 PlanValidator 拒绝；这里按最保守处理
+                d.level = HIGH;
+                d.sideEffect = true;
+                d.reasons.add("未识别的动作类型，按高风险处理");
+                break;
+        }
+
+        // 模型 risk 仅作为提示：不参与降级；仅记录到 modelRisk 供审计
+        // 模型声明 high 时也不强制提升（设备端判定已独立完成），但记录差异
+        d.requiresConfirmation = HIGH.equals(d.level) && !"request_confirmation".equals(d.type);
+        return d;
+    }
+
+    /** 是否属于支付/金融类应用 */
+    public static boolean isSensitivePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) {
+            return false;
+        }
+        String p = pkg.toLowerCase(Locale.US);
+        for (String hint : SENSITIVE_PACKAGE_HINTS) {
+            if (p.contains(hint)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 文本是否命中副作用关键词 */
+    public static boolean mentionsSideEffect(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        String s = text.toLowerCase(Locale.US);
+        for (String w : SIDE_EFFECT_WORDS) {
+            if (s.contains(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 文本是否命中敏感输入关键词 */
+    public static boolean mentionsSensitiveInput(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        String s = text.toLowerCase(Locale.US);
+        for (String w : SENSITIVE_INPUT_WORDS) {
+            if (s.contains(w)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 提取 selector 语义标签（text / text_contains / desc / resource_id） */
+    public static String selectorLabel(AgentModels.Selector s) {
+        if (s == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (s.text != null) sb.append(s.text).append(' ');
+        if (s.textContains != null) sb.append(s.textContains).append(' ');
+        if (s.contentDescription != null) sb.append(s.contentDescription).append(' ');
+        return sb.toString().trim();
+    }
+
+    /** 判断一组动作模板中是否含副作用/需确认动作（技能录制与重放保护用） */
+    public static boolean stepsContainSideEffects(JSONArray steps, String appPackage) {
+        if (steps == null) {
+            return false;
+        }
+        JSONObject ctx = new JSONObject();
+        try {
+            ctx.put("foreground_package", appPackage == null ? "" : appPackage);
+        } catch (Exception ignored) {
+        }
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject o = steps.optJSONObject(i);
+            if (o == null) {
+                continue;
+            }
+            try {
+                AgentModels.Action a = AgentModels.parseAction(o, i);
+                Decision d = evaluate(a, ctx);
+                if (d.sideEffect || d.requiresConfirmation) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** 动作摘要文本（给用户看，input_text 脱敏） */
+    public static String summary(AgentModels.Action a) {
+        if (a == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(a.type == null ? "?" : a.type);
+        if (a.selector != null) {
+            String desc = a.selector.describe();
+            if (!desc.isEmpty()) {
+                sb.append(" [").append(desc).append(']');
+            }
+        }
+        switch (a.type == null ? "" : a.type) {
+            case "input_text":
+                sb.append(" text=\"").append(AuditLog.maskText(a.argString("text", ""))).append('"');
+                if (a.argBool("submit", false)) sb.append(" submit=true");
+                break;
+            case "tap":
+            case "long_press":
+                sb.append(" (").append(a.argInt("x", 0)).append(',').append(a.argInt("y", 0)).append(')');
+                break;
+            case "swipe":
+                sb.append(" (").append(a.argInt("x1", 0)).append(',').append(a.argInt("y1", 0))
+                        .append(")→(").append(a.argInt("x2", 0)).append(',').append(a.argInt("y2", 0)).append(')');
+                break;
+            case "launch_app": {
+                String pkg = a.argString("package", "");
+                String app = a.argString("app", "");
+                sb.append(" ").append(!pkg.isEmpty() ? pkg : app);
+                break;
+            }
+            default:
+                break;
+        }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------ 动作摘要（grant 绑定）
+
+    /**
+     * 动作内容摘要（SHA-256）：绑定 id / type / args / selector / pre&postcondition。
+     * 任一参数被替换都会改变摘要，旧确认随之失效。
+     */
+    public static String actionDigest(AgentModels.Action a) {
+        if (a == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("id=").append(a.id == null ? "" : a.id).append('\n');
+        sb.append("type=").append(a.type == null ? "" : a.type).append('\n');
+        sb.append("args=").append(canonical(a.args == null ? new JSONObject() : a.args)).append('\n');
+        sb.append("selector=").append(a.selector == null ? "" : canonical(a.selector.toJson())).append('\n');
+        sb.append("pre=").append(a.precondition == null ? "" : canonical(a.precondition.toJson())).append('\n');
+        sb.append("post=").append(a.postcondition == null ? "" : canonical(a.postcondition.toJson())).append('\n');
+        return sha256(sb.toString());
+    }
+
+    /** 稳定序列化：对象键按字典序排序（用于摘要，避免键顺序影响） */
+    public static String canonical(Object v) {
+        if (v == null || v == JSONObject.NULL) {
+            return "null";
+        }
+        if (v instanceof JSONObject) {
+            JSONObject o = (JSONObject) v;
+            TreeMap<String, Object> map = new TreeMap<>();
+            Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                map.put(k, o.opt(k));
+            }
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<String, Object> e : map.entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(JSONObject.quote(e.getKey())).append(':').append(canonical(e.getValue()));
+            }
+            return sb.append('}').toString();
+        }
+        if (v instanceof JSONArray) {
+            JSONArray arr = (JSONArray) v;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(canonical(arr.opt(i)));
+            }
+            return sb.append(']').toString();
+        }
+        if (v instanceof String) {
+            return JSONObject.quote((String) v);
+        }
+        if (v instanceof Number || v instanceof Boolean) {
+            return String.valueOf(v);
+        }
+        return JSONObject.quote(String.valueOf(v));
+    }
+
+    public static String sha256(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(d.length * 2);
+            for (byte b : d) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 摘要短码（给用户/日志看的 12 位前缀） */
+    public static String shortDigest(String digest) {
+        if (digest == null) {
+            return "";
+        }
+        return digest.length() <= 12 ? digest : digest.substring(0, 12);
+    }
+
+    /** 供调试打印 */
+    public static List<String> wordLists() {
+        List<String> l = new ArrayList<>();
+        Collections.addAll(l, SIDE_EFFECT_WORDS);
+        return l;
+    }
+}

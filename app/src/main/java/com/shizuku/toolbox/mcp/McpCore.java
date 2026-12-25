@@ -16,8 +16,12 @@ import com.shizuku.toolbox.Automation;
 import com.shizuku.toolbox.BuildConfig;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.agent.ActionGrants;
 import com.shizuku.toolbox.agent.AgentModels;
 import com.shizuku.toolbox.agent.AgentRuntime;
+import com.shizuku.toolbox.agent.AuditLog;
+import com.shizuku.toolbox.agent.RiskPolicy;
+import com.shizuku.toolbox.agent.RuntimeMetrics;
 import com.shizuku.toolbox.agent.AgentConfirmation;
 import com.shizuku.toolbox.agent.ConditionEvaluator;
 import com.shizuku.toolbox.agent.PerceptionProvider;
@@ -92,17 +96,23 @@ public final class McpCore {
     private static final String INSTRUCTIONS =
             "此 MCP 服务运行在一台 Android 手机上，通过 Shizuku 以 shell 身份执行截屏与输入注入，可操控任意前台应用完成 UI 自动化。"
                     + "推荐主路径（Agent Runtime，延迟最低）：① 先 agent_skill_list 查轨迹库（设备端 SQLite），命中参数化技能则 agent_skill_run 本地秒级重放，不必重新规划；"
-                    + "② 未命中先用 agent_get_state 获取真实设备状态（前台应用、可见文本、动作白名单；可传 selector 细看节点、screenshot=true 拿截图、since_version 查变更）；"
-                    + "③ 基于状态用 agent_execute_plan 提交一份 5~8 步的 ActionPlan（protocol_version 1.0）：每个动作带 timeout_ms 与 postcondition，"
-                    + "手机端本地连续执行并逐步验证，条件不满足自动停止并返回 current_state 供你重新规划；"
+                    + "② 未命中先用 agent_get_state 获取真实设备状态（前台应用、可见文本、state_version、state_hash、动作白名单；可传 selector 细看节点、screenshot=true 拿截图、since_version 查变更）；"
+                    + "③ 基于状态用 agent_execute_plan 提交一份 5~8 步的 ActionPlan（protocol_version 1.0）：必须带 based_on_state_version（取自 agent_get_state 的 state_version，可选 based_on_state_hash），"
+                    + "每个动作带 timeout_ms 与 postcondition；手机端本地连续执行并逐步验证，条件不满足自动停止并返回 current_state 供你重新规划；状态已变化时返回 STALE_PLAN（不执行任何动作）；"
                     + "③ 用 wait_until(condition) 等待页面加载，不要固定 sleep；优先用 click_node(selector) 操作控件，tap 坐标只作视觉兜底；"
                     + "④ 用 agent_verify_condition 或计划 completion 确认任务真的完成；"
-                    + "⑤ 发送/删除/支付等高风险动作：置 risk=high 先征求用户同意，得到同意后置 confirmed=true 提交；"
+                    + "⑤ 风险确认由设备端 RiskPolicy 独立判定（发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high；模型 risk 字段只是提示，不能降级；通用 click_node/tap/swipe 至少 medium）；"
+                    + "返回 NEED_CONFIRMATION 时向用户逐条展示 pending_confirmations 的 action_summary，取得同意后逐个调用 agent_confirm_action(task_id, plan_id, action_id, action_digest) 登记授权（绑定动作摘要、默认 120 秒有效、单次消费），"
+                    + "再原样重发同一计划（相同 task_id 与 plan_id）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
                     + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
+                    + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
                     + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
                     + "② 技能/计划失败时严禁直接报告放弃：返回体自带 current_state（真实前台与可见文本），必须基于它重新规划续作，一次失败不等于任务失败；"
-                    + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑，无需云端干预。"
+                    + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑；但含发送/删除/支付/发布等副作用动作的技能不会自动重放，必须逐动作确认。"
+                    + "④ 轨迹库：recorded 轨迹默认脱敏（input_text 原文替换为 {text} 占位符，不落库；保留 7 天，超出自动清理）；保存输入原文需显式传 save_input_text=true；"
+                    + "agent_skill_run 重放前会校验参数完整性、页面前置条件（precondition）与所属应用，不匹配返回 SKILL_PRECONDITION_FAILED；"
+                    + "连续失败过多会熔断（SKILL_CIRCUIT_OPEN），重放次数超限返回 SKILL_REPLAY_LIMIT；用 agent_skill_cleanup 清理过期 recorded 轨迹，agent_metrics 查看端到端指标。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
@@ -360,24 +370,27 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(low/medium/high)。计划建议 5~8 步；高风险动作需 confirmed=true。执行成功时第 4 项工具结果说明如何结束，条件不满足时返回 current_state 帮助你重规划。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest），需用 agent_confirm_action 逐动作确认后原样重发；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"plan\": {"
             + "        \"type\": \"object\","
-            + "        \"description\": \"ActionPlan JSON：{protocol_version:'1.0', task_id, plan_id, goal, confirmed?, actions:[{id,type,args,selector?,precondition?,postcondition?,timeout_ms?,retry?,on_failure?,risk?}], completion?}\","
+            + "        \"description\": \"ActionPlan JSON：{protocol_version:'1.0', task_id, plan_id, goal, based_on_state_version, based_on_state_hash?, actions:[{id,type,args,selector?,precondition?,postcondition?,timeout_ms?,retry?,on_failure?,risk?}], completion?}\","
             + "        \"properties\": {"
             + "          \"protocol_version\": {\"type\": \"string\", \"const\": \"1.0\"},"
             + "          \"task_id\": {\"type\": \"string\"},"
             + "          \"plan_id\": {\"type\": \"string\"},"
             + "          \"goal\": {\"type\": \"string\"},"
-            + "          \"confirmed\": {\"type\": \"boolean\", \"description\": \"true 表示用户已确认计划中所有 high 风险动作\"},"
+            + "          \"based_on_state_version\": {\"type\": \"integer\", \"description\": \"必填：计划所基于的 state_version（agent_get_state 返回值）；与当前不一致返回 STALE_PLAN\"},"
+            + "          \"based_on_state_hash\": {\"type\": \"string\", \"description\": \"可选：计划所基于的 state_hash，提供时一并校验\"},"
+            + "          \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃的弱标记：不能放行任何高风险动作，必须逐动作 agent_confirm_action\"},"
             + "          \"actions\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
             + "          \"completion\": {\"type\": \"object\", \"description\": \"整段计划的完成条件（JSON 条件）\"}"
             + "        },"
-            + "        \"required\": [\"actions\"]"
+            + "        \"required\": [\"actions\", \"based_on_state_version\"]"
             + "      },"
+            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false，自动录制的轨迹会把 input_text 原文替换为 {text} 占位符；仅当用户明确同意保存输入原文时才传 true\"},"
             + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId。虚拟屏无控件树：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，click_node/find_node 不可用\"}"
             + "    },"
             + "    \"required\": [\"plan\"]"
@@ -395,7 +408,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_save\","
-            + "  \"description\": \"【轨迹库】教入/覆盖一条参数化技能。skill 对象：{skill_id(建议 'douyin.动作' 风格), app_package, intent_desc(一句话意图), params:[参数名], steps:[动作模板数组，可含 {param} 占位符，数值占位可放坐标], verify:{终态校验条件}, notes?}。steps 中的动作结构与 agent_execute_plan 的 actions 相同。\","
+            + "  \"description\": \"【轨迹库】教入/覆盖一条参数化技能（覆盖会递增版本号并重置重放计数/熔断）。skill 对象：{skill_id(建议 'douyin.动作' 风格), app_package, intent_desc(一句话意图), params:[参数名], steps:[动作模板数组，可含 {param} 占位符，数值占位可放坐标], verify:{终态校验条件}, precondition?:{页面前置条件}, total_timeout_ms?, max_replays?, max_fail_streak?, notes?}。steps 中的动作结构与 agent_execute_plan 的 actions 相同。含发送/删除/支付等副作用动作的技能不会自动重跑（auto_reset_retry 无效），重放需逐动作确认。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -406,8 +419,12 @@ public final class McpCore {
             + "        \"params\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},"
             + "        \"steps\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
             + "        \"verify\": {\"type\": \"object\"},"
+            + "        \"precondition\": {\"type\": \"object\", \"description\": \"可选：重放前必须满足的页面条件（结构同 postcondition），不匹配返回 SKILL_PRECONDITION_FAILED\"},"
+            + "        \"total_timeout_ms\": {\"type\": \"integer\", \"description\": \"可选：单次重放总超时上限（毫秒）\"},"
+            + "        \"max_replays\": {\"type\": \"integer\", \"description\": \"可选：最大重放次数，默认 50，超过返回 SKILL_REPLAY_LIMIT\"},"
+            + "        \"max_fail_streak\": {\"type\": \"integer\", \"description\": \"可选：连续失败熔断阈值，默认 3，达到后返回 SKILL_CIRCUIT_OPEN\"},"
             + "        \"notes\": {\"type\": \"string\"},"
-            + "        \"auto_reset_retry\": {\"type\": \"boolean\", \"description\": \"失败后自动强杀目标应用冷启动重跑一次。仅无副作用技能（搜索/浏览/进主页）设 true；含点赞/发送等有副作用步骤的技能不要开启，避免重复执行\"}"
+            + "        \"auto_reset_retry\": {\"type\": \"boolean\", \"description\": \"失败后自动强杀目标应用冷启动重跑一次。仅无副作用技能（搜索/浏览/进主页）设 true；含发送/删除/点赞等副作用动作的技能该配置会被忽略\"}"
             + "      }, \"required\": [\"skill_id\", \"steps\"]}"
             + "    },"
             + "    \"required\": [\"skill\"]"
@@ -415,13 +432,16 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_run\","
-            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数替换 → 走计划执行公共路径 → 成功/失败回写统计。等价于 agent_execute_plan 但无需重新构造计划，命中即秒级重放。支持 display 参数（virtual=虚拟屏执行，语义同 agent_execute_plan）。\","
+            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数完整性/前置条件/重放上限校验 → 参数替换 → 走计划执行公共路径 → 回写统计。前置不匹配返回 SKILL_PRECONDITION_FAILED，连续失败熔断返回 SKILL_CIRCUIT_OPEN，超重放次数返回 SKILL_REPLAY_LIMIT。高风险/副作用动作需先用 agent_confirm_action 逐动作授权（默认确定性 task_id/plan_id，便于授权后原样重发）。支持 display 参数。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"skill_id\": {\"type\": \"string\"},"
-            + "      \"params\": {\"type\": \"object\", \"description\": \"参数值，键对应 steps 中的 {param} 占位符；数值可直接替换为坐标等\"},"
-            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"技能内含 high 风险动作时需 true\"},"
+            + "      \"params\": {\"type\": \"object\", \"description\": \"参数值，键对应 steps 中的 {param} 占位符；数值可直接替换为坐标等；技能声明的 params 必须齐全\"},"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"可选：指定 task_id（重复执行副作用技能时传新的 task_id/plan_id 以触发新的确认流程）\"},"
+            + "      \"plan_id\": {\"type\": \"string\", \"description\": \"可选：指定 plan_id\"},"
+            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃的弱标记：不能放行高风险动作，需逐动作 agent_confirm_action\"},"
+            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false，自动录制脱敏（input_text 不保存原文）\"},"
             + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId\"}"
             + "    },"
             + "    \"required\": [\"skill_id\"]"
@@ -439,8 +459,18 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_skill_cleanup\","
+            + "  \"description\": \"【轨迹库】清理 recorded 自动录制轨迹：默认删除已过期（7 天）与超过 40 条的旧记录；taught 技能不受影响。可传 keep_days 额外删除超过该天数的 recorded 轨迹。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"keep_days\": {\"type\": \"integer\", \"description\": \"可选：只保留最近 N 天的 recorded 轨迹（默认按 7 天过期规则清理）\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_get_state\","
-            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，不要臆测页面。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
+            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、state_version（状态版本，内容不变则复用同一版本，内容变化才递增）、state_hash（内容指纹）与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，并把 state_version 原样填入计划的 based_on_state_version。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -448,6 +478,31 @@ public final class McpCore {
             + "      \"selector\": {\"type\": \"object\", \"description\": \"可选：按 selector 返回匹配节点详情（text/resource_id/bounds/clickable 等），支持 index 指定第 N 个\"},"
             + "      \"screenshot\": {\"type\": \"boolean\", \"description\": \"可选：true 时附带一张压缩截图（默认 maxWidth 640）\"},"
             + "      \"since_version\": {\"type\": \"integer\", \"description\": \"可选：返回 changed=true/false 表示自该状态版本以来页面内容是否变化\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_confirm_action\","
+            + "  \"description\": \"【风险确认】登记一条动作级确认授权（第二轮改造）：用户同意后才可调用。必须绑定 task_id、plan_id、action_id 与动作内容摘要 action_digest（全部来自 NEED_CONFIRMATION 返回的 pending_confirmations）；授权默认 120 秒有效（最长 600 秒）、单次消费、只对该动作生效，动作参数被替换后摘要变化即失效。确认后原样重发同一计划（相同 task_id/plan_id）即可执行该动作。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"待确认任务的 task_id\"},"
+            + "      \"plan_id\": {\"type\": \"string\", \"description\": \"待确认计划的 plan_id\"},"
+            + "      \"action_id\": {\"type\": \"string\", \"description\": \"要放行的动作 id\"},"
+            + "      \"action_digest\": {\"type\": \"string\", \"description\": \"该动作的内容摘要（pending_confirmations[].action_digest）\"},"
+            + "      \"ttl_ms\": {\"type\": \"integer\", \"description\": \"可选：授权有效期（毫秒），默认 120000，最大 600000\"}"
+            + "    },"
+            + "    \"required\": [\"task_id\", \"action_id\", \"action_digest\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_metrics\","
+            + "  \"description\": \"端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、DEVICE_BUSY/STALE_PLAN/NEED_CONFIRMATION/确认结果/重规划事件/技能重放次数。可选 action=reset 重置统计。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"action\": {\"type\": \"string\", \"enum\": [\"snapshot\", \"reset\"], \"description\": \"默认 snapshot 返回当前指标；reset 清零统计\"}"
             + "    }"
             + "  }"
             + "},"
@@ -465,23 +520,24 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_cancel_task\","
-            + "  \"description\": \"取消一个正在执行的任务计划（按 task_id）。执行中的 agent_execute_plan 会在当前步完成后尽快停止。\","
+            + "  \"description\": \"取消一个正在执行的任务计划（按 task_id）。执行中的 agent_execute_plan 会在当前步完成后尽快停止。可传 display 校验任务所属屏幕，不属于该 display 时拒绝取消（避免误取消其他任务）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
-            + "      \"task_id\": {\"type\": \"string\", \"description\": \"要取消的任务 ID\"}"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"要取消的任务 ID\"},"
+            + "      \"display\": {\"type\": \"string\", \"description\": \"可选：任务所在目标屏（校验用）；省略则不校验 display\"}"
             + "    },"
             + "    \"required\": [\"task_id\"]"
             + "  }"
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_task\","
-            + "  \"description\": \"应答设备上弹出的风险确认（request_confirmation 动作会暂停计划并弹手机通知）：grant=true 放行该动作，grant=false 拒绝并停止计划。用户也可直接在手机通知上点「确认执行/取消」。\","
+            + "  \"description\": \"应答设备上弹出的风险确认（request_confirmation 动作会暂停计划并弹手机通知）：grant=true 放行该动作，grant=false 拒绝并停止计划。用户也可直接在手机通知上点「确认执行/取消」。只放行该 request_confirmation 动作本身，不能授权计划内其他高风险动作（其他动作需 agent_confirm_action）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"task_id\": {\"type\": \"string\"},"
-            + "      \"action_id\": {\"type\": \"string\", \"description\": \"可省略：省略时应用到该任务所有待确认动作\"},"
+            + "      \"action_id\": {\"type\": \"string\", \"description\": \"可省略：省略时仅当该任务只有一个等待中的确认才应答\"},"
             + "      \"grant\": {\"type\": \"boolean\"}"
             + "    },"
             + "    \"required\": [\"task_id\", \"grant\"]"
@@ -489,7 +545,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_task_status\","
-            + "  \"description\": \"查询当前正在执行的 Agent 任务：task_id、goal、进行到第几步、当前动作类型；以及是否有等待中的风险确认。\","
+            + "  \"description\": \"查询 Agent 任务状态：全部运行中任务（task_id、display_id、goal、第几步、当前动作、状态 RUNNING/WAITING_CONFIRMATION、可取消性、开始时间），各 display 占用情况，等待中的设备确认与有效确认授权。\","
             + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
             + "},"
             + "{"
@@ -577,6 +633,7 @@ public final class McpCore {
     // ------------------------------------------------------------ 工具调用
 
     private JSONObject callTool(JSONObject params) throws JsonRpcError {
+        com.shizuku.toolbox.agent.RuntimeMetrics.incMcpCall();
         String name = params.optString("name", "");
         if (name.isEmpty()) {
             throw new JsonRpcError(-32602, "Invalid params: missing tool name");
@@ -588,15 +645,23 @@ public final class McpCore {
         JSONArray content;
         boolean isError = false;
         try {
-            if (name.startsWith("agent_") && !"agent_execute_plan".equals(name)
-                    && !"agent_skill_run".equals(name)) {
-                // 不进全局工具锁：执行中的计划（等待确认/长等待）需要被并发查询、应答与取消
-                if ("agent_cancel_task".equals(name)) {
+            if (name.startsWith("agent_")) {
+                // 不进全局工具锁：计划执行/等待确认/长等待需要被并发查询、应答与取消；
+                // 并发控制由 AgentRuntime 的 display 级互斥锁（DEVICE_BUSY）负责
+                if ("agent_execute_plan".equals(name)) {
+                    content = toolAgentExecutePlan(args);
+                } else if ("agent_skill_run".equals(name)) {
+                    content = toolAgentSkillRun(args);
+                } else if ("agent_cancel_task".equals(name)) {
                     content = toolAgentCancelTask(args);
                 } else if ("agent_confirm_task".equals(name)) {
                     content = toolAgentConfirmTask(args);
+                } else if ("agent_confirm_action".equals(name)) {
+                    content = toolAgentConfirmAction(args);
+                } else if ("agent_metrics".equals(name)) {
+                    content = toolAgentMetrics(args);
                 } else if ("agent_task_status".equals(name)) {
-                    content = toolAgentTaskStatus();
+                    content = toolAgentTaskStatus(args);
                 } else if ("agent_get_trace".equals(name)) {
                     content = toolAgentGetTrace(args);
                 } else if ("agent_get_state".equals(name)) {
@@ -609,6 +674,8 @@ public final class McpCore {
                     content = toolAgentSkillSave(args);
                 } else if ("agent_skill_delete".equals(name)) {
                     content = toolAgentSkillDelete(args);
+                } else if ("agent_skill_cleanup".equals(name)) {
+                    content = toolAgentSkillCleanup(args);
                 } else {
                     throw new ToolFailure("未知工具：" + name);
                 }
@@ -674,12 +741,6 @@ public final class McpCore {
                         break;
                     case "recording_delete":
                         content = toolRecordingDelete(args);
-                        break;
-                    case "agent_execute_plan":
-                        content = toolAgentExecutePlan(args);
-                        break;
-                    case "agent_skill_run":
-                        content = toolAgentSkillRun(args);
                         break;
                     default:
                         throw new ToolFailure("未知工具：" + name);
@@ -1078,11 +1139,16 @@ public final class McpCore {
                     + "参考 agent_get_state 返回的动作白名单说明）");
         }
         int display = displayIdFromArgs(args);
-        return formatPlanResult(executePlanJson(planJson, display));
+        boolean saveInputText = args.optBoolean("save_input_text", false);
+        return formatPlanResult(executePlanJson(planJson, display, saveInputText));
     }
 
-    /** 计划执行公共路径：解析 → 执行 → 成功自动录制轨迹。agent_execute_plan 与 agent_skill_run 共用 */
+    /** 计划执行公共路径：解析 → 执行 → 成功自动录制脱敏轨迹。agent_execute_plan 与 agent_skill_run 共用 */
     private JSONObject executePlanJson(JSONObject planJson, int display) throws Exception {
+        return executePlanJson(planJson, display, false);
+    }
+
+    private JSONObject executePlanJson(JSONObject planJson, int display, boolean saveInputText) throws Exception {
         // Shizuku 就绪检查下沉到动作层：request_confirmation / a11y 动作等
         // 不依赖 shell 的计划也能执行；shell 动作执行时自会返回 PERMISSION_DENIED
         AgentModels.ActionPlan plan;
@@ -1097,10 +1163,22 @@ public final class McpCore {
         } catch (Exception e) {
             throw new ToolFailure("计划执行异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
-        // 成功的计划自动录制进轨迹库（source=recorded，供后续提炼为技能）
+        // 成功的计划自动录制进轨迹库（source=recorded；input_text 原文默认不落库，仅替换为 {text}）
         if ("SUCCESS".equals(out.optString("final_status"))) {
             try {
-                TrajectoryStore.get().recordRun(planJson);
+                JSONObject rec = TrajectoryStore.get().recordRun(planJson, saveInputText);
+                if (rec != null && rec.length() > 0) {
+                    JSONObject brief = new JSONObject();
+                    brief.put("skill_id", rec.optString("skill_id", ""));
+                    brief.put("saved", rec.optBoolean("saved", false));
+                    brief.put("redacted", rec.optBoolean("redacted", true));
+                    brief.put("save_input_text", saveInputText);
+                    if (rec.has("params")) brief.put("params", rec.optJSONArray("params"));
+                    if (rec.has("expires_ms")) brief.put("expires_ms", rec.optLong("expires_ms", 0));
+                    if (rec.has("note")) brief.put("note", rec.optString("note"));
+                    if (rec.has("error")) brief.put("error", rec.optString("error"));
+                    out.put("recording", brief);
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "recordRun failed", t);
             }
@@ -1108,7 +1186,7 @@ public final class McpCore {
         return out;
     }
 
-    /** 技能执行：查库 → 参数替换 → 走计划执行公共路径 → 回写统计。参数支持 {param} 占位；数值参数可放坐标 */
+    /** 技能执行：查库 → 前置校验（参数完整性/保留期/重放次数/熔断/页面条件/所属应用）→ 参数替换 → 公共执行路径 → 回写统计 */
     private JSONArray toolAgentSkillRun(JSONObject args) throws Exception {
         String id = args.optString("skill_id", "").trim();
         if (id.isEmpty()) {
@@ -1124,58 +1202,238 @@ public final class McpCore {
         if (steps == null || steps.length() == 0) {
             throw new ToolFailure("技能 " + id + " 缺少 steps");
         }
-        JSONArray actions = TrajectoryStore.applyParams(steps, args.optJSONObject("params"));
-        long ts = System.currentTimeMillis();
+        JSONObject params = args.optJSONObject("params");
         int display = displayIdFromArgs(args);
-        JSONObject planJson = new JSONObject()
-                .put("protocol_version", "1.0")
-                .put("task_id", "skill-" + ts)
-                .put("plan_id", id.replace('/', '_') + "-r" + ts / 1000)
-                .put("goal", skill.optString("intent_desc", id))
-                .put("confirmed", args.optBoolean("confirmed", false))
-                .put("actions", actions);
-        JSONObject out = executePlanJson(planJson, display);
-        boolean success = "SUCCESS".equals(out.optString("final_status"));
 
-        // 失败自愈：技能声明 auto_reset_retry 时，强杀目标应用冷启动后自动重跑一次。
-        // 典型场景：热启动落在非预期页面（用户主页/搜索残留页），前置等待误判或失败。
-        // 仅对无副作用技能启用（教入时声明），避免重复执行点赞等有副作用步骤。
-        boolean retried = false;
-        if (!success && skill.optBoolean("auto_reset_retry", false)) {
-            String appPkg = skill.optString("app_package", "").trim();
-            if (!appPkg.isEmpty()) {
-                JSONArray stepsRetry = new JSONArray(steps.toString());
-                injectForceStop(stepsRetry, appPkg);
-                long ts2 = System.currentTimeMillis();
-                JSONArray actions2 = TrajectoryStore.applyParams(stepsRetry, args.optJSONObject("params"));
-                JSONObject planJson2 = new JSONObject()
-                        .put("protocol_version", "1.0")
-                        .put("task_id", "skill-" + ts2)
-                        .put("plan_id", id.replace('/', '_') + "-r" + ts2 / 1000)
-                        .put("goal", skill.optString("intent_desc", id))
-                        .put("confirmed", args.optBoolean("confirmed", false))
-                        .put("actions", actions2);
-                JSONObject out2 = executePlanJson(planJson2, display);
-                if ("SUCCESS".equals(out2.optString("final_status"))) {
-                    out = out2.put("auto_reset_retry", true);
-                    success = true;
-                    retried = true;
+        // 1) 参数完整性：技能声明的 params 必须齐全，缺参直接拒绝
+        List<String> missing = TrajectoryStore.missingParams(skill, params);
+        if (!missing.isEmpty()) {
+            return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                    "技能 " + id + " 缺少必填参数：" + missing
+                            + "（声明参数=" + skill.optJSONArray("params") + "）",
+                    new JSONObject().put("skill_id", id)
+                            .put("missing_params", new JSONArray(missing)), null);
+        }
+        // 2) 保留期
+        long expires = skill.optLong("expires_ms", 0L);
+        if (expires > 0 && System.currentTimeMillis() > expires) {
+            return skillRunFailure("SKILL_EXPIRED",
+                    "技能 " + id + " 已过保留期（expires_ms=" + expires + "），请重新录制或重新教入",
+                    new JSONObject().put("skill_id", id).put("expires_ms", expires), null);
+        }
+        // 3) 重放次数上限
+        int replayCount = skill.optInt("replay_count", 0);
+        int maxReplays = skill.optInt("max_replays", 0) > 0
+                ? skill.optInt("max_replays", 0) : TrajectoryStore.DEFAULT_MAX_REPLAYS;
+        if (replayCount >= maxReplays) {
+            return skillRunFailure("SKILL_REPLAY_LIMIT",
+                    "技能 " + id + " 已达最大重放次数 " + maxReplays
+                            + "（replay_count=" + replayCount + "）；如确需继续请重新教入新版本或调高 max_replays",
+                    new JSONObject().put("skill_id", id).put("replay_count", replayCount)
+                            .put("max_replays", maxReplays), null);
+        }
+        // 4) 连续失败熔断
+        int failStreak = skill.optInt("fail_streak", 0);
+        int maxFailStreak = skill.optInt("max_fail_streak", 0) > 0
+                ? skill.optInt("max_fail_streak", 0) : TrajectoryStore.DEFAULT_MAX_FAIL_STREAK;
+        if (failStreak >= maxFailStreak) {
+            return skillRunFailure("SKILL_CIRCUIT_OPEN",
+                    "技能 " + id + " 连续失败 " + failStreak + " 次（阈值 " + maxFailStreak
+                            + "），已熔断停止重放；请排查页面/参数或重新教入新版本（会重置熔断计数）",
+                    new JSONObject().put("skill_id", id).put("fail_streak", failStreak)
+                            .put("max_fail_streak", maxFailStreak), null);
+        }
+        // 5) 页面条件与所属应用（重放前重新校验，不信任录制时状态）
+        String appPkg = skill.optString("app_package", "").trim();
+        boolean startsWithLaunch = false;
+        JSONObject firstStep = steps.optJSONObject(0);
+        if (firstStep != null && "launch_app".equals(firstStep.optString("type", ""))) {
+            startsWithLaunch = true;
+        }
+        try {
+            String preStr = skill.optString("precondition", "").trim();
+            if (!preStr.isEmpty()) {
+                JSONObject preObj;
+                try {
+                    preObj = new JSONObject(preStr);
+                } catch (Exception pe) {
+                    preObj = null;
+                }
+                if (preObj != null) {
+                    AgentModels.Condition cond = AgentModels.parseCondition(preObj);
+                    if (!cond.isEmpty()) {
+                        Verifier.VerifyResult r = agentRuntime.verifier(display).verifyNow(cond);
+                        if (!r.success) {
+                            return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                                    "技能 " + id + " 页面前置条件不满足：" + r.detail,
+                                    new JSONObject().put("skill_id", id)
+                                            .put("precondition", preObj)
+                                            .put("detail", r.detail == null ? "" : r.detail),
+                                    safeSnapshot(display));
+                        }
+                    }
                 }
             }
+        } catch (AgentModels.ProtocolException pe) {
+            return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                    "技能 " + id + " 的 precondition 不合法：" + pe.getMessage(),
+                    new JSONObject().put("skill_id", id), safeSnapshot(display));
         }
-        store.recordResult(id, success);
-        JSONArray content = new JSONArray();
+        if (!appPkg.isEmpty() && !startsWithLaunch) {
+            PerceptionProvider.Snapshot cur = safeSnapshot(display);
+            String fg = cur == null || cur.foregroundPackage == null ? "" : cur.foregroundPackage;
+            if (!appPkg.equals(fg)) {
+                return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                        "技能 " + id + " 所属应用为 " + appPkg + "，当前前台为 "
+                                + (fg.isEmpty() ? "未知" : fg) + "，页面前置不匹配，拒绝直接重放",
+                        new JSONObject().put("skill_id", id)
+                                .put("expected_package", appPkg)
+                                .put("foreground_package", fg),
+                        cur);
+            }
+        }
+
+        // 6) 参数替换 + 组装计划（接受传入 task_id/plan_id 以支持确认后原样重发）
+        JSONArray actions = TrajectoryStore.applyParams(steps, params);
+        long ts = System.currentTimeMillis();
+        String taskId = args.optString("task_id", "").trim();
+        if (taskId.isEmpty()) {
+            taskId = "skill-" + ts;
+        }
+        String planId = args.optString("plan_id", "").trim();
+        if (planId.isEmpty()) {
+            planId = id.replace('/', '_') + "-r" + (ts / 1000);
+        }
+        JSONObject planJson = new JSONObject()
+                .put("protocol_version", "1.0")
+                .put("task_id", taskId)
+                .put("plan_id", planId)
+                .put("goal", skill.optString("intent_desc", id))
+                .put("actions", actions);
+        long basedVer = args.optLong("based_on_state_version", -1L);
+        if (basedVer >= 0) {
+            planJson.put("based_on_state_version", basedVer);
+        }
+
+        // 副作用技能保护：含发送/删除/支付/发布等动作的技能禁止冷启动自动重放
+        boolean sideEffects = RiskPolicy.stepsContainSideEffects(steps, appPkg)
+                || RiskPolicy.stepsContainSideEffects(steps, "");
+        boolean autoResetRequested = skill.optBoolean("auto_reset_retry", false);
+        boolean autoResetAllowed = autoResetRequested && !sideEffects && !appPkg.isEmpty();
+        boolean autoResetDisabled = autoResetRequested && sideEffects;
+
+        JSONObject out = executePlanJson(planJson, display, false);
+        String fs = out.optString("final_status", "");
+        JSONArray resArr = out.optJSONArray("results");
+        int doneSteps = resArr == null ? 0 : resArr.length();
+        boolean preReject = "STALE_PLAN".equals(fs) || "DEVICE_BUSY".equals(fs)
+                || "DUPLICATE_PLAN".equals(fs) || "INVALID_PLAN".equals(fs)
+                || ("NEED_CONFIRMATION".equals(fs) && doneSteps == 0);
+        boolean success = "SUCCESS".equals(fs);
+
+        // 失败自愈：仅无副作用技能且非前置拒绝时，强杀目标应用冷启动后自动重跑一次
+        boolean retried = false;
+        if (!success && !preReject && autoResetAllowed) {
+            JSONArray stepsRetry = new JSONArray(steps.toString());
+            injectForceStop(stepsRetry, appPkg);
+            JSONArray actions2 = TrajectoryStore.applyParams(stepsRetry, params);
+            long ts2 = System.currentTimeMillis();
+            JSONObject planJson2 = new JSONObject()
+                    .put("protocol_version", "1.0")
+                    .put("task_id", taskId + "-reset" + ts2)
+                    .put("plan_id", planId + "-reset" + ts2)
+                    .put("goal", skill.optString("intent_desc", id))
+                    .put("actions", actions2);
+            JSONObject out2 = executePlanJson(planJson2, display, false);
+            if ("SUCCESS".equals(out2.optString("final_status"))) {
+                out = out2.put("auto_reset_retry", true);
+                success = true;
+                retried = true;
+            } else {
+                out.put("auto_reset_retry_error", out2.optString("error", out2.optString("final_status", "")));
+            }
+        }
+        if (autoResetDisabled) {
+            out.put("auto_reset_retry_disabled", "side_effect_skill");
+        }
+
+        // 7) 回写统计（前置拒绝不计入重放次数/失败熔断）
+        JSONObject stats = new JSONObject();
+        if (!preReject) {
+            stats = store.recordReplayResult(id, success);
+            RuntimeMetrics.recordSkillReplay();
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("技能执行 ").append(id)
                 .append("：final_status=").append(out.optString("final_status", "?"))
-                .append(retried ? "（首次失败后已自动复位重试成功）" : "")
-                .append(success ? "（统计 +1 success）" : "（统计 +1 fail）");
+                .append(retried ? "（首次失败后已自动复位重试成功）" : "");
+        if (preReject) {
+            sb.append("（前置拒绝，未计入重放统计/失败熔断）");
+        } else if (success) {
+            sb.append("（统计：成功 +1，replay_count=").append(stats.optInt("replay_count", replayCount + 1))
+                    .append("）");
+        } else {
+            sb.append("（统计：失败 +1，fail_streak=").append(stats.optInt("fail_streak", failStreak + 1))
+                    .append('/').append(maxFailStreak).append("）");
+        }
+        if (autoResetDisabled) {
+            sb.append("\nauto_reset_retry 已忽略：技能包含发送/删除/支付/发布等副作用动作，禁止冷启动自动重放；副作用动作需逐动作确认。");
+        }
+        JSONObject content0 = new JSONObject();
+        content0.put("skill_id", id)
+                .put("task_id", out.optString("task_id", taskId))
+                .put("plan_id", out.optString("plan_id", planId))
+                .put("final_status", out.optString("final_status", "?"));
+        if (!preReject) {
+            content0.put("replay_count", stats.optInt("replay_count", replayCount + 1));
+            content0.put("fail_streak", stats.optInt("fail_streak", success ? 0 : failStreak + 1));
+        }
+        if (autoResetDisabled) {
+            content0.put("auto_reset_retry_disabled", "side_effect_skill");
+        }
+        if (retried) {
+            content0.put("auto_reset_retry", true);
+        }
+        sb.append('\n').append(content0);
+        JSONArray content = new JSONArray();
         content.put(textObject(sb.toString()));
         JSONArray more = formatPlanResult(out);
         for (int i = 0; i < more.length(); i++) {
             content.put(more.opt(i));
         }
         return content;
+    }
+
+    private PerceptionProvider.Snapshot safeSnapshot(int display) {
+        try {
+            return agentRuntime.perception(display).snapshotLight();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 技能重放前置拒绝的统一输出（带错误码，便于调用方/测试识别） */
+    private JSONArray skillRunFailure(String code, String message, JSONObject extra,
+                                      PerceptionProvider.Snapshot snapshot) throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("status", code);
+        out.put("final_status", code);
+        out.put("error", message);
+        if (extra != null) {
+            java.util.Iterator<String> it = extra.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                out.put(k, extra.opt(k));
+            }
+        }
+        if (snapshot != null) {
+            out.put("current_state", snapshot.toJson());
+        }
+        out.put("replan_hint", "技能重放被拒绝：" + message
+                + (snapshot == null ? "" : "（当前 state_version=" + snapshot.stateVersion
+                + "，state_hash=" + snapshot.stateHash + "）")
+                + "。请先依据 current_state 调整页面或参数，或重新教入技能。");
+        return formatPlanResult(out);
     }
 
     /** 把 steps 中第一个 launch_app 改为强制冷启动（force_stop）；没有 launch_app 则在开头插入一个 */
@@ -1223,10 +1481,22 @@ public final class McpCore {
         sb.append("轨迹库共 ").append(list.length()).append(" 条技能：\n");
         for (int i = 0; i < list.length(); i++) {
             JSONObject s = list.optJSONObject(i);
+            int maxR = s.optInt("max_replays", 0) > 0 ? s.optInt("max_replays", 0) : TrajectoryStore.DEFAULT_MAX_REPLAYS;
+            int maxF = s.optInt("max_fail_streak", 0) > 0
+                    ? s.optInt("max_fail_streak", 0) : TrajectoryStore.DEFAULT_MAX_FAIL_STREAK;
             sb.append(i + 1).append(". ").append(s.optString("skill_id"))
-                    .append(" [").append(s.optString("source")).append("]")
+                    .append(" [").append(s.optString("source")).append("] v").append(s.optInt("version", 1))
                     .append(" 成功").append(s.optInt("success_count", 0))
-                    .append("/失败").append(s.optInt("fail_count", 0));
+                    .append("/失败").append(s.optInt("fail_count", 0))
+                    .append(" 重放").append(s.optInt("replay_count", 0)).append('/').append(maxR)
+                    .append(" 连败").append(s.optInt("fail_streak", 0)).append('/').append(maxF);
+            if (s.optBoolean("redacted", false)) {
+                sb.append(" 已脱敏");
+            }
+            long exp = s.optLong("expires_ms", 0);
+            if (exp > 0) {
+                sb.append(" 过期=").append(exp);
+            }
             String intent = s.optString("intent_desc", "");
             if (!intent.isEmpty()) {
                 sb.append("  ").append(intent.length() > 40 ? intent.substring(0, 40) + "…" : intent);
@@ -1237,7 +1507,8 @@ public final class McpCore {
             }
             sb.append('\n');
         }
-        sb.append("用 agent_skill_run 执行（需 params），agent_skill_save 教入/覆盖。");
+        sb.append("用 agent_skill_run 执行（需 params），agent_skill_save 教入/覆盖，agent_skill_delete 删除，");
+        sb.append("agent_skill_cleanup 清理过期/超量的 recorded 轨迹。");
         content.put(textObject(sb.toString()));
         return content;
     }
@@ -1247,13 +1518,30 @@ public final class McpCore {
         if (skill == null) {
             throw new IllegalArgumentException("缺少 skill 对象（{skill_id, steps, ...}）");
         }
-        TrajectoryStore.get().upsertSkill(skill);
-        JSONArray content = new JSONArray();
-        content.put(textObject("技能已保存：" + skill.optString("skill_id")
-                + "（" + (skill.optJSONArray("steps") == null ? 0 : skill.optJSONArray("steps").length())
-                + " 步，参数 " + (skill.optJSONArray("params") == null ? "[]" : skill.optJSONArray("params").toString())
-                + "）。用 agent_skill_run 执行。"));
-        return content;
+        TrajectoryStore store = TrajectoryStore.get();
+        store.upsertSkill(skill);
+        String sid = skill.optString("skill_id", "").trim();
+        JSONObject saved = store.getSkill(sid);
+        int maxR = saved == null || saved.optInt("max_replays", 0) <= 0
+                ? TrajectoryStore.DEFAULT_MAX_REPLAYS : saved.optInt("max_replays", 0);
+        int maxF = saved == null || saved.optInt("max_fail_streak", 0) <= 0
+                ? TrajectoryStore.DEFAULT_MAX_FAIL_STREAK : saved.optInt("max_fail_streak", 0);
+        StringBuilder sb = new StringBuilder();
+        sb.append("技能已保存：").append(sid)
+                .append("（").append(skill.optJSONArray("steps") == null ? 0 : skill.optJSONArray("steps").length())
+                .append(" 步，参数 ").append(skill.optJSONArray("params") == null ? "[]" : skill.optJSONArray("params").toString())
+                .append("，版本 v").append(saved == null ? 1 : saved.optInt("version", 1))
+                .append("，重放上限 ").append(maxR)
+                .append("，熔断阈值 ").append(maxF);
+        if (saved != null && saved.optBoolean("redacted", false)) {
+            sb.append("，已脱敏");
+        }
+        long exp = saved == null ? 0 : saved.optLong("expires_ms", 0);
+        if (exp > 0) {
+            sb.append("，过期时间=").append(exp);
+        }
+        sb.append("）。用 agent_skill_run 执行；覆盖会递增版本并重置重放计数/熔断；含副作用动作的技能不会自动冷启动重试。");
+        return textContent(sb.toString());
     }
 
     private JSONArray toolAgentSkillDelete(JSONObject args) throws Exception {
@@ -1285,7 +1573,8 @@ public final class McpCore {
             out.remove("images");
         }
         StringBuilder sb = new StringBuilder();
-        sb.append("计划执行结束：final_status=").append(out.optString("final_status", "?"));
+        String fs = out.optString("final_status", out.optString("status", "?"));
+        sb.append("计划执行结束：final_status=").append(fs);
         JSONArray results = out.optJSONArray("results");
         if (results != null) {
             sb.append("，动作结果 ").append(results.length()).append(" 条");
@@ -1294,14 +1583,23 @@ public final class McpCore {
             sb.append("\n失败原因：").append(out.optString("error"));
         }
         if (out.has("pending_confirmations")) {
-            sb.append("\n待确认动作：").append(out.optJSONArray("pending_confirmations").toString(2));
-            sb.append('\n').append(out.optString("hint", ""));
+            JSONArray pc = out.optJSONArray("pending_confirmations");
+            sb.append("\n待确认动作（设备端 RiskPolicy 判定，需逐动作 agent_confirm_action 授权）：\n")
+                    .append(pc == null ? "[]" : pc.toString(2));
+            String hint = out.optString("confirm_hint", "");
+            if (!hint.isEmpty()) {
+                sb.append('\n').append(hint);
+            }
+            if ("NEED_CONFIRMATION".equals(fs)) {
+                sb.append("\n若为 agent_skill_run：确认后请用相同 skill_id、params 与本次返回的 task_id/plan_id 重新调用。");
+            }
         }
         if (out.has("replan_hint")) {
             sb.append("\n").append(out.optString("replan_hint"));
             JSONObject cur = out.optJSONObject("current_state");
             if (cur != null) {
-                sb.append("\n当前前台=").append(cur.optString("foreground_package", "?"));
+                sb.append("\n当前前台=").append(cur.optString("foreground_package", "?"))
+                        .append(" state_version=").append(cur.optLong("state_version", -1));
                 JSONArray vt = cur.optJSONArray("visible_texts");
                 if (vt != null) {
                     int n = Math.min(vt.length(), 15);
@@ -1401,8 +1699,9 @@ public final class McpCore {
         sb.append("\n").append(PlanValidator.describeWhitelist());
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
-        sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交；");
-        sb.append("执行失败会返回 current_state，基于它重新规划。");
+        sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
+        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作会返回 NEED_CONFIRMATION，需逐动作 agent_confirm_action 后原样重发。");
+        sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。");
         content.put(textObject(sb.toString()));
         return content;
     }
@@ -1424,24 +1723,61 @@ public final class McpCore {
                 : ("任务 " + taskId + " 当前没有等待中的确认请求"));
     }
 
-    /** 当前运行任务状态 */
-    private JSONArray toolAgentTaskStatus() throws Exception {
-        JSONObject running = AgentRuntime.runningTask();
-        JSONObject pending = com.shizuku.toolbox.agent.AgentConfirmation.pendingList();
+    /** 当前任务状态：全部活跃任务、display 占用、等待中的设备确认、有效动作授权；传 task_id 返回指定任务（含最近完成） */
+    private JSONArray toolAgentTaskStatus(JSONObject args) throws Exception {
+        String taskId = args == null ? "" : args.optString("task_id", "").trim();
+        if (!taskId.isEmpty()) {
+            JSONObject one = AgentRuntime.taskStatus(taskId);
+            JSONObject out = new JSONObject();
+            out.put("task_id", taskId);
+            if (one == null) {
+                out.put("found", false);
+                out.put("message", "未找到任务 " + taskId + "（可能尚未执行或已超过最近记录保留范围）");
+            } else {
+                out.put("found", true);
+                out.put("task", one);
+            }
+            return textContent(out.toString(2));
+        }
+        JSONArray running = AgentRuntime.runningTasks();
+        JSONObject owners = AgentRuntime.displayOwners();
+        JSONObject pending = AgentConfirmation.pendingList();
+        JSONArray grants = ActionGrants.activeGrants();
+        JSONObject out = new JSONObject();
+        out.put("running_tasks", running);
+        out.put("display_owners", owners);
+        out.put("pending_confirmations", pending);
+        out.put("active_grants", grants);
         StringBuilder sb = new StringBuilder();
         if (running.length() == 0) {
             sb.append("当前没有正在执行的 Agent 任务。");
         } else {
-            sb.append("正在执行：task_id=").append(running.optString("task_id"))
-                    .append(" goal=").append(running.optString("goal"))
-                    .append(" 第 ").append(running.optInt("step_index", 0)).append('/')
-                    .append(running.optInt("total_steps", 0)).append(" 步")
-                    .append(" 当前动作=").append(running.optString("current_type", ""));
+            sb.append("正在执行 ").append(running.length()).append(" 个任务：");
+            for (int i = 0; i < running.length(); i++) {
+                JSONObject t = running.optJSONObject(i);
+                if (t == null) continue;
+                sb.append("\n- task_id=").append(t.optString("task_id"))
+                        .append(" display=").append(t.optInt("display_id", 0))
+                        .append(" 状态=").append(t.optString("status"))
+                        .append(" 第 ").append(t.optInt("step_index", 0)).append('/')
+                        .append(t.optInt("total_steps", 0)).append(" 步")
+                        .append(" 当前动作=").append(t.optString("current_action_id", "-"))
+                        .append(':').append(t.optString("current_type", "-"))
+                        .append(" 开始于=").append(t.optLong("started_at", 0))
+                        .append(" 可取消=").append(t.optBoolean("cancellable", false));
+            }
+        }
+        if (owners.length() > 0) {
+            sb.append("\n屏幕占用（display→task_id）：").append(owners.toString());
         }
         if (pending.length() > 0) {
-            sb.append("\n等待风险确认：\n").append(pending.toString(2));
-            sb.append("\n用 agent_confirm_task（grant=true/false）应答，或让用户在手机通知上点按钮。");
+            sb.append("\n等待设备侧风险确认：\n").append(pending.toString(2))
+                    .append("\n用 agent_confirm_task（grant=true/false）应答 request_confirmation，或让用户在手机通知上点按钮。");
         }
+        if (grants.length() > 0) {
+            sb.append("\n有效动作授权（动作级、绑定摘要、单次消费）：\n").append(grants.toString(2));
+        }
+        sb.append("\n").append(out.toString(2));
         return textContent(sb.toString());
     }
 
@@ -1465,16 +1801,22 @@ public final class McpCore {
                 + "（求值耗时 " + r.waitedMs + "ms）");
     }
 
-    /** 取消任务：不持工具锁，可在计划执行中被调用 */
-    private JSONArray toolAgentCancelTask(JSONObject args) {
+    /** 取消任务：不持工具锁，可在计划执行中被调用；可传 display 校验任务所属屏幕 */
+    private JSONArray toolAgentCancelTask(JSONObject args) throws Exception {
         String taskId = args.optString("task_id", "").trim();
         if (taskId.isEmpty()) {
             throw new IllegalArgumentException("缺少参数 task_id");
         }
-        boolean ok = agentRuntime.requestCancel(taskId);
-        return textContent(ok
-                ? "已请求取消任务 " + taskId + "（执行中的计划会在当前步结束后停止）"
-                : "任务 " + taskId + " 当前未在执行（可能已完成或已取消）");
+        Integer displayCheck = null;
+        if (args.has("display") && !args.isNull("display")) {
+            displayCheck = displayIdFromArgs(args);
+        }
+        JSONObject r = agentRuntime.requestCancel(taskId, displayCheck);
+        boolean ok = r.optBoolean("ok", false);
+        if (ok) {
+            return textContent(r.optString("message", "已请求取消任务 " + taskId) + "\n" + r.toString(2));
+        }
+        return textContent("取消失败：" + r.optString("error", "未知原因") + "\n" + r.toString(2));
     }
 
     /** 执行轨迹与分段耗时 */
@@ -1486,6 +1828,69 @@ public final class McpCore {
         }
         StringBuilder sb = new StringBuilder("最近 ").append(traces.length()).append(" 条任务轨迹：\n");
         sb.append(traces.toString(2));
+        return textContent(sb.toString());
+    }
+
+    /** 登记动作级确认授权：绑定 task_id + plan_id + action_id + 动作摘要，单次消费，默认 120s（最长 600s） */
+    private JSONArray toolAgentConfirmAction(JSONObject args) throws Exception {
+        String taskId = args.optString("task_id", "").trim();
+        String planId = args.optString("plan_id", "").trim();
+        String actionId = args.optString("action_id", "").trim();
+        String digest = args.optString("action_digest", "").trim();
+        if (taskId.isEmpty() || actionId.isEmpty() || digest.isEmpty()) {
+            throw new IllegalArgumentException("缺少参数 task_id / action_id / action_digest"
+                    + "（均来自 NEED_CONFIRMATION 返回的 pending_confirmations）");
+        }
+        long ttl = args.optLong("ttl_ms", ActionGrants.DEFAULT_TTL_MS);
+        JSONObject g = ActionGrants.grant(taskId, planId, actionId, digest, ttl, args.optString("note", ""));
+        AuditLog.write("action_grant_created", new JSONObject()
+                .put("task_id", taskId).put("plan_id", planId).put("action_id", actionId)
+                .put("action_digest", RiskPolicy.shortDigest(digest))
+                .put("ttl_ms", g.optLong("ttl_ms", ttl)));
+        StringBuilder sb = new StringBuilder();
+        sb.append("已登记动作级确认授权：task_id=").append(taskId)
+                .append(" plan_id=").append(planId)
+                .append(" action_id=").append(actionId)
+                .append(" 有效期=").append(g.optLong("ttl_ms", ttl)).append("ms（单次消费）\n")
+                .append("请立即原样重发本计划（agent_execute_plan 同一 plan JSON，或 agent_skill_run 相同 skill_id/params/task_id/plan_id）；")
+                .append("执行该动作时设备会再次校验动作摘要，摘要变化（参数被替换/动作被替换）或过期即失效，且只放行该动作。\n")
+                .append(g.toString(2));
+        return textContent(sb.toString());
+    }
+
+    /** 端到端运行指标：任务成功率、耗时 P50/P95、MCP 往返、截图/验证/等待、DEVICE_BUSY/STALE_PLAN/确认等 */
+    private JSONArray toolAgentMetrics(JSONObject args) throws Exception {
+        String action = args == null ? "" : args.optString("action", "snapshot").trim().toLowerCase(Locale.US);
+        if ("reset".equals(action)) {
+            RuntimeMetrics.reset();
+            return textContent("端到端指标已重置。\n" + RuntimeMetrics.snapshot().toString(2));
+        }
+        return textContent("端到端运行指标：\n" + RuntimeMetrics.snapshot().toString(2));
+    }
+
+    /** 清理过期/超量的 recorded 轨迹；taught 技能不受影响 */
+    private JSONArray toolAgentSkillCleanup(JSONObject args) throws Exception {
+        TrajectoryStore store = TrajectoryStore.get();
+        int defaultRemoved = store.cleanupExpired();
+        int keepDays = args == null ? 0 : args.optInt("keep_days", 0);
+        int byKeepDays = 0;
+        if (keepDays > 0) {
+            long cutoff = System.currentTimeMillis() - keepDays * 24L * 3600L * 1000L;
+            byKeepDays = store.cleanupRecordedOlderThan(cutoff);
+        }
+        JSONArray remain = store.listSkills(null);
+        StringBuilder sb = new StringBuilder();
+        sb.append("轨迹库清理完成：删除过期/超量 recorded ").append(defaultRemoved).append(" 条");
+        if (keepDays > 0) {
+            sb.append("，按 keep_days=").append(keepDays).append(" 额外删除 ").append(byKeepDays).append(" 条");
+        }
+        sb.append("，剩余 ").append(remain.length()).append(" 条（taught 技能不受影响）。");
+        sb.append("\n当前技能：\n");
+        for (int i = 0; i < remain.length(); i++) {
+            JSONObject x = remain.optJSONObject(i);
+            if (x == null) continue;
+            sb.append("- ").append(x.optString("skill_id")).append(" [").append(x.optString("source")).append("]\n");
+        }
         return textContent(sb.toString());
     }
 

@@ -10,6 +10,10 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+
 /**
  * 轨迹库（技能库）：设备端持久化的「验证过的操作经验」。
  *
@@ -20,13 +24,26 @@ import org.json.JSONObject;
  *   taught   —— 云端通过 agent_skill_save 显式教入（参数化模板，可复用）；
  *   recorded —— 计划执行成功后自动录制的原始轨迹（agent_execute_plan 成功即写，
  *               skill_id = "recorded/<plan_id>"，供云端观察后提炼升级为 taught 技能）。
- * - 命中即本地重放（秒级），未命中降级为云端教学；执行结果回写 stats。
+ * - 第二轮改造：
+ *   · 录制默认脱敏：input_text 的实际文本替换为 {text} 占位符并登记参数，敏感字段直接打码；
+ *   · recorded 技能默认保留 7 天（expires_ms），自动清理过期与超量记录；
+ *   · 技能带 version / precondition / max_replays / max_fail_streak 等重放安全元数据。
  */
 public final class TrajectoryStore {
 
     private static final String TAG = "TrajectoryStore";
     private static final String DB_NAME = "agent_trajectories.db";
     private static final String TABLE = "skills";
+    private static final int DB_VERSION = 3;
+
+    /** recorded 技能默认保留期：7 天 */
+    public static final long RECORDED_TTL_MS = 7L * 24L * 3600L * 1000L;
+    /** recorded 技能最多保留条数（超出删除最旧） */
+    public static final int MAX_RECORDED_SKILLS = 40;
+    /** 默认最大重放次数（技能未显式设置 max_replays 时） */
+    public static final int DEFAULT_MAX_REPLAYS = 50;
+    /** 默认连续失败熔断阈值 */
+    public static final int DEFAULT_MAX_FAIL_STREAK = 3;
 
     private static volatile TrajectoryStore sInstance;
 
@@ -35,10 +52,72 @@ public final class TrajectoryStore {
             synchronized (TrajectoryStore.class) {
                 if (sInstance == null) {
                     sInstance = new TrajectoryStore(appContext.getApplicationContext());
+                    try {
+                        sInstance.sanitizeLegacyRecorded();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }
         return sInstance;
+    }
+
+    /**
+     * 一次性迁移旧版 recorded 轨迹（升级前录制、expires_ms=0）：按当前规则脱敏
+     * （input_text 原文替换为 {text} 占位符、敏感字段打码）并补上保留期。
+     * 新录制的轨迹都会带 expires_ms（即使 save_input_text=true 也如此），不会命中这里。
+     */
+    private int sanitizeLegacyRecorded() {
+        int fixed = 0;
+        try {
+            SQLiteDatabase db = helper.getWritableDatabase();
+            long now = System.currentTimeMillis();
+            java.util.List<String[]> rows = new java.util.ArrayList<>();
+            Cursor c = db.query(TABLE, new String[]{"skill_id", "steps", "params", "updated_ms"},
+                    "source='recorded' AND expires_ms=0", null, null, null, null);
+            try {
+                while (c.moveToNext()) {
+                    rows.add(new String[]{c.getString(0), c.getString(1), c.getString(2),
+                            String.valueOf(c.getLong(3))});
+                }
+            } finally {
+                c.close();
+            }
+            for (String[] row : rows) {
+                try {
+                    JSONArray oldSteps = new JSONArray(row[1]);
+                    JSONArray oldParams = new JSONArray(row[2]);
+                    JSONArray params = new JSONArray();
+                    for (int i = 0; i < oldParams.length(); i++) {
+                        String pn = oldParams.optString(i, "");
+                        if (!pn.isEmpty()) {
+                            addParam(params, pn);
+                        }
+                    }
+                    JSONArray masked = new JSONArray();
+                    JSONArray kept = new JSONArray();
+                    JSONArray clean = sanitizeSteps(oldSteps, false, params, masked, kept);
+                    long upd = Long.parseLong(row[3]);
+                    long exp = (upd > 0 ? upd : now) + RECORDED_TTL_MS;
+                    ContentValues cv = new ContentValues();
+                    cv.put("steps", clean.toString());
+                    cv.put("params", params.toString());
+                    cv.put("redacted", 1);
+                    cv.put("expires_ms", exp);
+                    fixed += db.update(TABLE, cv, "skill_id=?", new String[]{row[0]});
+                } catch (Throwable ignored) {
+                    try {
+                        ContentValues cv = new ContentValues();
+                        cv.put("expires_ms", now + RECORDED_TTL_MS);
+                        db.update(TABLE, cv, "skill_id=?", new String[]{row[0]});
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "sanitizeLegacyRecorded", t);
+        }
+        return fixed;
     }
 
     public static TrajectoryStore get() {
@@ -51,7 +130,7 @@ public final class TrajectoryStore {
     private final SQLiteOpenHelper helper;
 
     private TrajectoryStore(Context appContext) {
-        this.helper = new SQLiteOpenHelper(appContext, DB_NAME, null, 2) {
+        this.helper = new SQLiteOpenHelper(appContext, DB_NAME, null, DB_VERSION) {
             @Override
             public void onCreate(SQLiteDatabase db) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE + " ("
@@ -68,14 +147,46 @@ public final class TrajectoryStore {
                         + "fail_count INTEGER NOT NULL DEFAULT 0,"
                         + "last_success_ms INTEGER NOT NULL DEFAULT 0,"
                         + "created_ms INTEGER NOT NULL DEFAULT 0,"
-                        + "updated_ms INTEGER NOT NULL DEFAULT 0)");
+                        + "updated_ms INTEGER NOT NULL DEFAULT 0,"
+                        + "version INTEGER NOT NULL DEFAULT 1,"
+                        + "precondition TEXT NOT NULL DEFAULT '',"
+                        + "total_timeout_ms INTEGER NOT NULL DEFAULT 0,"
+                        + "max_replays INTEGER NOT NULL DEFAULT 0,"
+                        + "replay_count INTEGER NOT NULL DEFAULT 0,"
+                        + "fail_streak INTEGER NOT NULL DEFAULT 0,"
+                        + "max_fail_streak INTEGER NOT NULL DEFAULT " + DEFAULT_MAX_FAIL_STREAK + ","
+                        + "redacted INTEGER NOT NULL DEFAULT 0,"
+                        + "expires_ms INTEGER NOT NULL DEFAULT 0)");
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_" + TABLE + "_app ON " + TABLE + "(app_package)");
             }
 
             @Override
             public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
                 if (oldVersion < 2) {
-                    db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN auto_reset_retry INTEGER NOT NULL DEFAULT 0");
+                    try {
+                        db.execSQL("ALTER TABLE " + TABLE
+                                + " ADD COLUMN auto_reset_retry INTEGER NOT NULL DEFAULT 0");
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (oldVersion < 3) {
+                    String[] cols = {
+                            "version INTEGER NOT NULL DEFAULT 1",
+                            "precondition TEXT NOT NULL DEFAULT ''",
+                            "total_timeout_ms INTEGER NOT NULL DEFAULT 0",
+                            "max_replays INTEGER NOT NULL DEFAULT 0",
+                            "replay_count INTEGER NOT NULL DEFAULT 0",
+                            "fail_streak INTEGER NOT NULL DEFAULT 0",
+                            "max_fail_streak INTEGER NOT NULL DEFAULT " + DEFAULT_MAX_FAIL_STREAK,
+                            "redacted INTEGER NOT NULL DEFAULT 0",
+                            "expires_ms INTEGER NOT NULL DEFAULT 0"
+                    };
+                    for (String c : cols) {
+                        try {
+                            db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + c);
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             }
         };
@@ -102,6 +213,7 @@ public final class TrajectoryStore {
         }
         long now = System.currentTimeMillis();
         JSONObject existing = getSkill(id);
+        String source = skill.optString("source", existing == null ? "taught" : existing.optString("source", "taught"));
         ContentValues cv = new ContentValues();
         cv.put("skill_id", id);
         cv.put("app_package", skill.optString("app_package", existing == null ? "" : existing.optString("app_package")));
@@ -116,19 +228,42 @@ public final class TrajectoryStore {
                 ? (existing == null ? "{}" : existing.optString("verify", "{}"))
                 : verify.toString());
         cv.put("notes", skill.optString("notes", existing == null ? "" : existing.optString("notes")));
-        cv.put("source", skill.optString("source", existing == null ? "taught" : existing.optString("source", "taught")));
+        cv.put("source", source);
         cv.put("auto_reset_retry", skill.optBoolean("auto_reset_retry", false) ? 1 : 0);
+        JSONObject precondition = skill.optJSONObject("precondition");
+        cv.put("precondition", precondition != null ? precondition.toString()
+                : (existing == null ? "" : existing.optString("precondition", "")));
+        cv.put("total_timeout_ms", skill.optInt("total_timeout_ms",
+                existing == null ? 0 : existing.optInt("total_timeout_ms", 0)));
+        cv.put("max_replays", skill.optInt("max_replays",
+                existing == null ? 0 : existing.optInt("max_replays", 0)));
+        cv.put("max_fail_streak", skill.optInt("max_fail_streak",
+                existing == null ? DEFAULT_MAX_FAIL_STREAK : existing.optInt("max_fail_streak", DEFAULT_MAX_FAIL_STREAK)));
+        cv.put("redacted", skill.optBoolean("redacted", false) ? 1 : 0);
+        long expires = skill.has("expires_ms")
+                ? skill.optLong("expires_ms", 0L)
+                : (existing != null ? existing.optLong("expires_ms", 0L)
+                : ("recorded".equals(source) ? now + RECORDED_TTL_MS : 0L));
+        cv.put("expires_ms", expires);
         cv.put("updated_ms", now);
         if (existing == null) {
             cv.put("created_ms", now);
+            cv.put("version", Math.max(1, skill.optInt("version", 1)));
+            cv.put("replay_count", 0);
+            cv.put("fail_streak", 0);
             helper.getWritableDatabase().insertWithOnConflict(TABLE, null, cv,
                     SQLiteDatabase.CONFLICT_REPLACE);
         } else {
-            // 保留历史统计
+            // 保留历史统计；版本号递增（新版本重置重放计数与熔断状态，需重新校验）
             cv.put("success_count", existing.optInt("success_count", 0));
             cv.put("fail_count", existing.optInt("fail_count", 0));
             cv.put("last_success_ms", existing.optLong("last_success_ms", 0));
             cv.put("created_ms", existing.optLong("created_ms", now));
+            boolean sameSteps = steps.toString().equalsIgnoreCase(
+                    existing.optString("steps_raw", ""));
+            cv.put("version", existing.optInt("version", 1) + 1);
+            cv.put("replay_count", 0);
+            cv.put("fail_streak", 0);
             helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
         }
     }
@@ -149,8 +284,9 @@ public final class TrajectoryStore {
         }
     }
 
-    /** 列出技能；appPackage 为空则全部。按成功次数降序、最近成功降序。 */
+    /** 列出技能；appPackage 为空则全部。按成功次数降序、最近成功降序；同时清理过期 recorded。 */
     public JSONArray listSkills(String appPackage) {
+        cleanupExpired();
         Cursor c = helper.getReadableDatabase().query(TABLE, null,
                 (appPackage == null || appPackage.isEmpty()) ? null : "app_package=?",
                 (appPackage == null || appPackage.isEmpty()) ? null : new String[]{appPackage},
@@ -170,15 +306,68 @@ public final class TrajectoryStore {
         return helper.getWritableDatabase().delete(TABLE, "skill_id=?", new String[]{id}) > 0;
     }
 
-    /** 执行统计回写 */
+    /**
+     * 清理过期与超量 recorded 技能（taught 技能永不自动删除）。
+     * 返回删除条数。
+     */
+    public int cleanupExpired() {
+        int removed = 0;
+        try {
+            SQLiteDatabase db = helper.getWritableDatabase();
+            long now = System.currentTimeMillis();
+            removed += db.delete(TABLE, "source='recorded' AND expires_ms > 0 AND expires_ms < ?",
+                    new String[]{String.valueOf(now)});
+            // 超量：仅保留最新 MAX_RECORDED_SKILLS 条 recorded
+            List<String> ids = new ArrayList<>();
+            Cursor c = db.query(TABLE, new String[]{"skill_id"}, "source='recorded'",
+                    null, null, null, "updated_ms DESC");
+            try {
+                while (c.moveToNext()) {
+                    ids.add(c.getString(0));
+                }
+            } finally {
+                c.close();
+            }
+            for (int i = MAX_RECORDED_SKILLS; i < ids.size(); i++) {
+                removed += db.delete(TABLE, "skill_id=? AND source='recorded'", new String[]{ids.get(i)});
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "cleanupExpired", t);
+        }
+        return removed;
+    }
+
+    /** 删除 updated_ms 早于 cutoffMs 的 recorded 轨迹（keep_days 清理用）；taught 技能不受影响 */
+    public int cleanupRecordedOlderThan(long cutoffMs) {
+        try {
+            return helper.getWritableDatabase().delete(TABLE,
+                    "source='recorded' AND updated_ms < ?",
+                    new String[]{String.valueOf(cutoffMs)});
+        } catch (Throwable e) {
+            Log.w(TAG, "cleanupRecordedOlderThan", e);
+            return 0;
+        }
+    }
+
+    /** 执行统计回写（兼容旧接口） */
     public void recordResult(String id, boolean success) {
+        recordReplayResult(id, success);
+    }
+
+    /**
+     * 重放结果回写：累计成功/失败次数 + 重放次数 + 连续失败计数（成功清零，失败 +1 用于熔断）。
+     */
+    public JSONObject recordReplayResult(String id, boolean success) {
+        JSONObject out = new JSONObject();
         JSONObject s = getSkill(id);
         if (s == null) {
-            return;
+            return out;
         }
         ContentValues cv = new ContentValues();
         cv.put("success_count", s.optInt("success_count", 0) + (success ? 1 : 0));
         cv.put("fail_count", s.optInt("fail_count", 0) + (success ? 0 : 1));
+        cv.put("replay_count", s.optInt("replay_count", 0) + 1);
+        cv.put("fail_streak", success ? 0 : s.optInt("fail_streak", 0) + 1);
         if (success) {
             cv.put("last_success_ms", System.currentTimeMillis());
         }
@@ -186,42 +375,164 @@ public final class TrajectoryStore {
         try {
             helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
         } catch (Exception e) {
-            Log.w(TAG, "recordResult", e);
+            Log.w(TAG, "recordReplayResult", e);
         }
+        try {
+            out.put("replay_count", s.optInt("replay_count", 0) + 1)
+                    .put("fail_streak", success ? 0 : s.optInt("fail_streak", 0) + 1);
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     // ------------------------------------------------------------ 自动录制
 
-    /**
-     * 计划执行成功后自动录制原始轨迹（source=recorded，skill_id="recorded/<plan_id>"）。
-     * 仅做原样留档；提炼/参数化是云端的事（观察后用 agent_skill_save 写 taught 技能）。
-     */
+    /** 兼容旧调用：默认脱敏录制（不保存 input_text 原文） */
     public void recordRun(JSONObject planJson) {
+        recordRun(planJson, false);
+    }
+
+    /**
+     * 计划执行成功后自动录制（source=recorded，skill_id="recorded/<plan_id>"）。
+     * 默认脱敏：input_text 的实际文本替换为 {text} 占位符并登记参数 text；
+     * 敏感字段（密码/验证码/令牌/银行卡等）打码；只有 saveInputText=true 时才保留原文。
+     * 录制内容会先记录一条审计预览（脱敏），并受保留期与条数上限约束。
+     */
+    public JSONObject recordRun(JSONObject planJson, boolean saveInputText) {
+        JSONObject summary = new JSONObject();
         try {
             String planId = planJson.optString("plan_id", "");
             if (planId.isEmpty()) {
-                return;
+                return summary;
             }
+            String skillId = "recorded/" + planId;
+            JSONArray params = new JSONArray();
+            JSONArray maskedInputs = new JSONArray();
+            JSONArray keptInputs = new JSONArray();
+            JSONArray steps = sanitizeSteps(planJson.optJSONArray("actions"), saveInputText,
+                    params, maskedInputs, keptInputs);
+            String appPkg = guessForegroundPackage(steps);
+            long now = System.currentTimeMillis();
+
+            // 保存前展示将被保存的内容（审计日志只写脱敏预览）
+            JSONObject preview = new JSONObject();
+            preview.put("skill_id", skillId)
+                    .put("save_input_text", saveInputText)
+                    .put("steps", steps.length())
+                    .put("params", params)
+                    .put("input_text_masked_preview", maskedInputs);
+            AuditLog.write("trajectory_record_preview", preview);
+
             JSONObject skill = new JSONObject()
-                    .put("skill_id", "recorded/" + planId)
-                    .put("app_package", guessForegroundPackage(planJson))
+                    .put("skill_id", skillId)
+                    .put("app_package", appPkg)
                     .put("intent_desc", planJson.optString("goal", ""))
-                    .put("params", new JSONArray())
-                    .put("steps", planJson.optJSONArray("actions"))
+                    .put("params", params)
+                    .put("steps", steps)
                     .put("verify", planJson.optJSONObject("completion") == null
                             ? new JSONObject() : planJson.optJSONObject("completion"))
-                    .put("notes", "自动录制于 " + System.currentTimeMillis()
-                            + "，待云端提炼为 taught 技能")
-                    .put("source", "recorded");
+                    .put("notes", "自动录制于 " + now
+                            + (saveInputText ? "（含用户同意保存的输入原文）" : "（已脱敏，输入原文未保存）"))
+                    .put("source", "recorded")
+                    .put("redacted", !saveInputText)
+                    .put("expires_ms", now + RECORDED_TTL_MS);
             upsertSkill(skill);
+            cleanupExpired();
+
+            summary.put("skill_id", skillId).put("saved", true)
+                    .put("save_input_text", saveInputText)
+                    .put("redacted", !saveInputText)
+                    .put("params", params)
+                    .put("expires_ms", now + RECORDED_TTL_MS);
+            if (!saveInputText && maskedInputs.length() > 0) {
+                summary.put("note", "input_text 原文未落库，已替换为占位符 {" + joinParams(params) + "}；"
+                        + "如需保存原文请在调用时显式传 save_input_text=true");
+            }
+            if (saveInputText && keptInputs.length() > 0) {
+                summary.put("saved_input_text_preview", keptInputs);
+            }
         } catch (Exception e) {
             Log.w(TAG, "recordRun", e);
+            try {
+                summary.put("saved", false).put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+            } catch (Exception ignored) {
+            }
         }
+        return summary;
     }
 
-    private String guessForegroundPackage(JSONObject planJson) {
+    private static String joinParams(JSONArray params) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < params.length(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(params.optString(i));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 录制脱敏：拷贝 actions 并处理 input_text 与敏感字段。
+     */
+    private static JSONArray sanitizeSteps(JSONArray actions, boolean saveInputText,
+                                           JSONArray params, JSONArray maskedInputs,
+                                           JSONArray keptInputs) throws Exception {
+        JSONArray out = new JSONArray();
+        if (actions == null) {
+            return out;
+        }
+        for (int i = 0; i < actions.length(); i++) {
+            JSONObject src = actions.optJSONObject(i);
+            if (src == null) {
+                continue;
+            }
+            JSONObject a = new JSONObject(src.toString());
+            String type = a.optString("type", "");
+            JSONObject args = a.optJSONObject("args");
+            if (args != null) {
+                JSONObject clean = new JSONObject();
+                Iterator<String> it = args.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    Object v = args.opt(k);
+                    if ("input_text".equals(type) && "text".equals(k) && v instanceof String) {
+                        String text = (String) v;
+                        String masked = AuditLog.maskText(text);
+                        maskedInputs.put(masked);
+                        if (saveInputText) {
+                            keptInputs.put(text.length() > 80 ? text.substring(0, 80) + "…" : text);
+                            clean.put(k, text);
+                        } else {
+                            clean.put(k, "{text}");
+                            addParam(params, "text");
+                        }
+                    } else if (AuditLog.isSensitiveKey(k)) {
+                        // 密码/验证码/令牌/支付/身份类字段：一律不保存原值
+                        clean.put(k, "***");
+                    } else if (v instanceof JSONObject) {
+                        clean.put(k, AuditLog.sanitizeArgs((JSONObject) v));
+                    } else {
+                        clean.put(k, v);
+                    }
+                }
+                a.put("args", clean);
+            }
+            // selector 只保留目标定位信息（文本本身是控件标签，不是输入内容）
+            out.put(a);
+        }
+        return out;
+    }
+
+    private static void addParam(JSONArray params, String name) {
+        for (int i = 0; i < params.length(); i++) {
+            if (name.equals(params.optString(i))) {
+                return;
+            }
+        }
+        params.put(name);
+    }
+
+    private String guessForegroundPackage(JSONArray actions) {
         // 从首个 launch_app 动作推断所属应用；否则留空
-        JSONArray actions = planJson.optJSONArray("actions");
         if (actions != null) {
             for (int i = 0; i < actions.length(); i++) {
                 JSONObject a = actions.optJSONObject(i);
@@ -298,6 +609,27 @@ public final class TrajectoryStore {
         return value;
     }
 
+    /** 检查必填参数是否齐全（返回缺失的参数名列表） */
+    public static List<String> missingParams(JSONObject skill, JSONObject provided) {
+        List<String> missing = new ArrayList<>();
+        JSONArray need = skill == null ? null : skill.optJSONArray("params");
+        if (need == null) {
+            return missing;
+        }
+        JSONObject p = provided == null ? new JSONObject() : provided;
+        for (int i = 0; i < need.length(); i++) {
+            String name = need.optString(i, "");
+            if (name.isEmpty()) {
+                continue;
+            }
+            Object v = p.opt(name);
+            if (v == null || JSONObject.NULL.equals(v) || (v instanceof String && ((String) v).isEmpty())) {
+                missing.add(name);
+            }
+        }
+        return missing;
+    }
+
     // ------------------------------------------------------------ 序列化
 
     private JSONObject rowToJson(Cursor c) {
@@ -324,8 +656,55 @@ public final class TrajectoryStore {
         o.put("last_success_ms", c.getLong(c.getColumnIndexOrThrow("last_success_ms")));
         o.put("created_ms", c.getLong(c.getColumnIndexOrThrow("created_ms")));
         o.put("updated_ms", c.getLong(c.getColumnIndexOrThrow("updated_ms")));
+        o.put("version", optIntCol(c, "version", 1));
+        String pre = optStringCol(c, "precondition", "");
+        o.put("precondition", pre.isEmpty() ? "" : pre);
+        o.put("total_timeout_ms", optLongCol(c, "total_timeout_ms", 0));
+        o.put("max_replays", optIntCol(c, "max_replays", 0));
+        o.put("replay_count", optIntCol(c, "replay_count", 0));
+        o.put("fail_streak", optIntCol(c, "fail_streak", 0));
+        o.put("max_fail_streak", optIntCol(c, "max_fail_streak", DEFAULT_MAX_FAIL_STREAK));
+        o.put("redacted", optIntCol(c, "redacted", 0) == 1);
+        o.put("expires_ms", optLongCol(c, "expires_ms", 0));
         // steps 体积较大：list 接口不返回，getSkill 单独附带
         return o;
+    }
+
+    private static int optIntCol(Cursor c, String name, int def) {
+        int idx = c.getColumnIndex(name);
+        if (idx < 0) {
+            return def;
+        }
+        try {
+            return c.getInt(idx);
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    private static long optLongCol(Cursor c, String name, long def) {
+        int idx = c.getColumnIndex(name);
+        if (idx < 0) {
+            return def;
+        }
+        try {
+            return c.getLong(idx);
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    private static String optStringCol(Cursor c, String name, String def) {
+        int idx = c.getColumnIndex(name);
+        if (idx < 0) {
+            return def;
+        }
+        try {
+            String s = c.getString(idx);
+            return s == null ? def : s;
+        } catch (Exception e) {
+            return def;
+        }
     }
 
     /** getSkill 附带 steps（列表不返回，避免大响应） */

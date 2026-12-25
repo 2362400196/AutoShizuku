@@ -52,17 +52,20 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_play` | `name`（必填）、`repeat`（循环次数 1–100，默认 1）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，可循环多次，结束截屏。适合复现用户手动演示的流程。 |
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
-| `agent_execute_plan` | `plan`（ActionPlan JSON）、`display`（可选，按屏参数） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制轨迹入库（`recorded/<plan_id>`）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
-| `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、意图描述、参数、成功/失败统计）。 |
-| `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
-| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`confirmed`，`display`（可选） | 按参数替换展开模板 → 走计划执行公共路径 → 回写成功/失败统计。秒级重放，优先于重新规划。`display="virtual"` 时整套技能在虚拟屏重放。 |
+| `agent_execute_plan` | `plan`（ActionPlan JSON，**必填 `based_on_state_version`**）、`display`（可选，按屏参数）、`save_input_text`（默认 false，是否在自动录制时保留输入原文） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制**脱敏**轨迹入库（`recorded/<plan_id>`，7 天过期）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
+| `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、来源 taught/recorded、版本、参数、成功/失败统计、重放次数、连败、是否脱敏、过期时间）。 |
+| `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`precondition`（重放前页面条件）、`total_timeout_ms`、`max_replays`（默认 50）、`max_fail_streak`（默认 3）、`auto_reset_retry`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
+| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`task_id` / `plan_id`（可选，副作用技能重放建议传新值），`confirmed`（已废弃，高风险动作仍需逐动作确认），`save_input_text`（默认 false），`display`（可选） | 按参数替换展开模板 → 校验参数完整性/过期/重放上限/熔断/前置条件/前台包名 → 走计划执行公共路径（副作用动作重走设备端 RiskPolicy）→ 回写成功/失败统计。`display="virtual"` 时整套技能在虚拟屏重放。 |
 | `agent_skill_delete` | `skill_id` | 删除一条技能。 |
-| `agent_get_state` | `display`（可选）、`selector`、`screenshot`、`since_version` | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、状态版本号与动作白名单说明。规划前先调用。`display="virtual"` 时返回虚拟屏前台包名与 OCR 可见文本（`text_source=ocr`，无焦点控件/控件树）。 |
+| `agent_skill_cleanup` | `keep_days`（可选，只保留最近 N 天的 recorded 轨迹；默认按 7 天过期清理） | 清理过期或超过 40 条的 recorded 自动录制轨迹；taught 技能不受影响。 |
+| `agent_get_state` | `display`（可选）、`selector`、`screenshot`、`since_version` | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、`state_version`（内容不变复用、变化才递增）与动作白名单说明。规划前先调用，并用返回的 `state_version` 作为计划的 `based_on_state_version`。`display="virtual"` 时返回虚拟屏前台包名与 OCR 可见文本（`text_source=ocr`，无焦点控件/控件树）。 |
 | `agent_verify_condition` | `condition`（JSON 条件）、`display`（可选） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。`display="virtual"` 时按虚拟屏 OCR 文本与前台包名求值（`resource_id`/`focused_edit` 不可用）。 |
-| `agent_cancel_task` | `task_id` | 取消一个正在执行的任务计划（可在计划执行中并发调用）。 |
-| `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认；`grant=true` 放行，`false` 拒绝并停止计划。 |
-| `agent_task_status` | 无 | 查询当前正在执行的任务：第几步、当前动作、是否有等待中的风险确认。 |
+| `agent_confirm_action` | `task_id`，`action_id`，`action_digest`，`plan_id`（建议与 pending 一致），`ttl_ms`（默认 120000，最大 600000） | **【风险确认】** 登记一条动作级确认授权：绑定 task_id + plan_id + action_id + 动作内容摘要，逐动作、单次消费、过期失效；参数被替换（摘要变化）即自动失效。随后把原计划原样重发即可继续。 |
+| `agent_cancel_task` | `task_id`，`display`（可选，校验任务所属屏） | 取消一个正在执行的任务计划（可在计划执行中并发调用）；传入 `display` 时若与任务所在屏不一致会拒绝取消。 |
+| `agent_confirm_task` | `task_id`，`action_id`（可省），`grant` | 应答设备上弹出的风险确认（`request_confirmation` 动作）：`grant=true` 放行，`false` 拒绝并停止计划。 |
+| `agent_task_status` | 可选 `task_id`（传则返回该任务详情） | 查询 Agent 任务状态：运行中任务列表（task_id、display_id、goal、状态 `RUNNING/WAITING_CONFIRMATION`、当前步/动作）、display 占用、等待中的确认、未消费授权。 |
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
+| `agent_metrics` | `action`（`snapshot` 默认 / `reset`） | 端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、`DEVICE_BUSY`/`STALE_PLAN`/确认授予拒绝次数、重规划次数、技能重放次数，用于改造前后对比。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
@@ -239,7 +242,8 @@ curl -s "$URL" \
   "task_id": "task_demo",
   "plan_id": "plan_001",
   "goal": "打开设置并搜索蓝牙",
-  "confirmed": false,
+  "based_on_state_version": 12,
+  "based_on_state_hash": "可选：agent_get_state 返回的 state_hash",
   "actions": [
     {
       "id": "a1",
@@ -264,7 +268,8 @@ curl -s "$URL" \
 }
 ```
 
-每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high）。
+**状态版本绑定（P0）**：`based_on_state_version` 必填，取 `agent_get_state` 返回值；`based_on_state_hash` 可选，提供时一并校验。设备端在计划开始时对照当前屏幕状态：若版本/摘要不一致（页面已变化）→ 返回 `STALE_PLAN`，**不执行任何动作**，同时返回 `current_state` 与 `replan_hint`，Planner 必须基于最新状态重新规划。
+每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定）。
 
 ### 8.2 动作白名单
 
@@ -309,19 +314,31 @@ curl -s "$URL" \
 
 字段：`visible_text`、`visible_text_contains`、`text_gone`、`resource_id`、`foreground_package`、`foreground_package_not`、`focused_edit`，以及嵌套 `all` / `any`。未知字段会被拒绝，防止条件拼错被静默忽略。
 
-### 8.4 风险与确认
+### 8.4 风险与确认（设备端 RiskPolicy，逐动作绑定）
 
-- 动作可标注 `risk: low/medium/high`（`long_click_node`/`scroll` 默认 medium，`request_confirmation` 默认 high）。
-- 含 `high` 动作且计划未置 `confirmed: true` 时，计划不执行，返回 `NEED_CONFIRMATION` 与待确认清单。
-- 用户确认后，把原计划加 `"confirmed": true` 重新提交即放行。
-- **设备侧确认**：计划内放一个 `request_confirmation` 动作，执行到该步时手机会弹出高优先级通知（确认执行 / 取消按钮），同时上游可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态；用户未在 timeout 内确认则计划停止。
+- **设备端独立判定**：`agent_execute_plan` 不再信任计划里的 `risk` 字段；每个动作在设备端按 `RiskPolicy` 重新判定 `low/medium/high`。返回结果带 `policy_risk`（设备端判定）、`model_risk`（模型原标注）、`side_effect`、`semantic_unknown`。
+- **判定规则**：
+  - `launch_app` / `find_node` / `wait_until` / `capture_screen` / `press_back` → `low`；
+  - `tap` / `swipe` / `scroll` / 通用 `click_node` / `long_click_node` → 至少 `medium`（坐标/滚动语义未知，标 `semantic_unknown`）；
+  - `click_node` / `long_click_node` 的文字或 resource-id 含发送/删除/支付/转账/发布/授权/确认等副作用词 → `high`；在敏感应用（支付/银行/短信等）内无法判断语义的点击 → `high`；
+  - `input_text` 含 `submit:true` 回车提交、文本含敏感输入词（密码/验证码/支付密码等）或前台为敏感应用 → `high`；
+  - `request_confirmation` → 计划暂停等待用户确认（本身不计为需要额外授权）。
+  - 模型给 `risk:"low"` 不能降低设备端 `high` 判定；`plan.confirmed:true` **已废弃**，仅是弱标记，不能放行任何需要确认的动作。
+- **动作级确认授权**：计划执行前会逐动作预检。存在需要确认的动作且未获有效授权 → 返回 `NEED_CONFIRMATION`，附带 `pending_confirmations`（`task_id`、`plan_id`、`action_id`、`action_digest`、`action_summary`、`policy_risk`、`side_effect`、`reasons` 等）与 `confirm_hint`，此时**不执行任何动作**。
+- 用户同意后调用 `agent_confirm_action(task_id, plan_id, action_id, action_digest, ttl_ms)` 登记授权：绑定 `task_id + plan_id + action_id + 动作内容摘要`（SHA-256），**逐动作、单次消费（执行后作废）、有效期默认 120s（最大 600s）、任务结束统一回收**；动作参数被替换导致摘要变化时旧授权自动失效，需重新确认。登记后把原计划原样重发即可继续。
+- 执行时若授权校验失败/过期 → 返回 `NEED_CONFIRMATION`（`grant_invalid` 审计记录）并停止，不会执行该动作；成功消费写 `action_grant_consumed` 审计。副作用动作重试次数强制为 1（`retry_capped`）。
+- **设备侧确认（`request_confirmation` 动作）**：计划执行到该步时进入 `WAITING_CONFIRMATION` 状态，手机弹出高优先级通知（确认执行 / 取消按钮），上游可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态；等待期间仍持有该 display 的占用；用户在 timeout 内未确认则返回 `NEED_CONFIRMATION` 并停止。
+- **display 级互斥（P0）**：同一 display 同时只允许一个任务执行（含 `WAITING_CONFIRMATION` 等待确认期间）；并发提交另一个任务返回 `DEVICE_BUSY` 与 `running_task_id`、`display_id`，不执行任何动作。不同 display 相互独立：主屏任务与虚拟屏任务可并行，互不阻塞。取消任务时若传入 `display`，必须与任务所属 display 一致，否则拒绝。任务结束（成功/失败/取消/异常/超时）统一在 finally 释放占用、取消标记、剩余授权并更新任务状态。
 - 防重放：同一 `task_id + plan_id + 动作序列` 的计划只能提交一次，重复提交返回 `DUPLICATE_PLAN`（重试请新 plan_id）。
-- 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），`input_text` 内容自动脱敏。
-- 发送消息、删除、支付、发布等外部副作用动作应标 `high`。
+- 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），敏感参数键自动打码、长文本脱敏并记录动作摘要，`input_text` 内容默认脱敏。
 
-### 8.5 失败与重规划
+### 8.5 失败、生命周期与重规划
 
-任一步失败（`TARGET_NOT_FOUND` / `AMBIGUOUS_MATCH` / `TIMEOUT` / `POSTCONDITION_FAILED` / `PRECONDITION_FAILED` / `CANCELLED` 等）→ 后续动作不会执行；返回体带 `error`、完整每步 `results`，以及 `current_state`（停止时刻的前台应用与可见文本快照）+ `replan_hint`。Planner 应基于 `current_state` 重新规划，而不是沿用旧计划继续盲跑。
+任务状态（`final_status`）：`QUEUED` → `RUNNING` / `WAITING_CONFIRMATION` → 以下终态之一：`SUCCESS`、`FAILED`；计划级拒绝/终止状态码：`CANCELLED`、`STALE_PLAN`、`DEVICE_BUSY`、`DUPLICATE_PLAN`、`INVALID_PLAN`、`NEED_CONFIRMATION`、`PRECONDITION_FAILED`、`POSTCONDITION_FAILED`、`COMPLETION_UNVERIFIED`；技能重放另有 `SKILL_PRECONDITION_FAILED`、`SKILL_EXPIRED`、`SKILL_REPLAY_LIMIT`、`SKILL_CIRCUIT_OPEN`。无论成功、失败、取消还是异常，任务结束都会统一清理：释放 display 占用、清除运行状态与取消标记、回收未消费授权、写入轨迹与审计。
+
+任一步失败（`TARGET_NOT_FOUND` / `AMBIGUOUS_MATCH` / `TIMEOUT` / `POSTCONDITION_FAILED` / `PRECONDITION_FAILED` / `CANCELLED` 等）→ 后续动作不会执行；返回体带 `error`、完整每步 `results`，以及 `current_state`（停止时刻的前台应用、可见文本与 state_version）+ `replan_hint`。Planner 应基于 `current_state` 重新规划，而不是沿用旧计划继续盲跑。
+
+`agent_get_state` 的 `state_version` 按屏维护：快照内容不变时复用版本号，内容变化才递增（缓存命中返回副本，不污染缓存）；`since_version` 可判断自某版本以来是否变化。
 
 ### 8.6 典型用法（给 MCP 客户端的提示）
 
@@ -347,6 +364,15 @@ curl -s "$URL" \
 **实测基准**（K40 / 1220x2712 / 抖音）：`douyin.search_profile` 技能热启动 ~2.6s、冷启动 ~4.5s（对比逐轮 MCP 往返规划的 4min+）。等待列表加载完成的可靠特征是列表内按钮 desc（如「关注按钮」），行内文本不可用作条件。
 
 **失败自愈（v1.13.2）**：技能定义 `auto_reset_retry: true`（仅限无副作用技能：搜索/浏览/进主页；含点赞/发送等写操作的技能勿开，避免重复执行）时，`agent_skill_run` 首次失败后设备端自动 `force-stop` 目标应用冷启动并重跑整个技能，返回「首次失败后已自动复位重试成功」。统计只按最终结果记一次。这解决「热启动落在非预期页面 → 前置等待失败 → 任务停摆」的问题。云端侧铁律：技能/计划失败严禁直接放弃，返回体 `current_state` 是真实设备状态，必须基于它重新规划续作。
+
+**轨迹脱敏与保留期（v1.20）**：
+- 自动录制（`recorded/*`）默认脱敏：`input_text` 原文替换为 `{text}` 占位并登记参数 `text`；敏感字段（密码/验证码/token 等）打码为 `***`；`agent_skill_list` 中标记「已脱敏」。仅当调用方显式传 `save_input_text: true`（用户明确同意）才保留输入原文（截断预览）。
+- 保留期：recorded 轨迹默认 7 天过期，每个技能最多保留 40 条（超出清理最旧），`agent_skill_list` 展示过期时间，`agent_skill_cleanup` 可手动清理；升级前遗留的旧 recorded 轨迹会迁移为已脱敏并补上过期时间。taught 技能不受影响。
+- 只读查看：`recorded` 轨迹可删除/清理，不会被自动冷启动重放。
+
+**重放安全校验（v1.20，`agent_skill_run`）**：按顺序校验参数完整性 → 过期 → 重放上限（`replay_count >= max_replays` → `SKILL_REPLAY_LIMIT`）→ 连续失败熔断（`fail_streak >= max_fail_streak` → `SKILL_CIRCUIT_OPEN`）→ 技能 `precondition` 页面条件与前台包名 → 展开步骤走计划执行公共路径。含副作用的动作在重放时**重走设备端 RiskPolicy 与动作级确认**（`auto_reset_retry` 对副作用技能自动禁用并提示）；计划级拒绝（`STALE_PLAN`/`DEVICE_BUSY` 等）不计入技能失败统计。返回首行摘要包含 `replay_count`/`fail_streak`。
+
+**端到端指标（`agent_metrics`）**：`snapshot` 返回 `mcp_roundtrips`、`screenshot_count`、`action_count`、`wait_count`、`action_avg_ms`、`verify_avg_ms`、`wait_avg_ms`、`tasks_total/success/failed/cancelled`、`success_rate`、`task_p50_ms`/`task_p95_ms`、`device_busy`、`stale_plans`、`need_confirmation`、`confirm_granted`/`confirm_denied`、`replan_events`、`skill_replays`；`reset` 清零，用于改造前后对比与回归基线。
 
 ### 视觉定位（无控件树应用）
 

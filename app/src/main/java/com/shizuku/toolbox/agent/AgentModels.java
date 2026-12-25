@@ -172,9 +172,37 @@ public final class AgentModels {
         public int timeoutMs = 10_000;
         public Retry retry = new Retry();
         public String onFailure = "replan";  // replan | stop | continue
-        public String risk = "low";          // low | medium | high
+        /**
+         * 模型声明的风险等级（low | medium | high）：仅作提示，写入审计；
+         * 设备端实际风险由 RiskPolicy 独立判定，模型不能通过降低该字段绕过确认。
+         */
+        public String risk = "low";
         public String reason;                // request_confirmation 用
         public String summary;               // request_confirmation 用
+
+        /** 序列化为动作对象（摘要/轨迹保存用，字段稳定） */
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id == null ? "" : id);
+                o.put("type", type == null ? "" : type);
+                o.put("args", args == null ? new JSONObject() : args);
+                if (selector != null) o.put("selector", selector.toJson());
+                if (precondition != null) o.put("precondition", precondition.toJson());
+                if (postcondition != null) o.put("postcondition", postcondition.toJson());
+                o.put("timeout_ms", timeoutMs);
+                if (retry != null) {
+                    o.put("retry", new JSONObject().put("max_attempts", retry.maxAttempts)
+                            .put("backoff_ms", retry.backoffMs));
+                }
+                o.put("on_failure", onFailure);
+                o.put("risk", risk);
+                if (reason != null && !reason.isEmpty()) o.put("reason", reason);
+                if (summary != null && !summary.isEmpty()) o.put("summary", summary);
+            } catch (Exception ignored) {
+            }
+            return o;
+        }
 
         public String argString(String key, String def) {
             String v = args.optString(key, def);
@@ -208,8 +236,18 @@ public final class AgentModels {
         public String goal;
         public List<Action> actions = new ArrayList<>();
         public Condition completion;
-        /** 调用方已确认所有标注 confirm_required 的动作（风险确认通道） */
+        /**
+         * 历史兼容字段（弱标记）：仅记录“调用方自称已确认”，
+         * 第二轮改造后不再能单独放行任何高风险动作（必须逐动作 grant）。
+         */
         public boolean confirmed;
+        /**
+         * 计划基于的状态版本（来自 agent_get_state 的 state_version）。
+         * -1 表示调用方未提供（旧版计划，按兼容路径执行并记录缺失提示）。
+         */
+        public long basedOnStateVersion = -1L;
+        /** 可选：计划基于的状态指纹（state_hash），提供时与版本一并校验 */
+        public String basedOnStateHash = "";
 
         public int totalTimeoutMs() {
             int sum = 0;
@@ -237,6 +275,12 @@ public final class AgentModels {
         plan.planId = root.optString("plan_id", "");
         plan.goal = root.optString("goal", "");
         plan.confirmed = root.optBoolean("confirmed", false);
+        plan.basedOnStateVersion = root.has("based_on_state_version")
+                ? root.optLong("based_on_state_version", -1L) : -1L;
+        if (plan.basedOnStateVersion < -1L) {
+            plan.basedOnStateVersion = -1L;
+        }
+        plan.basedOnStateHash = root.optString("based_on_state_hash", "").trim();
         JSONArray actions = root.optJSONArray("actions");
         if (actions == null || actions.length() == 0) {
             throw new ProtocolException("计划缺少 actions 数组（至少一个动作）");
