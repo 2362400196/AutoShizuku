@@ -1097,6 +1097,7 @@ def _norm(node, key, default=0.5):
 def _resolve_pt(node, coord_keys, name_keys, W, H, points_map, log, areas_map=None):
     """节点坐标解析：优先点位/区域引用（归一化；区域取中心），否则自带归一化坐标。
     返回像素 (x, y)。name_keys 依次查点位名、区域名字段。"""
+    missing = []
     for nk in name_keys:
         name = str(node.get(nk) or "").strip()
         if not name:
@@ -1111,7 +1112,11 @@ def _resolve_pt(node, coord_keys, name_keys, W, H, points_map, log, areas_map=No
             cy = _norm(a, "y") + _norm(a, "h") / 2
             log.append(f"区域「{name}」中心 ({cx:.4f}, {cy:.4f})")
             return round(cx * W), round(cy * H)
+        missing.append(name)
     nx, ny = _norm(node, coord_keys[0]), _norm(node, coord_keys[1])
+    if missing:
+        # 引用的点位/区域在当前运行设备的库里不存在（常见于换设备运行）→ 退回节点自身坐标并提示
+        log.append(f"注意：{'、'.join(missing)} 在当前设备的点位/区域库中不存在，已按节点自身坐标 ({nx:.4f}, {ny:.4f}) 执行")
     return round(nx * W), round(ny * H)
 
 def _crop_jpeg(jpeg_bytes: bytes, x: float, y: float, w: float, h: float) -> bytes:

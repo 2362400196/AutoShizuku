@@ -196,7 +196,8 @@ async function renderPoints(view) {
   await loadDevicesList();
   view.innerHTML = `
     <div class="page-title">取点工具</div>
-    <div class="page-sub">截图上取点位 / 框选区域并命名保存，供流程画布的任意节点引用插入</div>
+    <div class="page-sub">截图上取点位 / 框选区域并命名保存，供流程画布的任意节点引用插入（自己的设备、好友共享的设备都可以选）</div>
+    <div class="pts-share-tip" id="p-share-tip" style="display:none"></div>
     <div class="pts-wrap">
       <div class="pts-left panel">
         <div class="pts-bar">
@@ -239,6 +240,7 @@ async function renderPoints(view) {
     const d = DEVICES.find(x => x.id === PTS.rowId);
     PTS.deviceId = d ? d.deviceId : "";
     PTS.screen = null; $("#p-size").textContent = "";
+    updatePtsShareTip();
     deviceScreenSize(PTS.rowId).then(s => { if (s) { PTS.screen = s; $("#p-size").textContent = `${s[0]} × ${s[1]}`; } });
     await reloadPtsData();
     renderPtsList(); drawPtsOverlay();
@@ -336,6 +338,21 @@ async function renderPoints(view) {
 }
 
 function setPtsHint(t) { const el = $("#p-hint"); if (el) el.textContent = t || "获取截图后：点「新增点位」输入名称，再点击截图写入坐标；「新增区域」为两次点击框选。"; }
+
+/** 取点工具当前选中的是好友共享设备时，顶部提示操作会落到对方手机上 */
+function updatePtsShareTip() {
+  const el = $("#p-share-tip");
+  if (!el) return;
+  const d = DEVICES.find(x => x.id === PTS.rowId);
+  if (d && d.shared) {
+    el.style.display = "block";
+    el.innerHTML = `<b>共享设备</b> · ${esc(d.name || d.deviceId)}${d.owner ? `（所有者 ${esc(d.owner)}）` : ""}`
+      + " — 这里的截图、取点后的「测试点击」都会直接作用到对方的手机屏幕上";
+  } else {
+    el.style.display = "none";
+    el.textContent = "";
+  }
+}
 
 function ptsImagePoint(e) {
   const img = PTS.img;
@@ -548,7 +565,7 @@ async function renderFlows(view) {
   }));
   view.innerHTML = `
     <div class="page-title">流程编排</div>
-    <div class="page-sub">录制完成后在画布里编排：插入取点工具的点位/区域，手动填坐标滑动，节点组合可存进工具库随时调用</div>
+    <div class="page-sub">录制完成后在画布里编排：插入取点工具的点位/区域，手动填坐标滑动，节点组合可存进工具库随时调用；好友共享的设备也可直接选中运行、截图取点</div>
     <div class="fl-wrap">
       <aside class="fl-list panel">
         <button class="btn orange" id="fl-new" style="width:100%">＋ 新建流程</button>
@@ -1618,7 +1635,10 @@ async function insertToolFragment(frag, name) {
 async function openNodeEditor(id) {
   const n = FL.nodes.find(x => x.id === id);
   if (!n) return;
-  const devOpts = DEVICES.map(d => `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(flDevLabel(d))}</option>`).join("");
+  // 截图取点默认选中当前运行设备（含好友共享的设备），省一步手动切换
+  const shotDef = (DEVICES.find(d => d.id === FL.runDevRow && d.online) || DEVICES.find(d => d.online) || {}).id;
+  const devOpts = DEVICES.map(d =>
+    `<option value="${d.id}" ${d.online ? "" : "disabled"} ${d.id === shotDef ? "selected" : ""}>${esc(flDevLabel(d))}</option>`).join("");
   const airDef = FL.runDevRow || (DEVICES.find(d => d.online) || {}).id;
   const airOpts = DEVICES.map(d =>
     `<option value="${d.id}" ${d.id === airDef ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(flDevLabel(d))}</option>`).join("");
@@ -1629,7 +1649,7 @@ async function openNodeEditor(id) {
       ${["tap", "swipe"].includes(n.nodeType) ? `
       <div class="ne-pick">
         <div class="ne-pick-bar">
-          <select id="ne-dev" style="max-width:140px"><option value="">选择设备截图</option>${devOpts}</select>
+          <select id="ne-dev" style="max-width:140px">${shotDef ? "" : `<option value="">选择设备截图</option>`}${devOpts}</select>
           <button class="btn tiny" id="ne-shot">获取截图</button>
           <span class="ne-pick-hint" id="ne-hint">${n.nodeType === "swipe" ? "第1击起点 / 第2击终点" : "点击画面写入坐标"}</span>
         </div>
@@ -2090,7 +2110,7 @@ function imgNormPoint(img, e) {
  *  保存成功后回调 onPick(模板名)（供找图/等画面节点回填）。 */
 async function openTplManager(onPick) {
   await loadDevicesList();
-  const defRow = FL.runDevRow || (DEVICES.find(d => d.online) || DEVICES[0] || {}).id;
+  const defRow = (DEVICES.find(d => d.id === FL.runDevRow && d.online) || DEVICES.find(d => d.online) || DEVICES[0] || {}).id;
   openFlModal("模板图库 · 截取模板", `
     <div class="ne-pick-bar">
       <select id="tp-dev" style="max-width:150px">${DEVICES.map(d =>

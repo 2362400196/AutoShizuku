@@ -257,6 +257,9 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
 .pts-sep { display: inline-block; width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 .pts-hint { font-size: 12px; color: #a4691c; background: var(--accent-softer); border: 1px solid #f0dcc8;
   border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; }
+.pts-share-tip { font-size: 12px; color: #8a4b12; background: #fdf1e4; border: 1px dashed #e6b88c;
+  border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; }
+.pts-share-tip b { font-weight: 600; }
 .pts-stage { position: relative; background: #161310; border-radius: 12px; overflow: hidden;
   min-height: 320px; max-height: 74vh; display: flex; align-items: center; justify-content: center; }
 .pts-stage img { display: block; max-width: 100%; max-height: 74vh; object-fit: contain; cursor: crosshair;
