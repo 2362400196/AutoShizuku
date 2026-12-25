@@ -859,9 +859,15 @@ public final class AgentRuntime {
             try {
                 PerceptionProvider.Snapshot s = perception.snapshotLight();
                 out.put("current_state", s.toJson());
-                out.put("replan_hint", "以上 current_state 为停止时刻的真实设备状态"
+                String hint = "以上 current_state 为停止时刻的真实设备状态"
                         + "（state_version=" + s.stateVersion + "，state_hash=" + s.stateHash + "），"
-                        + "请基于它重新规划，不要沿用旧计划里假设的页面。");
+                        + "请基于它重新规划，不要沿用旧计划里假设的页面。";
+                if (s.a11yEmpty) {
+                    hint += "当前页面无障碍控件树为空（应用屏蔽无障碍，如微信），不是页面空白或元素不存在："
+                            + "请改用 current_state.visible_items 的 center_x/center_y 执行 tap 动作，"
+                            + "并用 visible_text 条件验证；不要因控件树为空或找不到控件而停止任务。";
+                }
+                out.put("replan_hint", hint);
             } catch (Throwable ignored) {
             }
         }

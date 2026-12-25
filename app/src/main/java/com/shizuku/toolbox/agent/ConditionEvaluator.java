@@ -118,7 +118,11 @@ public final class ConditionEvaluator {
     private boolean hasText(PerceptionProvider.Snapshot snap, String target,
                             boolean exact, boolean anyLength) {
         for (String t : snap.visibleTexts) {
-            if (exact ? t.equals(target) : t.contains(target)) {
+            // OCR 文本常与目标文案有出入（如「发送」识别成「发送消息」）：OCR 来源放宽为包含匹配
+            boolean hit = exact
+                    ? (t.equals(target) || (snap.ocrUsed && t.contains(target)))
+                    : t.contains(target);
+            if (hit) {
                 return true;
             }
         }
@@ -201,7 +205,7 @@ public final class ConditionEvaluator {
         }
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
-            r.detail = "无障碍服务未连接，控件查找不可用（可改用 tap 坐标兜底）";
+            r.detail = "无障碍服务未连接，控件查找不可用（可改用 tap 坐标兜底，或用 ocr_find 定位）";
             return r;
         }
         Pattern pattern = null;
@@ -215,13 +219,22 @@ public final class ConditionEvaluator {
             }
         }
         List<AccessibilityNodeInfo> hits = new ArrayList<>();
+        int totalNodes = 0;
         try {
+            totalNodes = countTree(root, 0, 600);
             walkFind(root, 0, sel, pattern, hits, 600);
         } finally {
             root.recycle();
         }
         if (hits.isEmpty()) {
-            r.detail = "没有匹配 " + sel.describe() + " 的可见节点";
+            if (totalNodes <= 1) {
+                // 微信等屏蔽无障碍的应用：控件树只有空节点。不能说成「没有该节点」，否则模型会直接放弃
+                r.detail = "当前页面无障碍控件树为空（应用屏蔽了无障碍，如微信），不是页面上没有该元素："
+                        + "请改用 ocr_find(text=..., click=true) 定位，或用 agent_get_state 的 visible_items"
+                        + "（center_x/center_y）走 tap 坐标动作，不要因控件树为空而停止任务";
+            } else {
+                r.detail = "没有匹配 " + sel.describe() + " 的可见节点";
+            }
             return r;
         }
         if (hits.size() > 1 && sel.index < 0) {
@@ -243,6 +256,22 @@ public final class ConditionEvaluator {
         r.candidates.add(PerceptionProvider.nodeJson(chosen));
         r.detail = "";
         return r;
+    }
+
+    /** 统计控件树节点数（区分「页面确实没有该元素」与「控件树为空被应用屏蔽」） */
+    private static int countTree(AccessibilityNodeInfo node, int depth, int budget) {
+        if (node == null || depth > 50 || budget <= 0) {
+            return 0;
+        }
+        int n = 1;
+        int children = node.getChildCount();
+        for (int i = 0; i < children && n < budget; i++) {
+            try {
+                n += countTree(node.getChild(i), depth + 1, budget - n);
+            } catch (Throwable ignored) {
+            }
+        }
+        return n;
     }
 
     private void walkFind(AccessibilityNodeInfo node, int depth, AgentModels.Selector sel,

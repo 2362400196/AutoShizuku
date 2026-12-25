@@ -28,6 +28,7 @@ import com.shizuku.toolbox.agent.AgentConfirmation;
 import com.shizuku.toolbox.agent.ConditionEvaluator;
 import com.shizuku.toolbox.agent.PerceptionProvider;
 import com.shizuku.toolbox.agent.PlanValidator;
+import com.shizuku.toolbox.agent.ScreenOcr;
 import com.shizuku.toolbox.agent.TraceRecorder;
 import com.shizuku.toolbox.agent.TrajectoryStore;
 import com.shizuku.toolbox.agent.Verifier;
@@ -124,7 +125,9 @@ public final class McpCore {
                     + "agent_skill_run 重放前会校验参数完整性、页面前置条件（precondition）与所属应用，不匹配返回 SKILL_PRECONDITION_FAILED；"
                     + "连续失败过多会熔断（SKILL_CIRCUIT_OPEN），重放次数超限返回 SKILL_REPLAY_LIMIT；用 agent_skill_cleanup 清理过期 recorded 轨迹，agent_metrics 查看端到端指标。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
-                    + "微信等 a11y 控件树为空的应用：agent_get_state 的 node_count=1 即说明该应用窗口不可读，此时用 ocr_find（依赖独立 OCR 插件 App ShizukuOCR，未安装时会报错提示安装；text 传目标文字，click=true 可一步找+点）替代 find_element/click_node，用 text_input 注入文字。"
+                    + "微信等屏蔽无障碍、控件树为空的应用（agent_get_state 返回 node_count=1 / a11y_tree_empty=true / text_source=ocr）：这只说明控件树不可读，不代表页面空白或任务失败，严禁因此停止或放弃任务；"
+                    + "平台已做 OCR 自动兜底（依赖独立 OCR 插件 App ShizukuOCR）：agent_get_state 自动用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y，可直接 tap），ui_dump 返回 OCR 文字坐标清单，find_element 自动改用 OCR 匹配；"
+                    + "Agent 计划里用 tap 坐标 + visible_text 条件（不要用 click_node/find_node/resource_id，它们会因控件树为空失败并提示改用 OCR）；单步调试用 ocr_find(text=..., click=true) 一步找+点，用 text_input 注入文字。"
                     + "微信等应用聊天输入栏可能停留在语音输入模式（底部是「按住 说话」按钮）：该模式点输入框不弹键盘、直接输入也不会生效；"
                     + "text_input / input_text 会在输入前自动识别并点击左侧键盘切换按钮、聚焦输入框后再输入（返回说明里带自动切换提示）；若返回语音输入模式相关错误，请先点输入框左侧的键盘图标切回键盘输入再重试。"
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
@@ -230,7 +233,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"ui_dump\","
-            + "  \"description\": \"导出当前界面的控件树，包含文本、resource-id、content-desc、可点击性与坐标范围。优先走无障碍直读（更快、无需等待界面空闲），失败回退 uiautomator。\","
+            + "  \"description\": \"导出当前界面的控件树，包含文本、resource-id、content-desc、可点击性与坐标范围。优先走无障碍直读（更快、无需等待界面空闲），失败回退 uiautomator。若目标应用屏蔽无障碍导致控件树为空（如微信），会自动改用屏幕 OCR 返回文字及中心坐标并说明，不要据此认为页面空白。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -240,7 +243,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"find_element\","
-            + "  \"description\": \"【需要无障碍服务】按文本或 content-desc 在当前屏幕控件树中查找元素并返回中心坐标（无障碍直读，无需等待界面空闲）。找到后可直接 tap 返回的坐标。\","
+            + "  \"description\": \"【需要无障碍服务】按文本或 content-desc 在当前屏幕控件树中查找元素并返回中心坐标（无障碍直读，无需等待界面空闲）。找到后可直接 tap 返回的坐标。若页面控件树为空（应用屏蔽无障碍，如微信），会自动改用屏幕 OCR 查找并返回坐标，不视为失败。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -253,7 +256,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"ocr_find\","
-            + "  \"description\": \"【OCR 视觉定位·无需控件树】截屏后由独立插件 App（ShizukuOCR）的离线中文 OCR 全屏识别，按关键词返回文字块的像素坐标，可直接 tap。适用于无障碍拿不到控件树的应用（微信等）——控件树为空时用它替代 find_element。click=true 时找到后立即点击首个匹配中心（找+点一步完成）。插件未安装时本工具会返回安装提示。\","
+            + "  \"description\": \"【OCR 视觉定位·无需控件树】截屏后由独立插件 App（ShizukuOCR）的离线中文 OCR 全屏识别，按关键词返回文字块的像素坐标，可直接 tap。适用于无障碍拿不到控件树的应用（微信等）——控件树为空时自动兜底同样走 OCR。click=true 时找到后立即点击首个匹配中心（找+点一步完成）。插件未安装时本工具会返回安装提示。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -482,7 +485,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_get_state\","
-            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、state_version（状态版本，内容不变则复用同一版本，内容变化才递增）、state_hash（内容指纹）与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，并把 state_version 原样填入计划的 based_on_state_version。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
+            + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、state_version（状态版本，内容不变则复用同一版本，内容变化才递增）、state_hash（内容指纹）与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，并把 state_version 原样填入计划的 based_on_state_version。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；主屏应用屏蔽无障碍时（如微信，控件树只有空节点）自动改用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y）、text_source=ocr、a11y_tree_empty=true 与 hint——这只是控件树不可读，不代表页面空白，可用 visible_items 坐标 tap 或 visible_text 条件继续规划；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1038,14 +1041,19 @@ public final class McpCore {
 
     private JSONArray toolUiDump(JSONObject args) throws Exception {
         requireReady();
-        if (!args.optBoolean("raw", false)) {
+        boolean raw = args.optBoolean("raw", false);
+        if (!raw) {
             // 优先走无障碍直读：不等界面空闲，毫秒级返回
-            String a11y = accessibilityDump(400);
+            int[] nodeCount = {0};
+            String a11y = accessibilityDump(400, nodeCount);
             if (a11y != null) {
+                if (nodeCount[0] <= 1) {
+                    // 微信等屏蔽无障碍的应用：控件树只有空节点。直接给出 OCR 文字与坐标，避免模型以为页面为空而停止
+                    return textContent(emptyTreeOcrDump(a11y));
+                }
                 return textContent(a11y);
             }
         }
-        boolean raw = args.optBoolean("raw", false);
         String cmd = "rm -f " + UI_DUMP_PATH
                 + "; uiautomator dump " + UI_DUMP_PATH + " >/dev/null 2>&1; cat " + UI_DUMP_PATH + " 2>/dev/null";
         ShellManager.ExecResult r = execSync(cmd, 25);
@@ -1067,7 +1075,36 @@ public final class McpCore {
         if (raw) {
             return textContent(clip(xml, 100_000));
         }
-        return textContent(summarizeUiXml(xml));
+        String summary = summarizeUiXml(xml);
+        if (summary.contains("没有找到带文本或可交互的控件")) {
+            return textContent(emptyTreeOcrDump(""));
+        }
+        return textContent(summary);
+    }
+
+    /**
+     * 控件树为空（微信等屏蔽无障碍）时的 ui_dump 返回：
+     * 明确「不是空页面」，并自动改用屏幕 OCR 给出文字 + 中心坐标，模型可直接 tap 或 ocr_find。
+     */
+    private String emptyTreeOcrDump(String rawTreeLine) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("当前界面无障碍控件树为空")
+                .append(rawTreeLine == null || rawTreeLine.isEmpty() ? "（0 个节点）" : "（仅有空节点，无可用控件）")
+                .append("——该应用屏蔽了无障碍读取（常见于微信），这不代表页面空白或操作失败。\n");
+        ScreenOcr.Result r = ScreenOcr.read(appContext, shell(), 0);
+        if (!r.ok()) {
+            sb.append("屏幕 OCR 也不可用：").append(r.error)
+                    .append("。可改用 screenshot 查看画面后按坐标 tap，或检查 ShizukuOCR 插件；不要仅因控件树为空而停止任务。");
+            return sb.toString();
+        }
+        if (r.items.isEmpty()) {
+            sb.append("屏幕 OCR 未识别到文字，可用 screenshot 查看画面后按坐标 tap；不要仅因控件树为空而停止任务。");
+            return sb.toString();
+        }
+        sb.append("以下为当前屏幕 OCR 识别到的文字及中心坐标（可直接 tap(x,y)，或 ocr_find(text=..., click=true)）：\n");
+        sb.append(r.formatLines(60));
+        sb.append("\n提示：该页面 find_element / click_node 同样拿不到控件树，请以本 OCR 清单或 ocr_find 定位；不要因控件树为空而停止任务。");
+        return sb.toString();
     }
 
     private JSONArray toolStreamStatus() throws Exception {
@@ -1671,6 +1708,9 @@ public final class McpCore {
         }
         sb.append("）：\n");
         sb.append(s.describe()).append('\n');
+        if (s.a11yEmpty) {
+            sb.append("⚠ ").append(PerceptionProvider.Snapshot.a11yEmptyHint(s)).append('\n');
+        }
         JSONObject sj = s.toJson();
         if (changed != null) {
             sj.put("changed", changed);
@@ -2037,7 +2077,7 @@ public final class McpCore {
     // ------------------------------------------------------------ 无障碍控件树（ui_dump / find_element 核心）
 
     /** 深度遍历无障碍控件树，返回摘要文本；树不可用时返回 null。 */
-    private String accessibilityDump(int maxNodes) {
+    private String accessibilityDump(int maxNodes, int[] nodeCountOut) {
         android.view.accessibility.AccessibilityNodeInfo root = UiTreeService.rootOrNull(2000);
         if (root == null) {
             return null;
@@ -2048,6 +2088,9 @@ public final class McpCore {
             dumpNode(root, 0, sb, count, maxNodes, null, null, false);
         } finally {
             root.recycle();
+        }
+        if (nodeCountOut != null) {
+            nodeCountOut[0] = count[0];
         }
         return count[0] == 0 ? null : sb.toString().trim();
     }
@@ -2145,12 +2188,54 @@ public final class McpCore {
         StringBuilder sb = new StringBuilder();
         int[] count = {0};
         int[][] first = {null};
+        int totalNodes = 0;
         try {
+            totalNodes = countTreeNodes(root, 0, 600);
             dumpNode(root, 0, sb, count, maxResults, pattern, first, true);
         } finally {
             root.recycle();
         }
         if (count[0] == 0) {
+            if (totalNodes <= 1) {
+                // 微信等屏蔽无障碍的应用：控件树只有空节点。自动改用屏幕 OCR 查找，避免模型就此放弃
+                ScreenOcr.Result r = ScreenOcr.read(appContext, shell(), 0);
+                if (!r.ok()) {
+                    throw new ToolFailure("当前页面控件树为空（应用屏蔽了无障碍，如微信），页面并非空白；"
+                            + "屏幕 OCR 也不可用：" + r.error
+                            + "。可用 screenshot 查看画面后按坐标 tap，不要仅因控件树为空而停止任务。");
+                }
+                StringBuilder hits = new StringBuilder();
+                int n = 0;
+                int[] firstXy = {-1, -1};
+                for (ScreenOcr.Item it : r.items) {
+                    if (n >= maxResults) break;
+                    boolean ok;
+                    try {
+                        ok = pattern.matcher(it.text).find();
+                    } catch (Throwable t) {
+                        ok = it.text.contains(text);
+                    }
+                    if (!ok) continue;
+                    n++;
+                    if (firstXy[0] < 0) {
+                        firstXy[0] = it.centerX;
+                        firstXy[1] = it.centerY;
+                    }
+                    if (hits.length() > 0) hits.append('\n');
+                    hits.append("  (").append(it.centerX).append(", ").append(it.centerY)
+                            .append(") \"").append(clip(it.text, 60)).append('"');
+                }
+                if (n > 0) {
+                    return textContent("当前页面控件树为空（应用屏蔽了无障碍，如微信），已自动改用屏幕 OCR 定位：找到 "
+                            + n + " 个匹配（中心 " + firstXy[0] + "," + firstXy[1] + "）：\n" + hits
+                            + "\n建议直接 tap (" + firstXy[0] + ", " + firstXy[1]
+                            + ")，或 ocr_find(text=\"" + text + "\", click=true)");
+                }
+                throw new ToolFailure("当前页面控件树为空（应用屏蔽了无障碍，如微信），页面并非空白；"
+                        + "屏幕 OCR 也未找到匹配「" + text + "」的文字。当前屏幕 OCR 识别到 "
+                        + r.items.size() + " 行文字：\n" + r.formatLines(15)
+                        + "\n请从上面选择目标文案用 ocr_find(text=..., click=true) 或 tap 其坐标；不要就此停止任务。");
+            }
             throw new ToolFailure("未找到匹配「" + text + "」的元素（可用 regex:true 换正则，"
                     + "或先用 ui_dump 查看当前屏幕有哪些控件）");
         }
@@ -2162,6 +2247,23 @@ public final class McpCore {
             out.append("建议直接 tap (").append(first[0][0]).append(", ").append(first[0][1]).append(")");
         }
         return textContent(out.toString());
+    }
+
+    /** 统计控件树节点数（区分「页面没有该元素」与「控件树为空被应用屏蔽」） */
+    private static int countTreeNodes(android.view.accessibility.AccessibilityNodeInfo node,
+                                      int depth, int budget) {
+        if (node == null || depth > 50 || budget <= 0) {
+            return 0;
+        }
+        int n = 1;
+        int children = node.getChildCount();
+        for (int i = 0; i < children && n < budget; i++) {
+            try {
+                n += countTreeNodes(node.getChild(i), depth + 1, budget - n);
+            } catch (Throwable ignored) {
+            }
+        }
+        return n;
     }
 
     // ------------------------------------------------------------ 批量动作 / 打开应用（提速）

@@ -56,8 +56,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `long_press` | `x`, `y`, `duration`（默认 800ms）、`highlight`（默认 false） | 长按。`highlight=true` 时长按前闪红色高亮圈。 |
 | `key` | `key` | 按键名（`back`、`home`、`recents`、`enter`、`delete`、`menu`、`power`、`volume_up`、`volume_down`、`wakeup`、`dpad_up/down/left/right`、`center`、`tab`、`escape`、`search`）或数字 keycode。 |
 | `text_input` | `text`, `submit`（默认 false） | 向焦点输入框键入文本，支持中文（非 ASCII 通过剪贴板+粘贴键注入，输入框需已聚焦），可选回车提交。**输入前自动预检语音输入模式（v1.21）**：若输入框停留在语音输入模式（如微信聊天栏底部是「按住 说话」按钮，点击不弹键盘、文字会被静默丢弃），会先自动点击输入栏左侧的键盘切换按钮并聚焦输入框再输入，返回说明里带自动切换提示；无法自动切换时返回明确错误而不是假装成功。 |
-| `find_element` | `text`（必填）、`regex`（默认 false，按正则匹配）、`limit`（默认 8，最多返回数） | **【需要无障碍服务】** 按文本 / content-desc 在控件树中查找元素并返回中心坐标，找到后可直接 tap 该坐标。走无障碍直读，无需等待界面空闲。 |
-| `ui_dump` | `raw`（默认 false） | 导出控件树；默认返回精简列表（坐标范围、文本、`resource-id`、`content-desc`、`clickable` 等），`raw=true` 返回原始 XML。开启无障碍服务后直读更快（可选）。 |
+| `find_element` | `text`（必填）、`regex`（默认 false，按正则匹配）、`limit`（默认 8，最多返回数） | **【需要无障碍服务】** 按文本 / content-desc 在控件树中查找元素并返回中心坐标，找到后可直接 tap 该坐标。走无障碍直读，无需等待界面空闲。**控件树为空（应用屏蔽无障碍，如微信）时自动改用屏幕 OCR 查找并返回坐标（v1.22）**，不视为失败；OCR 也没匹配时返回当前屏幕 OCR 文字清单并提示改用 `ocr_find` / `tap`，明确告知不要就此停止任务。 |
+| `ui_dump` | `raw`（默认 false） | 导出控件树；默认返回精简列表（坐标范围、文本、`resource-id`、`content-desc`、`clickable` 等），`raw=true` 返回原始 XML。开启无障碍服务后直读更快（可选）。**控件树为空（应用屏蔽无障碍，如微信）时自动改用屏幕 OCR 返回文字及中心坐标清单并说明「不是空页面」（v1.22）**。 |
 | `device_info` | 无 | 屏幕分辨率、密度、当前前台窗口/应用。 |
 | `recording_list` | 无 | 列出已保存的触摸录制（悬浮球面板「录制」按钮产生），含名称、步骤数、创建时间。 |
 | `recording_play` | `name`（必填）、`repeat`（循环次数 1–100，默认 1）、`screenshot`（默认 true） | 回放指定录制：按顺序执行其中的手势动作，可循环多次，结束截屏。适合复现用户手动演示的流程。 |
@@ -239,6 +239,12 @@ curl -s "$URL" \
 - 虚拟屏模式下自动化在离屏屏内运行，但与主屏共享声音/通知/剪贴板/应用数据，不等于多开分身；请遵守目标应用的使用条款。
 - `text_input` 非 ASCII 文本（如中文）通过剪贴板+粘贴键注入，输入框必须已获得焦点。
 - **语音输入模式自动切换（v1.21）**：微信等应用聊天输入栏若停留在语音输入模式（底部为「按住 说话」按钮），点输入框不会弹出键盘，直接输入文本会静默失效。`text_input`、`actions` 的 `text_input` 步骤与 Agent `input_text` 在输入前都会自动预检：主屏优先读无障碍控件树（输入框已聚焦且无语音按钮则跳过；存在语音提示则找同水平带的键盘切换控件点击并聚焦）；无障碍树为空（微信屏蔽）或虚拟屏时走截图 + 离线 OCR 识别底部「按住 说话」，再用像素聚类定位其左侧的键盘切换图标点击、点击语音按钮位置聚焦。切换成功时返回/动作结果带说明（MCP `text_input` 附带在返回文本括号里，`actions` 计入 log，Agent 结果写入 `note`）；确认无法切换时不伪造成功：`text_input` 返回错误、Agent `input_text` 返回 `PRECONDITION_FAILED` 并提示先手动点击输入框左侧键盘图标再重试。
+- **控件树为空时的 OCR 自动兜底（v1.22）**：微信等应用屏蔽无障碍，控件树只有空节点（`node_count=1`），只看控件树的模型会把「没有控件节点」当成页面为空/找不到元素而直接停止任务。现在平台自动兜底（依赖独立 OCR 插件 App ShizukuOCR，未安装时错误里会给出提示）：
+  - `agent_get_state`：检测到主屏控件树为空时自动截屏 OCR，填充 `visible_texts` 与 `visible_items`（每项 `{text, center_x, center_y}`，可直接 `tap`），并附带 `text_source="ocr"`、`a11y_tree_empty=true`、`hint` 与正文 ⚠ 提示（明确「不是空页面，不要停止任务」）；`visible_text` 系列条件与 `wait_until`/`postcondition` 仍可用（OCR 文本按包含匹配）。OCR 逐帧识别有抖动，此时 `state_hash`/`state_version` 只按前台包名计算（与改动前一致），避免无意义的 `STALE_PLAN`；页面是否变化请以 `visible_texts` / `visible_text` 条件为准。
+  - `ui_dump`：控件树为空时不再返回空节点，而是返回说明 + 屏幕 OCR 文字及中心坐标清单（可直接 `tap`）。
+  - `find_element`：控件树为空时自动改用 OCR 匹配 `text`/`regex` 并返回坐标；OCR 未匹配时给出 OCR 文字清单与「不要就此停止任务」的指引。
+  - Agent 计划：`click_node` / `find_node` / `input_text.target_selector` 在空控件树上返回 `TARGET_NOT_FOUND`，错误详情与失败结果的 `replan_hint` 会明确说明是控件树为空、提示改用 `visible_items` 的坐标 `tap` 或 `ocr_find`，并在 `current_state` 中附带 OCR 文本与坐标。
+  - 系统设置等控件树正常的应用完全走原路径，不受影响。
 - 修改端口/令牌后点击「保存并重启服务」生效，运行中的客户端需要重新连接。
 
 ## 8. Agent Runtime：ActionPlan 协议（v1.0）
@@ -282,6 +288,7 @@ curl -s "$URL" \
 ```
 
 **状态版本绑定（P0）**：`based_on_state_version` 必填，取 `agent_get_state` 返回值；`based_on_state_hash` 可选，提供时一并校验。设备端在计划开始时对照当前屏幕状态：若版本/摘要不一致（页面已变化）→ 返回 `STALE_PLAN`，**不执行任何动作**，同时返回 `current_state` 与 `replan_hint`，Planner 必须基于最新状态重新规划。
+主屏应用屏蔽无障碍（控件树为空，如微信）时快照文本来自 OCR，OCR 逐帧识别可能抖动，因此该情况下 `state_hash`/`state_version` 只按前台包名计算（不会因 OCR 文本抖动频繁 `STALE_PLAN`）；页面是否已变化请看 `visible_texts` 或使用 `visible_text` 条件判断。正常控件树应用（如系统设置）仍按前台+可见文本计算指纹。
 每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定）。
 
 ### 8.2 动作白名单
@@ -393,7 +400,7 @@ curl -s "$URL" \
 
 ### 视觉定位（无控件树应用）
 
-微信等应用的无障碍窗口不可读（`agent_get_state` 返回 node_count=1，原生 `uiautomator dump` 也只有空根节点），无法使用 `find_element`/`click_node`。替代方案：
+微信等应用的无障碍窗口不可读（`agent_get_state` 返回 node_count=1，原生 `uiautomator dump` 也只有空根节点），无法使用 `find_element`/`click_node`。**v1.22 起平台在控件树为空时会自动用屏幕 OCR 兜底**（`agent_get_state` 填 `visible_texts`/`visible_items` 并标 `a11y_tree_empty`、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动 OCR 匹配），模型不需要也不应该因为「控件树没有」而停止；仍可显式用下列方式：
 
 | 工具 | 说明 |
 |---|---|

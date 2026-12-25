@@ -1,11 +1,9 @@
 package com.shizuku.toolbox.agent;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import com.shizuku.toolbox.ShellManager;
-import com.shizuku.toolbox.mcp.OcrHelper;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -138,9 +136,15 @@ public final class PerceptionProvider {
         public boolean a11yConnected;
         /** 0=主屏；>0=虚拟屏 displayId */
         public int display;
-        /** 虚拟屏：可见文本来自 OCR 时为 true */
+        /** 虚拟屏：可见文本来自 OCR 时为 true；主屏控件树为空时 OCR 兜底成功也为 true */
         public boolean ocrUsed;
         public String ocrError = "";
+        /** 主屏：无障碍控件树为空/不可用（微信等屏蔽无障碍），可见文本改由屏幕 OCR 提供 */
+        public boolean a11yEmpty;
+        /** OCR 识别到的文字行（带中心坐标），控件树为空时供规划直接用 tap 坐标 */
+        public List<ScreenOcr.Item> ocrItems = new ArrayList<>();
+        /** OCR 截图高（像素），用于状态指纹过滤状态栏（时钟/电量/网速会抖动） */
+        public int ocrHeight;
         public String foregroundPackage = "";
         public String foregroundWindow = "";
         public JSONObject focusedNode;       // 可空
@@ -159,6 +163,9 @@ public final class PerceptionProvider {
             c.display = display;
             c.ocrUsed = ocrUsed;
             c.ocrError = ocrError;
+            c.a11yEmpty = a11yEmpty;
+            c.ocrItems = new ArrayList<>(ocrItems);
+            c.ocrHeight = ocrHeight;
             c.foregroundPackage = foregroundPackage;
             c.foregroundWindow = foregroundWindow;
             try {
@@ -181,8 +188,14 @@ public final class PerceptionProvider {
                 o.put("a11y_connected", a11yConnected);
                 if (display > 0) {
                     o.put("display", display);
+                }
+                if (display > 0 || a11yEmpty) {
                     o.put("text_source", ocrUsed ? "ocr" : "none");
                     if (!ocrError.isEmpty()) o.put("ocr_error", ocrError);
+                }
+                if (a11yEmpty) {
+                    o.put("a11y_tree_empty", true);
+                    o.put("hint", a11yEmptyHint(this));
                 }
                 o.put("foreground_package", foregroundPackage);
                 if (!foregroundWindow.isEmpty()) {
@@ -194,6 +207,21 @@ public final class PerceptionProvider {
                 JSONArray texts = new JSONArray();
                 for (String t : visibleTexts) texts.put(t);
                 o.put("visible_texts", texts);
+                if (!ocrItems.isEmpty()) {
+                    JSONArray items = new JSONArray();
+                    for (int i = 0; i < ocrItems.size() && i < 60; i++) {
+                        ScreenOcr.Item it = ocrItems.get(i);
+                        JSONObject io = new JSONObject();
+                        try {
+                            io.put("text", it.text);
+                            io.put("center_x", it.centerX);
+                            io.put("center_y", it.centerY);
+                        } catch (Exception ignored) {
+                        }
+                        items.put(io);
+                    }
+                    o.put("visible_items", items);
+                }
                 if (!editableTexts.isEmpty()) {
                     JSONArray eds = new JSONArray();
                     for (String t : editableTexts) eds.put(t);
@@ -206,6 +234,21 @@ public final class PerceptionProvider {
             return o;
         }
 
+        /** 控件树为空时的统一提示：明确「不是空页面、不要停」，并给出可执行的 OCR 定位方式 */
+        public static String a11yEmptyHint(Snapshot s) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("当前页面无障碍控件树为空（应用屏蔽了无障碍，如微信），页面并非空白：");
+            if (s.ocrUsed) {
+                sb.append("visible_texts 与 visible_items（带 center_x/center_y）来自屏幕 OCR；")
+                        .append("可直接用 visible_items 坐标 tap，或用 ocr_find(text=..., click=true)、visible_text 条件定位；");
+            } else {
+                sb.append("屏幕 OCR 也不可用（").append(s.ocrError.isEmpty() ? "未知原因" : s.ocrError)
+                        .append("），可截图查看画面后 tap 坐标，或检查 ShizukuOCR 插件；");
+            }
+            sb.append("不要因为控件树为空而停止任务。");
+            return sb.toString();
+        }
+
         /** 给 Planner 的一段紧凑文本摘要 */
         public String describe() {
             StringBuilder sb = new StringBuilder();
@@ -216,6 +259,15 @@ public final class PerceptionProvider {
             }
             sb.append(" 前台=").append(foregroundPackage.isEmpty() ? "?" : foregroundPackage)
                     .append(display > 0 ? "" : (a11yConnected ? "" : "（无障碍未连接）")).append('\n');
+            if (a11yEmpty) {
+                sb.append("无障碍控件树为空（应用屏蔽了无障碍，页面并非空白）：");
+                if (ocrUsed) {
+                    sb.append("可见文本与 visible_items 来自屏幕 OCR，可直接按坐标 tap");
+                } else {
+                    sb.append("屏幕 OCR 不可用").append(ocrError.isEmpty() ? "" : "（" + ocrError + "）");
+                }
+                sb.append('\n');
+            }
             if (focusedNode != null) {
                 String t = focusedNode.optString("text", "");
                 String cls = focusedNode.optString("className", "");
@@ -253,7 +305,9 @@ public final class PerceptionProvider {
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
             s.a11yConnected = false;
+            s.a11yEmpty = true;
             s.foregroundPackage = foregroundPackageFallback();
+            applyOcrFallback(s);
             s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
             s.stateHash = stateHash(s);
             return s;
@@ -266,9 +320,33 @@ public final class PerceptionProvider {
         } finally {
             root.recycle();
         }
+        // 控件树只有根节点/空节点（微信等屏蔽无障碍的应用）：页面并非空白，改用屏幕 OCR 兜底
+        if (s.nodeCount <= 1) {
+            s.a11yEmpty = true;
+            applyOcrFallback(s);
+        }
         s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
         s.stateHash = stateHash(s);
         return s;
+    }
+
+    /** 控件树为空时的 OCR 兜底：截屏识别，填充 visibleTexts / ocrItems；失败只记录 ocrError */
+    private void applyOcrFallback(Snapshot s) {
+        try {
+            ShellManager shell = ShellManager.get(appContext);
+            ScreenOcr.Result r = ScreenOcr.read(appContext, shell, s.display);
+            if (!r.ok()) {
+                s.ocrError = r.error;
+                return;
+            }
+            s.ocrUsed = true;
+            s.ocrItems = r.items;
+            s.ocrHeight = r.height;
+            s.visibleTexts = r.texts(60);
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
+            s.ocrError = msg.length() > 160 ? msg.substring(0, 160) : msg;
+        }
     }
 
     private void collect(AccessibilityNodeInfo root, Snapshot s) {
@@ -390,26 +468,15 @@ public final class PerceptionProvider {
         s.foregroundWindow = foregroundWindowVirtual(display);
         try {
             ShellManager shell = ShellManager.get(appContext);
-            Bitmap bmp = shell.vdScreenshotSync();
-            if (bmp == null) {
-                s.ocrError = "虚拟屏暂无画面";
+            ScreenOcr.Result r = ScreenOcr.read(appContext, shell, display);
+            if (!r.ok()) {
+                s.ocrError = r.error;
                 return;
             }
-            try {
-                JSONArray lines = OcrHelper.recognize(appContext, bmp);
-                List<String> texts = new ArrayList<>();
-                for (int i = 0; i < lines.length() && texts.size() < 60; i++) {
-                    JSONObject o = lines.optJSONObject(i);
-                    if (o == null) continue;
-                    String t = o.optString("text", "").trim();
-                    if (t.isEmpty() || t.length() > 120) continue;
-                    if (!texts.contains(t)) texts.add(t);
-                }
-                s.visibleTexts = texts;
-                s.ocrUsed = true;
-            } finally {
-                bmp.recycle();
-            }
+            s.ocrUsed = true;
+            s.ocrItems = r.items;
+            s.ocrHeight = r.height;
+            s.visibleTexts = r.texts(60);
         } catch (Throwable t) {
             String msg = t.getMessage() == null ? t.toString() : t.getMessage();
             s.ocrError = msg.length() > 160 ? msg.substring(0, 160) : msg;
@@ -519,7 +586,23 @@ public final class PerceptionProvider {
             if (s.display > 0) {
                 md.update(("#d" + s.display).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
-            for (String t : s.visibleTexts) {
+            List<String> hashTexts = s.visibleTexts;
+            if (s.a11yEmpty && s.display == 0) {
+                // 主屏控件树为空时文本来自屏幕 OCR：同行识别结果逐帧有差异（图片小字、动态内容、动画表情等），
+                // 若把 OCR 文本计入指纹，state_version 会不断跳变导致计划全部 STALE_PLAN；
+                // 因此与改动前（node_count=1 时只按前台包名计算指纹）保持一致，只取前台包名。
+                hashTexts = java.util.Collections.emptyList();
+            } else if (s.ocrUsed && !s.ocrItems.isEmpty()) {
+                // 虚拟屏：指纹取状态栏以下（截图顶部 4.5% 以外）的 OCR 文本并排序，避免时钟/网速与行序抖动
+                hashTexts = new ArrayList<>();
+                int topBand = s.ocrHeight > 0 ? Math.round(s.ocrHeight * 0.045f) : 0;
+                for (ScreenOcr.Item it : s.ocrItems) {
+                    if (it.centerY < topBand) continue;
+                    if (!hashTexts.contains(it.text)) hashTexts.add(it.text);
+                }
+                java.util.Collections.sort(hashTexts);
+            }
+            for (String t : hashTexts) {
                 md.update(('|' + t).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
             byte[] d = md.digest();
