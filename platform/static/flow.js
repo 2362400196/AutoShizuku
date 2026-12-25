@@ -1012,7 +1012,11 @@ function addNode(type) {
 }
 
 // ---- AI 编排助手：ChatGPT 风格对话框 + 流式打字机输出 ----
-const AI_CHAT = { history: [], busy: false, ctrl: null, els: null };
+const AI_CHAT = {
+  history: [], busy: false, ctrl: null, els: null,
+  // 思考模式开关：默认关闭（localStorage 记住上次选择）
+  think: (() => { try { return localStorage.getItem("ai_chat_think") === "1"; } catch (e) { return false; } })(),
+};
 
 function openAiChat() {
   if (!FL.curId) { toast("先选择或新建一个流程", true); return; }
@@ -1033,7 +1037,11 @@ function openAiChat() {
             <span>描述你想做的步骤，自动添加节点并连线</span>
           </div>
         </div>
-        <button class="ai-chat-x" id="ai-chat-close" title="收起">×</button>
+        <div class="ai-chat-head-right">
+          <button type="button" class="ai-think" id="ai-think-toggle" role="switch" aria-checked="false"
+                  title="思考模式"><span>思考</span><i></i></button>
+          <button class="ai-chat-x" id="ai-chat-close" title="收起">×</button>
+        </div>
       </div>
       <div class="ai-chat-msgs" id="ai-chat-msgs"></div>
       <div class="ai-chat-compose">
@@ -1053,6 +1061,21 @@ function openAiChat() {
   AI_CHAT.els = { dock, box, input, sendBtn };
 
   $("#ai-chat-close", dock).onclick = closeAiChat;
+  const thinkBtn = $("#ai-think-toggle", dock);
+  const syncThinkBtn = () => {
+    thinkBtn.classList.toggle("on", !!AI_CHAT.think);
+    thinkBtn.setAttribute("aria-checked", AI_CHAT.think ? "true" : "false");
+    thinkBtn.title = AI_CHAT.think
+      ? "思考模式已开启：模型先推理再回答，更慢但复杂指令更准；点击关闭"
+      : "思考模式已关闭：模型直接回答，响应更快；点击开启";
+  };
+  syncThinkBtn();
+  thinkBtn.onclick = () => {
+    AI_CHAT.think = !AI_CHAT.think;
+    try { localStorage.setItem("ai_chat_think", AI_CHAT.think ? "1" : "0"); } catch (e) { /* ignore */ }
+    syncThinkBtn();
+    input.focus();
+  };
   sendBtn.onclick = () => { AI_CHAT.busy ? aiChatAbort() : aiChatSend(); };
   input.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -1202,7 +1225,7 @@ async function aiChatSend() {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: text, graph }),
+      body: JSON.stringify({ prompt: text, graph, thinking: !!AI_CHAT.think }),
       signal: AI_CHAT.ctrl.signal,
     });
     if (!resp.ok || !resp.body) {

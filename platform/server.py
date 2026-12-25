@@ -1180,6 +1180,7 @@ async def api_ai_flow_edit_stream(request: web.Request):
 
     full = ""
     sent_len = 0
+    think = bool(body.get("thinking"))      # 思考模式开关，默认关闭
     try:
         upstream_body = {
             "model": cfg["model"],
@@ -1189,10 +1190,26 @@ async def api_ai_flow_edit_stream(request: web.Request):
             ],
             "stream": True,
         }
-        async with request.app["client"].post(
-                f"{cfg['baseUrl']}/chat/completions", json=upstream_body,
-                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
-                timeout=ClientTimeout(total=180, sock_connect=15, sock_read=120)) as up:
+        # 默认关闭思考：显式让模型跳过思考过程，直接给编排结果，响应更快
+        if not think:
+            upstream_body["thinking"] = {"type": "disabled"}
+        up_url = f"{cfg['baseUrl']}/chat/completions"
+        up_headers = {"Authorization": f"Bearer {cfg['apiKey']}"}
+        up_timeout = ClientTimeout(total=180, sock_connect=15, sock_read=120)
+        up = await request.app["client"].post(up_url, json=upstream_body, headers=up_headers, timeout=up_timeout)
+        if up.status in (400, 422) and "thinking" in upstream_body:
+            # 个别 OpenAI 兼容上游不认识 thinking 参数：去掉后重试一次
+            try_raw = await up.text()
+            up.release()
+            low = try_raw.lower()
+            if any(k in low for k in ("thinking", "reasoning", "unknown", "unrecognized", "extra")):
+                upstream_body.pop("thinking", None)
+                up = await request.app["client"].post(up_url, json=upstream_body, headers=up_headers, timeout=up_timeout)
+            else:
+                await send({"error": f"大模型返回 {up.status}：{try_raw[:200]}"})
+                await resp.write_eof()
+                return resp
+        try:
             if up.status != 200:
                 raw = await up.text()
                 await send({"error": f"大模型返回 {up.status}：{raw[:200]}"})
@@ -1235,6 +1252,8 @@ async def api_ai_flow_edit_stream(request: web.Request):
                     if len(vis) > sent_len:
                         await send({"delta": vis[sent_len:]})
                         sent_len = len(vis)
+        finally:
+            up.release()
         reply = _ai_flow_visible(full)
         try:
             data = _extract_json(full)
