@@ -93,7 +93,7 @@ function renderLogin() {
       });
       ME = { username: data.username };
       enterApp();
-      location.hash = "#/home";
+      location.hash = "#/workbench";
       toast(data.message || "成功");
     } catch (e) {
       errEl.textContent = e.message;
@@ -110,7 +110,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { home: "我的设备", workbench: "用户工作台", devices: "设备管理", tasks: "工作台 · 定时任务", flows: "工作台 · 流程编排", points: "工作台 · 取点工具", history: "执行记录", settings: "平台设置" };
+const PAGE_NAMES = { workbench: "用户工作台", devices: "设备管理", tasks: "工作台 · 定时任务", flows: "工作台 · 流程编排", points: "工作台 · 取点工具", history: "执行记录", settings: "平台设置" };
 // 工作台的页签路由（不再单独占侧边栏；导航高亮统一落在「工作台」上）
 const WB_TAB_ROUTES = ["flows", "points", "tasks"];
 
@@ -122,13 +122,13 @@ function enterApp() {
 }
 
 function route() {
-  const hash = location.hash || "#/home";
-  const name = hash.replace("#/", "") || "home";
+  const hash = location.hash || "#/workbench";
+  const name = hash.replace("#/", "") || "workbench";
   if (!ME) return;
   const view = $("#view");
   stopMonitor();
-  if (name === "login" || !["home", "workbench", "devices", "tasks", "flows", "points", "history", "settings"].includes(name)) {
-    location.hash = "#/home";
+  if (name === "login" || !["workbench", "devices", "tasks", "flows", "points", "history", "settings"].includes(name)) {
+    location.hash = "#/workbench";
     return;
   }
   $$(".nav-item").forEach(el => {
@@ -136,8 +136,7 @@ function route() {
     el.classList.toggle("active", r === name || (r === "workbench" && WB_TAB_ROUTES.includes(name)));
   });
   $("#crumb-page").textContent = PAGE_NAMES[name] || name;
-  if (name === "home") renderHome(view);
-  else if (name === "workbench") renderWorkbench(view);
+  if (name === "workbench") renderWorkbench(view);
   else if (name === "devices") renderDevices(view);
   else if (name === "tasks") renderTasks(wbShell(view, "tasks"));
   else if (name === "flows") renderFlows(wbShell(view, "flows"));
@@ -179,14 +178,6 @@ function wbShell(view, active) {
   wireWbTabs(view);
   const sub = $("#wb-sub", view);
   return sub;
-}
-
-// ---------------------------------------------------------------- 首页
-
-// ---------------------------------------------------------------- 首页 · 我的设备（3D 数字孪生，见 devices3d.js）
-
-function renderHome(view) {
-  Devices3D.render(view);
 }
 
 // ---------------------------------------------------------------- 设备管理

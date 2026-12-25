@@ -57,7 +57,7 @@ def main():
     for name in ("server.py", "Dockerfile"):
         sftp.put(os.path.join(local_dir, name), f"{REMOTE_DIR}/{name}")
         print(f"uploaded {name}")
-    for name in ("index.html", "style.css", "ui.js", "app.js", "devices3d.js", "flow.js"):
+    for name in ("index.html", "style.css", "ui.js", "app.js", "flow.js"):
         sftp.put(os.path.join(local_dir, "static", name), f"{REMOTE_DIR}/static/{name}")
         print(f"uploaded static/{name}")
     sftp.close()
