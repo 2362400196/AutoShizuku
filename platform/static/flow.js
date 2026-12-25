@@ -1016,14 +1016,15 @@ const AI_CHAT = { history: [], busy: false, ctrl: null, els: null };
 
 function openAiChat() {
   if (!FL.curId) { toast("先选择或新建一个流程", true); return; }
-  const host = document.getElementById("view") || document.body;
-  const existed = host.querySelector("#ai-chat-mask");
+  const wrap = document.querySelector("#view .fl-wrap") || document.getElementById("view") || document.body;
+  const existed = document.getElementById("ai-chat-dock");
   if (existed) { const i = $("#ai-chat-input", existed); if (i) i.focus(); return; }
-  const mask = document.createElement("div");
-  mask.id = "ai-chat-mask";
-  mask.className = "ai-chat-mask";
-  mask.innerHTML = `
-    <div class="ai-chat" role="dialog" aria-label="AI 编排助手">
+  // 右侧停靠面板：不加遮罩，画布自动让出一列，仍可见可操作
+  const dock = document.createElement("aside");
+  dock.id = "ai-chat-dock";
+  dock.className = "ai-chat-dock";
+  dock.innerHTML = `
+    <div class="ai-chat" role="complementary" aria-label="AI 编排助手">
       <div class="ai-chat-head">
         <div class="ai-chat-brand">
           <span class="ai-chat-avatar">AI</span>
@@ -1032,7 +1033,7 @@ function openAiChat() {
             <span>描述你想做的步骤，自动添加节点并连线</span>
           </div>
         </div>
-        <button class="ai-chat-x" id="ai-chat-close" title="关闭">×</button>
+        <button class="ai-chat-x" id="ai-chat-close" title="收起">×</button>
       </div>
       <div class="ai-chat-msgs" id="ai-chat-msgs"></div>
       <div class="ai-chat-compose">
@@ -1040,18 +1041,18 @@ function openAiChat() {
           <textarea id="ai-chat-input" rows="1" placeholder="描述你想要的步骤，例如：加一个点击，等 3 秒，再向上滑动"></textarea>
           <button class="ai-chat-send" id="ai-chat-send">发送</button>
         </div>
-        <div class="ai-chat-hint">Enter 发送 · Shift+Enter 换行 · 结果会直接应用到当前画布，完成后记得点「保存」</div>
+        <div class="ai-chat-hint">Enter 发送 · Shift+Enter 换行 · 结果会直接应用到左侧画布，完成后记得点「保存」</div>
       </div>
     </div>`;
-  host.appendChild(mask);
+  wrap.appendChild(dock);
+  wrap.classList.add("ai-open");
 
-  const box = $("#ai-chat-msgs", mask);
-  const input = $("#ai-chat-input", mask);
-  const sendBtn = $("#ai-chat-send", mask);
-  AI_CHAT.els = { mask, box, input, sendBtn };
+  const box = $("#ai-chat-msgs", dock);
+  const input = $("#ai-chat-input", dock);
+  const sendBtn = $("#ai-chat-send", dock);
+  AI_CHAT.els = { dock, box, input, sendBtn };
 
-  mask.onclick = e => { if (e.target === mask) closeAiChat(); };
-  $("#ai-chat-close", mask).onclick = closeAiChat;
+  $("#ai-chat-close", dock).onclick = closeAiChat;
   sendBtn.onclick = () => { AI_CHAT.busy ? aiChatAbort() : aiChatSend(); };
   input.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -1092,8 +1093,10 @@ function openAiChat() {
 
 function closeAiChat() {
   if (AI_CHAT.busy) aiChatAbort();
-  const m = document.getElementById("ai-chat-mask");
-  if (m) m.remove();
+  const d = document.getElementById("ai-chat-dock");
+  const wrap = d && d.parentElement;
+  if (d) d.remove();
+  if (wrap && wrap.classList) wrap.classList.remove("ai-open");
   AI_CHAT.els = null;
 }
 
