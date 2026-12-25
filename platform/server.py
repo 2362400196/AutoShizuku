@@ -186,6 +186,19 @@ def init_db():
         downloads INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS device_control_codes(
+        device_row_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS device_shares(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_row_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        grantee_id INTEGER NOT NULL REFERENCES users(id),
+        created_at REAL NOT NULL,
+        UNIQUE(device_row_id, grantee_id)
+    );
     """)
     conn.commit()
     conn.close()
@@ -362,9 +375,14 @@ async def run_task_once(session: ClientSession, task) -> tuple:
     """执行一次任务，返回 (ok, detail)。"""
     conn = db()
     dev = conn.execute("SELECT * FROM devices WHERE id=?", (task["device_row_id"],)).fetchone()
+    allowed = dev is not None and (dev["user_id"] == task["user_id"] or conn.execute(
+        "SELECT 1 FROM device_shares WHERE device_row_id=? AND grantee_id=?",
+        (dev["id"], task["user_id"])).fetchone() is not None)
     conn.close()
     if dev is None:
         return False, "设备已被删除"
+    if not allowed:
+        return False, "共享权限已失效（设备所有者已移除授权）"
     try:
         if task["kind"] == "recording":
             content = await mcp_call(session, dev["device_id"], dev["mcp_token"], "recording_play",
@@ -390,7 +408,8 @@ async def run_task_once(session: ClientSession, task) -> tuple:
             if row is None:
                 return False, f"流程 #{task['payload']} 不存在"
             ok, log = await run_flow_graph(session, dev, json.loads(row["flow"]),
-                                           llm_cfg=_llm_config(task["user_id"]))
+                                           llm_cfg=_llm_config(task["user_id"]),
+                                           lib_user_id=task["user_id"])
             return ok, "；".join(log)[:1500]
         else:
             return False, f"未知任务类型 {task['kind']}"
@@ -497,13 +516,27 @@ async def api_relay_devices(request: web.Request):
 async def api_devices(request: web.Request):
     user = require_user(request)
     conn = db()
-    rows = conn.execute("SELECT id, device_id, name, created_at FROM devices WHERE user_id=?",
+    rows = conn.execute("SELECT id, device_id, name, created_at FROM devices WHERE user_id=? ORDER BY id",
                         (user["id"],)).fetchall()
+    shared = conn.execute(
+        "SELECT d.id, d.device_id, d.name, d.created_at, u.username AS owner"
+        " FROM device_shares s JOIN devices d ON d.id=s.device_row_id JOIN users u ON u.id=d.user_id"
+        " WHERE s.grantee_id=? ORDER BY s.id DESC", (user["id"],)).fetchall()
+    code_ids = {r["device_row_id"] for r in conn.execute(
+        "SELECT device_row_id FROM device_control_codes WHERE device_row_id IN"
+        " (SELECT id FROM devices WHERE user_id=?)", (user["id"],)).fetchall()}
     conn.close()
     online_ids = {d["id"] for d in await relay_device_list(request.app["client"]) if d.get("online")}
-    return json_ok({"devices": [
-        {"id": r["id"], "deviceId": r["device_id"], "name": r["name"],
-         "online": r["device_id"] in online_ids} for r in rows]})
+    devices = []
+    for r in rows:
+        d = _device_public(r, None, False, r["id"] in code_ids)
+        d["online"] = r["device_id"] in online_ids
+        devices.append(d)
+    for r in shared:
+        d = _device_public(r, r["owner"], True, False)
+        d["online"] = r["device_id"] in online_ids
+        devices.append(d)
+    return json_ok({"devices": devices})
 
 async def api_device_bind(request: web.Request):
     user = require_user(request)
@@ -536,19 +569,183 @@ async def api_device_unbind(request: web.Request):
     user = require_user(request)
     row_id = int(request.match_info["row_id"])
     conn = db()
-    cur = conn.execute("DELETE FROM devices WHERE id=? AND user_id=?", (row_id, user["id"]))
+    own = conn.execute("SELECT id FROM devices WHERE id=? AND user_id=?", (row_id, user["id"])).fetchone()
+    if own:
+        conn.execute("DELETE FROM devices WHERE id=? AND user_id=?", (row_id, user["id"]))
+        conn.commit()
+        conn.close()
+        return json_ok(message="已解绑")
+    cur = conn.execute("DELETE FROM device_shares WHERE device_row_id=? AND grantee_id=?", (row_id, user["id"]))
     conn.commit()
     n = cur.rowcount
     conn.close()
-    return json_ok() if n else json_err("设备不存在", 404)
+    return json_ok(message="已移除共享设备") if n else json_err("设备不存在", 404)
+
+# ---------------------------------------------------------------- 控制码接口
+
+async def api_control_code_get(request: web.Request):
+    user = require_user(request)
+    dev = _owner_device(user, int(request.match_info["row_id"]))
+    conn = db()
+    st = _control_state(conn, dev["id"])
+    conn.close()
+    return json_ok(st)
+
+async def api_control_code_create(request: web.Request):
+    user = require_user(request)
+    dev = _owner_device(user, int(request.match_info["row_id"]))
+    now = time.time()
+    conn = db()
+    old = conn.execute("SELECT code FROM device_control_codes WHERE device_row_id=?", (dev["id"],)).fetchone()
+    code = None
+    for _ in range(20):
+        cand = _gen_control_code()
+        if conn.execute("SELECT 1 FROM device_control_codes WHERE code=?", (cand,)).fetchone():
+            continue
+        code = cand
+        break
+    if code is None:
+        conn.close()
+        return json_err("控制码生成失败，请重试", 500)
+    conn.execute(
+        "INSERT INTO device_control_codes(device_row_id, code, created_at, updated_at) VALUES(?,?,?,?)"
+        " ON CONFLICT(device_row_id) DO UPDATE SET code=excluded.code, updated_at=excluded.updated_at",
+        (dev["id"], code, now, now))
+    conn.commit()
+    st = _control_state(conn, dev["id"])
+    conn.close()
+    log_op(user["id"], dev["device_id"], "share:code", "重置控制码" if old else "生成控制码")
+    return json_ok(st, message="控制码已重置" if old else "控制码已生成")
+
+async def api_control_code_delete(request: web.Request):
+    user = require_user(request)
+    dev = _owner_device(user, int(request.match_info["row_id"]))
+    conn = db()
+    conn.execute("DELETE FROM device_control_codes WHERE device_row_id=?", (dev["id"],))
+    conn.execute("DELETE FROM device_shares WHERE device_row_id=?", (dev["id"],))
+    conn.commit()
+    conn.close()
+    log_op(user["id"], dev["device_id"], "share:code", "关闭控制码并移除所有共享好友")
+    return json_ok({"code": None, "shares": []}, message="已关闭控制码并移除共享好友")
+
+async def api_device_share_delete(request: web.Request):
+    user = require_user(request)
+    dev = _owner_device(user, int(request.match_info["row_id"]))
+    grantee_id = int(request.match_info["grantee_id"])
+    conn = db()
+    cur = conn.execute("DELETE FROM device_shares WHERE device_row_id=? AND grantee_id=?",
+                       (dev["id"], grantee_id))
+    conn.commit()
+    if cur.rowcount == 0:
+        conn.close()
+        return json_err("该好友不在共享列表中", 404)
+    st = _control_state(conn, dev["id"])
+    conn.close()
+    log_op(user["id"], dev["device_id"], "share:remove", f"移除共享好友 #{grantee_id}")
+    return json_ok(st, message="已移除该好友的控制权限")
+
+async def api_control_code_redeem(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    if _cc_rate_blocked(user["id"]):
+        return web.json_response({"ok": False, "error": "尝试次数过多，请 10 分钟后再试"}, status=429)
+    norm = _norm_control_code(body.get("code"))
+    if len(norm) != 8:
+        _cc_rate_fail(user["id"])
+        return json_err("请输入 8 位控制码（例如 ABCD-EFGH）")
+    conn = db()
+    row = conn.execute(
+        "SELECT c.code, d.id AS device_row_id, d.user_id AS owner_id, d.device_id, d.name,"
+        " u.username AS owner"
+        " FROM device_control_codes c JOIN devices d ON d.id=c.device_row_id"
+        " JOIN users u ON u.id=d.user_id WHERE c.code=?", (norm,)).fetchone()
+    if row is None:
+        _cc_rate_fail(user["id"])
+        conn.close()
+        return json_err("控制码无效或已失效")
+    _CC_FAILS.pop(user["id"], None)
+    if row["owner_id"] == user["id"]:
+        conn.close()
+        return json_err("这是你自己的设备，无需用控制码添加")
+    dev_pub = {"id": row["device_row_id"], "deviceId": row["device_id"], "name": row["name"],
+               "owner": row["owner"], "shared": True}
+    exists = conn.execute("SELECT 1 FROM device_shares WHERE device_row_id=? AND grantee_id=?",
+                          (row["device_row_id"], user["id"])).fetchone()
+    if exists:
+        conn.close()
+        return json_ok({"device": dev_pub, "already": True}, message="该设备已在你的设备列表中")
+    conn.execute("INSERT INTO device_shares(device_row_id, grantee_id, created_at) VALUES(?,?,?)",
+                 (row["device_row_id"], user["id"], time.time()))
+    conn.commit()
+    conn.close()
+    log_op(user["id"], row["device_id"], "share:redeem", f"用控制码添加设备「{row['name']}」")
+    log_op(row["owner_id"], row["device_id"], "share:added", f"{user['username']} 通过控制码添加了设备")
+    return json_ok({"device": dev_pub}, message=f"已添加好友的设备「{row['name']}」")
 
 def _owned_device(user, row_id):
+    """可操作的设备：自己绑定的设备，或好友通过控制码共享给自己的设备。"""
+    conn = db()
+    row = conn.execute("SELECT * FROM devices WHERE id=? AND user_id=?", (row_id, user["id"])).fetchone()
+    if row is None:
+        row = conn.execute(
+            "SELECT d.* FROM devices d JOIN device_shares s ON s.device_row_id=d.id"
+            " WHERE d.id=? AND s.grantee_id=?", (row_id, user["id"])).fetchone()
+    conn.close()
+    if row is None:
+        raise web.HTTPNotFound(text=json.dumps({"error": "设备不存在"}), content_type="application/json")
+    return row
+
+def _owner_device(user, row_id):
+    """仅设备所有者可管理（控制码生成/重置/关闭、移除共享好友）。"""
     conn = db()
     row = conn.execute("SELECT * FROM devices WHERE id=? AND user_id=?", (row_id, user["id"])).fetchone()
     conn.close()
     if row is None:
         raise web.HTTPNotFound(text=json.dumps({"error": "设备不存在"}), content_type="application/json")
     return row
+
+# ---------------------------------------------------------------- 控制码（跨账号共享设备）
+
+CC_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CC_FAIL_LIMIT = 8
+CC_FAIL_WINDOW = 600
+_CC_FAILS = {}
+
+def _gen_control_code():
+    return "".join(secrets.choice(CC_ALPHABET) for _ in range(8))
+
+def _fmt_control_code(code):
+    c = str(code or "")
+    return f"{c[:4]}-{c[4:]}" if len(c) == 8 else c
+
+def _norm_control_code(code):
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
+
+def _cc_rate_blocked(uid):
+    now = time.time()
+    lst = [t for t in _CC_FAILS.get(uid, []) if now - t < CC_FAIL_WINDOW]
+    _CC_FAILS[uid] = lst
+    return len(lst) >= CC_FAIL_LIMIT
+
+def _cc_rate_fail(uid):
+    _CC_FAILS.setdefault(uid, []).append(time.time())
+
+def _control_state(conn, device_row_id):
+    code_row = conn.execute("SELECT code, created_at, updated_at FROM device_control_codes WHERE device_row_id=?",
+                            (device_row_id,)).fetchone()
+    shares = conn.execute(
+        "SELECT s.grantee_id AS user_id, u.username AS username, s.created_at AS created_at"
+        " FROM device_shares s JOIN users u ON u.id=s.grantee_id"
+        " WHERE s.device_row_id=? ORDER BY s.id DESC", (device_row_id,)).fetchall()
+    return {
+        "code": _fmt_control_code(code_row["code"]) if code_row else None,
+        "createdAt": code_row["created_at"] if code_row else None,
+        "shares": [{"userId": r["user_id"], "username": r["username"], "createdAt": r["created_at"]} for r in shares],
+    }
+
+def _device_public(r, owner=None, shared=False, control_code=False):
+    return {"id": r["id"], "deviceId": r["device_id"], "name": r["name"],
+            "shared": shared, "owner": owner, "controlCode": control_code}
 
 async def api_device_info(request: web.Request):
     user = require_user(request)
@@ -1317,10 +1514,12 @@ async def api_ai_flow_edit_stream(request: web.Request):
     return resp
 
 async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict = None,
-                         _depth: int = 0) -> tuple:
+                         _depth: int = 0, lib_user_id: int = None) -> tuple:
     """执行 v2 流程画布：从「开始」节点沿边走，判断节点走 是/否 出口。
     llm_cfg 为当前用户的网页端大模型配置。返回 (ok, log_list)。
-    _depth 为子流程嵌套深度（flow 节点递归调用时 +1，最深 3 层）。"""
+    _depth 为子流程嵌套深度（flow 节点递归调用时 +1，最深 3 层）。
+    lib_user_id 为使用哪个账号的点位/区域/模板/子流程/截图库（共享设备时取执行者）。"""
+    lib_uid = lib_user_id if lib_user_id is not None else dev["user_id"]
     nodes = {str(n.get("id")): n for n in (flow.get("nodes") or []) if n.get("id")}
     loops = max(1, min(999, int(flow.get("loops") or 1)))
     start_id = next((nid for nid, n in nodes.items() if n.get("type") == "start"), None)
@@ -1358,7 +1557,7 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
     points_map, areas_map, tpl_map = {}, {}, {}
     conn = db()
     rows = conn.execute("SELECT kind, name, data FROM user_data WHERE user_id=? AND scope=? AND kind IN ('point','area','tpl')",
-                        (dev["user_id"], dev["device_id"])).fetchall()
+                        (lib_uid, dev["device_id"])).fetchall()
     conn.close()
     for r in rows:
         try:
@@ -1514,7 +1713,7 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
         if t == "screenshot":
             shot, _ = await fetch_screen(session, dev["device_id"], dev["mcp_token"],
                                          quality=90, max_width=1080)
-            sdir = os.path.join(DATA_DIR, "screenshots", str(dev["user_id"]), str(dev["device_id"]))
+            sdir = os.path.join(DATA_DIR, "screenshots", str(lib_uid), str(dev["device_id"]))
             os.makedirs(sdir, exist_ok=True)
             fname = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}.jpg"
             fpath = os.path.join(sdir, fname)
@@ -1541,7 +1740,7 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
                 log.append(f"随机子流程（{len(names)} 选 1：{'/'.join(names)}）→ 选中「{fname}」")
             c2 = db()
             row2 = c2.execute("SELECT flow FROM flows WHERE user_id=? AND name=?",
-                              (dev["user_id"], fname)).fetchone()
+                              (lib_uid, fname)).fetchone()
             c2.close()
             if row2 is None:
                 return ("error", f"子流程「{fname}」不存在（当前账号的流程库）")
@@ -1550,7 +1749,8 @@ async def run_flow_graph(session: ClientSession, dev, flow: dict, llm_cfg: dict 
             except Exception as e:
                 return ("error", f"子流程「{fname}」数据损坏：{e}")
             log.append(f"—— 进入子流程「{fname}」——")
-            ok2, sublog = await run_flow_graph(session, dev, sub, llm_cfg=llm_cfg, _depth=_depth + 1)
+            ok2, sublog = await run_flow_graph(session, dev, sub, llm_cfg=llm_cfg, _depth=_depth + 1,
+                                               lib_user_id=lib_uid)
             log.extend(sublog)
             if not ok2:
                 return ("error", f"子流程「{fname}」执行失败")
@@ -1990,7 +2190,7 @@ async def api_flow_run(request: web.Request):
     try:
         flow = json.loads(row["flow"])
         ok, log = await run_flow_graph(request.app["client"], dev, flow,
-                                       llm_cfg=_llm_config(user["id"]))
+                                       llm_cfg=_llm_config(user["id"]), lib_user_id=user["id"])
     except Exception as e:
         return json_ok({"success": False, "log": [f"执行异常：{e}"]})
     log_op(user["id"], dev["device_id"], f"flow:{row['name']}",
@@ -2777,6 +2977,11 @@ def build_app() -> web.Application:
     app.router.add_get("/api/devices", api_devices)
     app.router.add_post("/api/devices", api_device_bind)
     app.router.add_delete("/api/devices/{row_id}", api_device_unbind)
+    app.router.add_get("/api/devices/{row_id}/control-code", api_control_code_get)
+    app.router.add_post("/api/devices/{row_id}/control-code", api_control_code_create)
+    app.router.add_delete("/api/devices/{row_id}/control-code", api_control_code_delete)
+    app.router.add_delete("/api/devices/{row_id}/shares/{grantee_id}", api_device_share_delete)
+    app.router.add_post("/api/control-codes/redeem", api_control_code_redeem)
     app.router.add_get("/api/devices/{row_id}/info", api_device_info)
     app.router.add_get("/api/devices/{row_id}/screen", api_device_screen)
     app.router.add_get("/api/devices/{row_id}/live", api_device_live)

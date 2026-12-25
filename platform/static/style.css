@@ -741,3 +741,22 @@ table.list td { padding: 10px; border-bottom: 1px solid #f3f3f3; font-size: 13px
   .mk-grid { grid-template-columns: 1fr; }
   .mk-search { min-width: 120px; }
 }
+
+/* ---------------- 控制码 / 共享设备 ---------------- */
+.cc-code-box { display: flex; align-items: center; gap: 12px; background: #faf8f5;
+  border: 1px dashed #e2c9ae; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
+.cc-code { flex: 1; min-width: 0; font-family: Consolas, "Courier New", monospace; font-size: 28px;
+  font-weight: 700; letter-spacing: 3px; color: var(--accent); user-select: all; word-break: break-all; }
+.cc-empty { font-size: 12.5px; color: #6d665f; line-height: 1.7; background: #faf8f5;
+  border: 1px solid #f0ebe4; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+.cc-row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.cc-shares-title { font-size: 12.5px; font-weight: 700; margin-bottom: 8px; }
+.cc-shares { display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow-y: auto; }
+.cc-share { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; }
+.cc-share-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cc-share-info b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cc-empty-tip { padding: 14px; font-size: 12px; }
+@media (max-width: 640px) {
+  .cc-code { font-size: 22px; letter-spacing: 2px; }
+}

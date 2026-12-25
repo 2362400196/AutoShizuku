@@ -183,10 +183,22 @@ function wbShell(view, active) {
 
 // ---------------------------------------------------------------- 设备管理
 
+function devLabel(d) {
+  return `${d.name || d.deviceId}${d.shared ? "（共享）" : ""}${d.online ? "" : "（离线）"}`;
+}
+
 async function renderDevices(view) {
   view.innerHTML = `<div class="page-title">设备管理</div>
-    <div class="page-sub">绑定经云端中继接入的设备，验证通过后即可在平台使用</div>
+    <div class="page-sub">绑定自己的设备，或输入好友分享的控制码直接操控对方账号下的手机（实时监控、操控、录制、流程、定时任务都可用）</div>
     <div class="panel"><h3>已绑定设备</h3><div id="dev-list"><div class="empty-tip">加载中…</div></div></div>
+    <div class="panel"><h3>用控制码添加设备</h3>
+      <div class="form-grid">
+        <div class="field"><label>控制码（对方在「设备管理 → 控制码」生成，例如 ABCD-EFGH）</label>
+          <input id="cc-input" maxlength="12" placeholder="输入 8 位控制码" autocomplete="off" spellcheck="false"></div>
+        <div class="full"><button class="btn orange" id="cc-add">添加设备</button>
+          <span class="tpl-meta" style="margin-left:10px">添加后对方手机出现在上方列表</span></div>
+      </div>
+    </div>
     <div class="panel"><h3>绑定新设备</h3>
       <div class="form-grid">
         <div class="field"><label>中继设备（手机需开启云端中继）</label>
@@ -208,21 +220,38 @@ async function renderDevices(view) {
       const onlineMap = {};
       (relay.devices || []).forEach(d => onlineMap[d.id] = d.online);
       if (!mine.devices.length) {
-        list.innerHTML = `<div class="empty-tip">还没有绑定设备，先用下面的表单绑定一台</div>`;
+        list.innerHTML = `<div class="empty-tip">还没有设备：下面可绑定自己的设备，或用好友的控制码添加对方的手机</div>`;
       } else {
         list.innerHTML = `<table class="list"><thead><tr>
-            <th>名称</th><th>设备 ID</th><th>状态</th><th>操作</th></tr></thead><tbody>${
+            <th>名称</th><th>设备 ID</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${
           mine.devices.map(d => `<tr>
             <td><b>${esc(d.name || d.deviceId)}</b></td><td>${esc(d.deviceId)}</td>
             <td><span class="dot ${d.online ? "on" : "off"}"></span>${d.online ? "在线" : "离线"}</td>
-            <td><button class="btn small" data-info="${d.id}">设备信息</button>
-                <button class="btn small danger" data-un="${d.id}">解绑</button></td>
+            <td>${d.shared
+              ? `<span class="badge ok">共享自 ${esc(d.owner || "好友")}</span>`
+              : `<span class="badge gray">我的设备</span>${d.controlCode ? ` <span class="badge ok">控制码已开启</span>` : ""}`}</td>
+            <td>${d.shared
+              ? `<button class="btn small" data-info="${d.id}">设备信息</button>
+                 <button class="btn small danger" data-unshare="${d.id}" data-name="${esc(d.name || d.deviceId)}">移除</button>`
+              : `<button class="btn small" data-info="${d.id}">设备信息</button>
+                 <button class="btn small" data-cc="${d.id}" data-ccname="${esc(d.name || d.deviceId)}">控制码</button>
+                 <button class="btn small danger" data-un="${d.id}">解绑</button>`}</td>
           </tr>`).join("")}</tbody></table>`;
         $$("button[data-un]", list).forEach(b => b.onclick = async () => {
-          if (!(await uiConfirm("确定解绑该设备？"))) return;
+          if (!(await uiConfirm("确定解绑该设备？解绑后控制码与共享好友也会一并失效。"))) return;
           await api(`/api/devices/${b.dataset.un}`, { method: "DELETE" });
           toast("已解绑"); load();
         });
+        $$("button[data-unshare]", list).forEach(b => b.onclick = async () => {
+          if (!(await uiConfirm(`移除共享设备「${b.dataset.name}」？移除后你将无法再操控这台手机。`))) return;
+          try {
+            const r = await api(`/api/devices/${b.dataset.unshare}`, { method: "DELETE" });
+            toast(r.message || "已移除");
+            load();
+          } catch (e) { toast(e.message, true); }
+        });
+        $$("button[data-cc]", list).forEach(b => b.onclick = () =>
+          openControlCodeModal(+b.dataset.cc, b.dataset.ccname, load));
         $$("button[data-info]", list).forEach(b => b.onclick = async () => {
           try {
             const r = await api(`/api/devices/${b.dataset.info}/info`);
@@ -243,6 +272,21 @@ async function renderDevices(view) {
       list.innerHTML = `<div class="empty-tip">${esc(e.message)}</div>`;
     }
   };
+  $("#cc-add").onclick = async () => {
+    const input = $("#cc-input");
+    const code = input.value.trim();
+    if (!code) { toast("请输入控制码", true); input.focus(); return; }
+    const btn = $("#cc-add");
+    btn.disabled = true; btn.textContent = "验证中…";
+    try {
+      const r = await api("/api/control-codes/redeem", { method: "POST", body: { code } });
+      toast(r.message || "已添加设备");
+      input.value = "";
+      await load();
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; btn.textContent = "添加设备"; }
+  };
+  $("#cc-input").onkeydown = e => { if (e.key === "Enter") $("#cc-add").click(); };
   $("#b-bind").onclick = async () => {
     try {
       const r = await api("/api/devices", {
@@ -255,6 +299,87 @@ async function renderDevices(view) {
     } catch (e) { toast(e.message, true); }
   };
   await load();
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed"; ta.style.left = "-9999px";
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy failed");
+}
+
+async function openControlCodeModal(rowId, name, onChanged) {
+  let st;
+  try { st = await api(`/api/devices/${rowId}/control-code`); }
+  catch (e) { toast(e.message, true); return; }
+  const code = st.code || "";
+  const shares = st.shares || [];
+  showModal(`控制码 · ${name || ""}`, `
+    <div class="mk-pub-tip">把控制码发给好友，好友登录自己的账号后，在「设备管理 → 用控制码添加设备」输入即可操控这台手机（实时监控、点击滑动、录制、流程、定时任务）。控制码等同于这台手机的控制权限，请只发给信任的人；重置后旧码立即失效，已添加的好友仍可继续使用，可在下方单独移除。</div>
+    ${code ? `
+      <div class="cc-code-box">
+        <div class="cc-code" id="cc-code-text">${esc(code)}</div>
+        <button class="btn tiny" id="cc-copy">复制</button>
+      </div>
+      <div class="cc-row-actions">
+        <button class="btn small" id="cc-reset">重置控制码</button>
+        <button class="btn small danger" id="cc-off">关闭控制码并移除好友</button>
+      </div>` : `
+      <div class="cc-empty">还没有开启控制码。生成后把 8 位控制码发给好友，对方输入后就能在对方的「设备管理」里看到并操控这台手机。</div>
+      <div class="cc-row-actions"><button class="btn small orange" id="cc-gen">生成控制码</button></div>`}
+    <div class="cc-shares-title">已通过控制码添加的好友（${shares.length}）</div>
+    <div class="cc-shares">${shares.length ? shares.map(sh => `
+      <div class="cc-share">
+        <div class="cc-share-info"><b>${esc(sh.username)}</b><span class="tpl-meta">${fmtTs(sh.createdAt)} 添加</span></div>
+        <button class="btn tiny danger" data-cc-rm="${sh.userId}" data-cc-name="${esc(sh.username)}">移除</button>
+      </div>`).join("") : `<div class="empty-tip cc-empty-tip">还没有好友用控制码添加这台设备</div>`}</div>`);
+  const changed = () => { if (typeof onChanged === "function") onChanged(); };
+  if ($("#cc-gen")) $("#cc-gen").onclick = async () => {
+    const b = $("#cc-gen"); b.disabled = true; b.textContent = "生成中…";
+    try {
+      const r = await api(`/api/devices/${rowId}/control-code`, { method: "POST" });
+      toast(r.message || "控制码已生成");
+      changed();
+      openControlCodeModal(rowId, name, onChanged);
+    } catch (e) { toast(e.message, true); b.disabled = false; b.textContent = "生成控制码"; }
+  };
+  if ($("#cc-reset")) $("#cc-reset").onclick = async () => {
+    if (!(await uiConfirm("重置后旧控制码立即失效，需要把新码重新发给好友；已添加的好友不受影响。确定重置？"))) return;
+    try {
+      const r = await api(`/api/devices/${rowId}/control-code`, { method: "POST" });
+      toast(r.message || "控制码已重置");
+      openControlCodeModal(rowId, name, onChanged);
+    } catch (e) { toast(e.message, true); }
+  };
+  if ($("#cc-off")) $("#cc-off").onclick = async () => {
+    if (!(await uiConfirm("关闭控制码后旧码立即失效，并移除所有已添加的好友（他们马上失去这台手机的控制权）。确定关闭？"))) return;
+    try {
+      await api(`/api/devices/${rowId}/control-code`, { method: "DELETE" });
+      toast("已关闭控制码并移除共享好友");
+      changed();
+      openControlCodeModal(rowId, name, onChanged);
+    } catch (e) { toast(e.message, true); }
+  };
+  if ($("#cc-copy")) $("#cc-copy").onclick = async () => {
+    try { await copyText(code); toast("控制码已复制"); }
+    catch (e) { toast("复制失败，请手动选中控制码复制", true); }
+  };
+  $$("[data-cc-rm]", $("#modal-box")).forEach(b => b.onclick = async () => {
+    if (!(await uiConfirm(`移除好友「${b.dataset.ccName}」对这台设备的控制权限？`))) return;
+    try {
+      await api(`/api/devices/${rowId}/shares/${b.dataset.ccRm}`, { method: "DELETE" });
+      toast("已移除该好友的控制权限");
+      openControlCodeModal(rowId, name, onChanged);
+    } catch (e) { toast(e.message, true); }
+  });
 }
 
 // ---------------------------------------------------------------- 工作台 / 实时监控
@@ -326,7 +451,7 @@ async function renderWorkbench(view) {
     <div class="ctrl-row">
       <span class="lbl">设备</span>
       <select id="w-dev">${devices.length ? devices.map(d =>
-        `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`
+        `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(devLabel(d))}</option>`
       ).join("") : "<option value=''>（尚未绑定设备）</option>"}</select>
       <button class="btn small" id="w-refresh">刷新</button>
       <span class="lbl">帧率</span>
@@ -1240,7 +1365,7 @@ async function renderTasks(view) {
     try {
       const devices = (await api("/api/devices")).devices;
       $("#t-dev").innerHTML = devices.length
-        ? devices.map(d => `<option value="${d.id}">${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("")
+        ? devices.map(d => `<option value="${d.id}">${esc(devLabel(d))}</option>`).join("")
         : "<option value=''>（尚未绑定设备）</option>";
     } catch (e) { /* ignore */ }
   };

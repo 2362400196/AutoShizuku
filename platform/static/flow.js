@@ -170,11 +170,15 @@ async function loadPointsFor(deviceId) {
   return _ptsCache[deviceId];
 }
 
+function flDevLabel(d) {
+  return `${d.name || d.deviceId}${d.shared ? "（共享）" : ""}${d.online ? "" : "（离线）"}`;
+}
+
 function deviceSelectHtml(id, onlineOnly) {
   const devs = onlineOnly ? DEVICES.filter(d => d.online) : DEVICES;
   if (!devs.length) return `<select id="${id}"><option value="">（尚未绑定设备）</option></select>`;
   return `<select id="${id}">${devs.map(d =>
-    `<option value="${d.id}">${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("")}</select>`;
+    `<option value="${d.id}">${esc(flDevLabel(d))}</option>`).join("")}</select>`;
 }
 
 // ================================================================ 取点工具页
@@ -1614,10 +1618,10 @@ async function insertToolFragment(frag, name) {
 async function openNodeEditor(id) {
   const n = FL.nodes.find(x => x.id === id);
   if (!n) return;
-  const devOpts = DEVICES.map(d => `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}</option>`).join("");
+  const devOpts = DEVICES.map(d => `<option value="${d.id}" ${d.online ? "" : "disabled"}>${esc(flDevLabel(d))}</option>`).join("");
   const airDef = FL.runDevRow || (DEVICES.find(d => d.online) || {}).id;
   const airOpts = DEVICES.map(d =>
-    `<option value="${d.id}" ${d.id === airDef ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("");
+    `<option value="${d.id}" ${d.id === airDef ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(flDevLabel(d))}</option>`).join("");
   const body = `
     <div class="fl-edit">
       <div class="field"><label>节点名称（可选，留空显示参数摘要）</label>
@@ -2090,7 +2094,7 @@ async function openTplManager(onPick) {
   openFlModal("模板图库 · 截取模板", `
     <div class="ne-pick-bar">
       <select id="tp-dev" style="max-width:150px">${DEVICES.map(d =>
-        `<option value="${d.id}" ${d.id === defRow ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(d.name || d.deviceId)}${d.online ? "" : "（离线）"}</option>`).join("")}</select>
+        `<option value="${d.id}" ${d.id === defRow ? "selected" : ""} ${d.online ? "" : "disabled"}>${esc(flDevLabel(d))}</option>`).join("")}</select>
       <button class="btn tiny" id="tp-shot">获取截图</button>
       <span class="ne-pick-hint" id="tp-hint">在截图上按住拖拽，框选一块小图（如按钮/图标）</span>
     </div>
