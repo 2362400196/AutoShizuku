@@ -50,6 +50,11 @@
             android:name=".service.AutomationOverlayService"
             android:exported="false" />
 
+        <!-- 虚拟屏悬浮小窗（桌面/其他应用上方查看虚拟屏画面） -->
+        <service
+            android:name=".service.VirtualDisplayWindowService"
+            android:exported="false" />
+
         <!-- 内置 MCP 服务器（HTTP，局域网访问） -->
         <service
             android:name=".service.McpServerService"

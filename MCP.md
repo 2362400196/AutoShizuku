@@ -77,6 +77,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 2. `open_app(package="...", display="virtual")` 把应用拉起在虚拟屏；`screenshot(display="virtual")`、`ocr_find(display="virtual", click=true)`、`tap/swipe/long_press/key/text_input/actions(display="virtual")` 全部只作用于虚拟屏，主屏的焦点、触摸、截图不受影响。
    **Agent Runtime 在虚拟屏运行**：`agent_execute_plan(display="virtual")`、`agent_skill_run(display="virtual")`、`agent_get_state(display="virtual")`、`agent_verify_condition(display="virtual")`。虚拟屏无控件树：`agent_get_state` 的前台包名/窗口取自 `dumpsys` 对应 display，可见文本来自虚拟屏截图 OCR（JSON 中 `a11y_connected=false`、`text_source="ocr"`）；计划内 `launch_app`（`am start --display N -n 入口组件`）、`tap` / `swipe` / `scroll` / `press_back` / `input_text`（`input -d N`）、`capture_screen`（宿主 ImageReader 帧）、`wait_until` / `postcondition` / `completion`（`foreground_package`、`visible_text`、`visible_text_contains`、`text_gone`、`all` / `any` 等）均可用；`click_node` / `long_click_node` / `find_node` 及 `resource_id` / `focused_edit` 条件在虚拟屏不可用，会返回明确提示（改用 `agent_get_state` 的 OCR 文本 / `ocr_find` 取坐标后 `tap` / `swipe`）。
    也可以在 App「操控」页开启虚拟屏后点「在虚拟屏打开应用」从已安装应用列表里选 App（等价于 `open_app(display="virtual")`）；此时操控页的预览卡片会切到虚拟屏并约每秒自动刷新，在预览上点按/拖动以及「返回 / 主页 / 最近」按钮只作用于虚拟屏，关闭虚拟屏后预览自动回到主屏。
+   还可以点 App「操控」页虚拟屏卡片的「悬浮小窗」：在主屏任意界面（桌面、其他应用）上方叠加一个可拖动的小窗，约 1.6 帧/秒显示虚拟屏实时画面；标题栏「小/中/大/球」循环切换尺寸（「球」与悬浮球同大，可拖动、点按恢复小窗、长按关闭），「×」关闭；虚拟屏销毁后小窗自动收起。
 3. `virtual_display(action="destroy")` 释放；应用进程退出/被杀时宿主会自动回收虚拟屏并退出。
 
 注意事项：

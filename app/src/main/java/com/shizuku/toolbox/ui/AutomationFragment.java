@@ -48,6 +48,7 @@ import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.McpServerService;
+import com.shizuku.toolbox.service.VirtualDisplayWindowService;
 import com.shizuku.toolbox.stream.StreamService;
 import com.shizuku.toolbox.util.Ui;
 
@@ -85,6 +86,7 @@ public class AutomationFragment extends Fragment {
     private TextView tvStreamStatus;
     private MaterialButton btnVdToggle;
     private MaterialButton btnVdOpenApp;
+    private MaterialButton btnVdWindow;
     private TextView tvVdStatus;
     private TextView tvGestureHint;
     private TextView tvEmptyTitle;
@@ -146,11 +148,21 @@ public class AutomationFragment extends Fragment {
         }
     };
 
+    private final BroadcastReceiver vdWindowStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (getView() != null && isAdded()) {
+                updateVdButtons();
+            }
+        }
+    };
+
     private ShellManager shell;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private boolean capturing;
     private boolean overlayPending;
+    private boolean vdWindowPending;
 
     /** 用于识别自己注入的事件再次落到预览视图上，避免无限循环触发 */
     private long lastTapAt;
@@ -204,6 +216,7 @@ public class AutomationFragment extends Fragment {
         tvStreamStatus = view.findViewById(R.id.tv_stream_status);
         btnVdToggle = view.findViewById(R.id.btn_vd_toggle);
         btnVdOpenApp = view.findViewById(R.id.btn_vd_open_app);
+        btnVdWindow = view.findViewById(R.id.btn_vd_window);
         tvVdStatus = view.findViewById(R.id.tv_vd_status);
         tvGestureHint = view.findViewById(R.id.tv_gesture_hint);
         tvEmptyTitle = view.findViewById(R.id.tv_empty_title);
@@ -247,11 +260,15 @@ public class AutomationFragment extends Fragment {
         btnStream.setOnClickListener(v -> onStreamClick());
         btnVdToggle.setOnClickListener(v -> onVdToggle());
         btnVdOpenApp.setOnClickListener(v -> onVdOpenAppClick());
+        btnVdWindow.setOnClickListener(v -> onVdWindowClick());
 
         ShizukuState.addListener(shizukuListener);
         shell.addListener(shellListener);
         ContextCompat.registerReceiver(requireContext(), recordingSavedReceiver,
                 new IntentFilter(AutomationOverlayService.ACTION_RECORDING_SAVED),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+        ContextCompat.registerReceiver(requireContext(), vdWindowStateReceiver,
+                new IntentFilter(VirtualDisplayWindowService.ACTION_WINDOW_STATE),
                 ContextCompat.RECEIVER_NOT_EXPORTED);
 
         updateStatus();
@@ -274,6 +291,17 @@ public class AutomationFragment extends Fragment {
                 toast("未授予悬浮窗权限，悬浮操控未开启");
             }
         }
+        if (vdWindowPending) {
+            vdWindowPending = false;
+            if (Settings.canDrawOverlays(requireContext())) {
+                VirtualDisplayWindowService.start(requireContext());
+                mainHandler.postDelayed(this::updateVdButtons, 350);
+                toast("虚拟屏小窗已开启，可切到桌面或其他应用查看");
+            } else {
+                updateVdButtons();
+                toast("未授予悬浮窗权限，虚拟屏小窗未开启");
+            }
+        }
     }
 
     @Override
@@ -290,6 +318,10 @@ public class AutomationFragment extends Fragment {
         }
         try {
             requireContext().unregisterReceiver(recordingSavedReceiver);
+        } catch (Throwable ignored) {
+        }
+        try {
+            requireContext().unregisterReceiver(vdWindowStateReceiver);
         } catch (Throwable ignored) {
         }
         capturing = false;
@@ -391,6 +423,10 @@ public class AutomationFragment extends Fragment {
         boolean changed = active != vdActive || (active && displayId != vdDisplayId);
         vdActive = active;
         vdDisplayId = active ? displayId : 0;
+        if (!active && VirtualDisplayWindowService.isRunning()) {
+            VirtualDisplayWindowService.stop(requireContext());
+            mainHandler.postDelayed(this::updateVdButtons, 300);
+        }
         updateVdButtons();
         applyPreviewModeUi();
         if (changed) {
@@ -409,6 +445,49 @@ public class AutomationFragment extends Fragment {
         if (btnVdOpenApp != null) {
             btnVdOpenApp.setEnabled(ready && vdActive && vdDisplayId > 0 && !vdBusy);
         }
+        if (btnVdWindow != null) {
+            boolean winRunning = VirtualDisplayWindowService.isRunning();
+            btnVdWindow.setEnabled(ready && (vdActive || winRunning) && !vdBusy);
+            btnVdWindow.setText(winRunning ? "关闭小窗" : "悬浮小窗");
+        }
+    }
+
+    /** 虚拟屏悬浮小窗：桌面 / 其他应用上方显示虚拟屏实时画面 */
+    private void onVdWindowClick() {
+        Context context = requireContext();
+        if (VirtualDisplayWindowService.isRunning()) {
+            VirtualDisplayWindowService.stop(context);
+            mainHandler.postDelayed(this::updateVdButtons, 300);
+            return;
+        }
+        if (!vdActive || vdDisplayId <= 0) {
+            toast("请先开启虚拟屏");
+            return;
+        }
+        if (!ensureReady()) {
+            return;
+        }
+        if (!Settings.canDrawOverlays(context)) {
+            vdWindowPending = true;
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + context.getPackageName()));
+                startActivity(intent);
+                toast("请允许「显示在其他应用上层」，返回后自动打开虚拟屏小窗");
+            } catch (Throwable t) {
+                vdWindowPending = false;
+                toast("无法打开悬浮窗权限设置：" + t.getMessage());
+            }
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2002);
+        }
+        VirtualDisplayWindowService.start(context);
+        mainHandler.postDelayed(this::updateVdButtons, 350);
+        toast("虚拟屏小窗已开启，可切到桌面或其他应用查看");
     }
 
     /** 预览/操控切到虚拟屏后更新界面提示文案（空态、手势说明） */

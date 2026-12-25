@@ -3,6 +3,7 @@ package com.shizuku.toolbox.vd;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -10,6 +11,8 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Looper;
 import android.os.Process;
+import android.view.Display;
+import android.view.Surface;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -180,7 +183,14 @@ public final class VdHost {
                         if (vd == null) {
                             resp = "OK 0";
                         } else {
-                            resp = "OK 1 " + displayId + " " + vdWidth + " " + vdHeight + " " + vdDpi;
+                            int w = vdWidth;
+                            int h = vdHeight;
+                            int rot = currentRotationLocked();
+                            if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+                                w = vdHeight;
+                                h = vdWidth;
+                            }
+                            resp = "OK 1 " + displayId + " " + w + " " + h + " " + vdDpi;
                         }
                     }
                     writeLine(out, resp);
@@ -194,7 +204,7 @@ public final class VdHost {
                             err = "虚拟屏未创建";
                         } else if (pending != null) {
                             try {
-                                jpeg = encodeJpeg(pending);
+                                jpeg = encodeJpeg(pending, currentRotationLocked());
                             } catch (Throwable t) {
                                 err = "编码失败：" + t;
                             } finally {
@@ -252,6 +262,8 @@ public final class VdHost {
             // SUPPORTS_TOUCH 声明支持触摸注入。旧系统缺少对应常量时静默跳过。
             flags |= hiddenFlag("VIRTUAL_DISPLAY_FLAG_TRUSTED");
             flags |= hiddenFlag("VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH");
+            // 允许横屏应用（如游戏）让虚拟屏随内容旋转为横屏，而不是被压成竖屏里的横条
+            flags |= hiddenFlag("VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT");
 
             ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
             VirtualDisplay d = displayManager.createVirtualDisplay(DISPLAY_NAME, w, h, dpi, r.getSurface(), flags);
@@ -353,8 +365,21 @@ public final class VdHost {
         consumer = null;
     }
 
-    /** ImageReader 的 RGBA_8888 帧 → JPEG 字节 */
-    private static byte[] encodeJpeg(Image image) {
+    /** 当前虚拟屏的旋转（横屏应用会把虚拟屏旋转成横屏）；无法获取时按 0 处理 */
+    private static int currentRotationLocked() {
+        try {
+            if (displayManager == null || displayId < 0) {
+                return Surface.ROTATION_0;
+            }
+            Display d = displayManager.getDisplay(displayId);
+            return d == null ? Surface.ROTATION_0 : d.getRotation();
+        } catch (Throwable ignored) {
+            return Surface.ROTATION_0;
+        }
+    }
+
+    /** ImageReader 的 RGBA_8888 帧 → JPEG 字节；rotation 非 0 时把物理方向的帧旋转回当前逻辑方向 */
+    private static byte[] encodeJpeg(Image image, int rotation) {
         Image.Plane plane = image.getPlanes()[0];
         ByteBuffer buffer = plane.getBuffer();
         int pixelStride = plane.getPixelStride();
@@ -372,13 +397,34 @@ public final class VdHost {
             frame = Bitmap.createBitmap(padded, 0, 0, w, h);
             padded.recycle();
         }
+        Bitmap upright = frame;
         try {
+            if (rotation != Surface.ROTATION_0) {
+                Matrix m = new Matrix();
+                if (rotation == Surface.ROTATION_90) {
+                    m.postRotate(-90);
+                } else if (rotation == Surface.ROTATION_180) {
+                    m.postRotate(180);
+                } else if (rotation == Surface.ROTATION_270) {
+                    m.postRotate(90);
+                }
+                Bitmap rot = Bitmap.createBitmap(frame, 0, 0, frame.getWidth(), frame.getHeight(), m, true);
+                if (rot != null && rot != frame) {
+                    upright = rot;
+                }
+            }
             ByteArrayOutputStream bos = new ByteArrayOutputStream(512 * 1024);
-            if (!frame.compress(Bitmap.CompressFormat.JPEG, 90, bos)) {
+            if (!upright.compress(Bitmap.CompressFormat.JPEG, 90, bos)) {
                 return null;
             }
             return bos.toByteArray();
         } finally {
+            if (upright != frame) {
+                try {
+                    upright.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
             frame.recycle();
         }
     }
