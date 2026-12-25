@@ -2169,7 +2169,16 @@ async def api_settings_llm_test(request: web.Request):
     except Exception as e:
         return json_ok({"success": False, "message": f"连接失败：{e}"})
     if resp.status != 200:
-        return json_ok({"success": False, "message": f"接口返回 {resp.status}：{str(data)[:150]}"})
+        # 优先提取可读的错误说明（如 401 AuthenticationError: The API key format is incorrect）
+        brief = ""
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                brief = str(err.get("message") or err.get("code") or "")
+            elif err:
+                brief = str(err)
+            brief = brief or str(data.get("message") or "")
+        return json_ok({"success": False, "message": f"接口返回 {resp.status}：{(brief or str(data))[:180]}"})
     try:
         answer = str(data["choices"][0]["message"]["content"]).strip()
     except Exception:

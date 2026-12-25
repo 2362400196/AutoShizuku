@@ -1330,7 +1330,12 @@ async function renderSettings(view) {
         <div class="field"><label>模型名称</label>
           <input id="llm-model" placeholder="glm-5-3-flash-260828"></div>
         <div class="field"><label>API Key</label>
-          <input id="llm-key" type="password" autocomplete="off" placeholder="">
+          <div class="pwd-wrap">
+            <input id="llm-key" type="text" class="pwd-input masked" autocomplete="new-password"
+                   autocapitalize="off" spellcheck="false" placeholder="">
+            <button type="button" class="pwd-eye" id="llm-key-eye" title="显示 API Key"
+                    aria-label="显示 API Key" aria-pressed="false"></button>
+          </div>
           <div class="field-tip">留空表示不修改已保存的 Key；支持任何 OpenAI 兼容接口（火山方舟、GLM、DeepSeek 等）</div></div>
       </div>
       <div class="llm-btns">
@@ -1344,7 +1349,31 @@ async function renderSettings(view) {
     </div>`;
 
   const keyInput = $("#llm-key");
+  const eyeBtn = $("#llm-key-eye");
   const resultBox = $("#llm-test-result");
+
+  // API Key 输入框：默认打码显示，右侧小眼睛可切换明文（不用 type=password，避免浏览器把登录密码自动填进来）
+  const CAN_MASK = (() => {
+    try { return !!(window.CSS && CSS.supports && CSS.supports("-webkit-text-security", "disc")); }
+    catch (e) { return false; }
+  })();
+  const EYE_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M3 3l18 18"/></svg>';
+  let keyShown = false;
+  function setKeyShown(v) {
+    keyShown = !!v;
+    if (!CAN_MASK) keyInput.type = keyShown ? "text" : "password";
+    keyInput.classList.toggle("masked", !keyShown && CAN_MASK);
+    eyeBtn.innerHTML = keyShown ? EYE_OFF : EYE_ON;
+    const tip = keyShown ? "隐藏 API Key" : "显示 API Key";
+    eyeBtn.title = tip;
+    eyeBtn.setAttribute("aria-label", tip);
+    eyeBtn.setAttribute("aria-pressed", keyShown ? "true" : "false");
+    eyeBtn.classList.toggle("on", keyShown);
+  }
+  keyInput.value = "";
+  setKeyShown(false);
+  eyeBtn.onclick = () => setKeyShown(!keyShown);
 
   async function load() {
     try {
@@ -1364,6 +1393,7 @@ async function renderSettings(view) {
         apiKey: keyInput.value.trim(),
       }});
       keyInput.value = "";
+      setKeyShown(false);
       resultBox.textContent = "";
       toast(r.message || "已保存");
       await load();
