@@ -971,6 +971,34 @@ def _parse_number(text) -> "int | None":
         return int(float(m.group()))
     return None
 
+async def _llm_post_json(session: ClientSession, cfg: dict, body: dict, timeout_s: int = 90):
+    """POST OpenAI 兼容 chat/completions，返回 (status_code, data)。
+    流程工具节点（AI 图片理解 / 大模型理解 / 数字判断）不走思考模式：
+    请求里显式带 thinking={"type":"disabled"}；个别兼容上游不认识该参数报 400/422 时，
+    去掉该参数重试一次，保证换其他模型也能用。"""
+    payload = dict(body)
+    payload["thinking"] = {"type": "disabled"}
+    url = f"{cfg['baseUrl']}/chat/completions"
+    headers = {"Authorization": f"Bearer {cfg['apiKey']}"}
+
+    async def _once(b):
+        async with session.post(url, json=b, headers=headers,
+                                timeout=ClientTimeout(total=timeout_s)) as resp:
+            raw = await resp.text()
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = raw
+            return resp.status, data
+
+    status, data = await _once(payload)
+    if status in (400, 422):
+        low = str(data or "").lower()
+        if any(k in low for k in ("thinking", "reasoning", "unknown", "unrecognized", "extra", "unsupported")):
+            payload.pop("thinking", None)
+            status, data = await _once(payload)
+    return status, data
+
 async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
                            mime: str = "image/jpeg", cfg: dict = None,
                            require_yes_no: bool = True) -> tuple:
@@ -989,14 +1017,11 @@ async def llm_vision_judge(session: ClientSession, prompt: str, jpeg_b64: str,
         ]}],
     }
     try:
-        async with session.post(f"{cfg['baseUrl']}/chat/completions", json=body,
-                                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
-                                timeout=ClientTimeout(total=60)) as resp:
-            data = await resp.json(content_type=None)
+        status, data = await _llm_post_json(session, cfg, body, timeout_s=60)
     except Exception as e:
         return False, f"大模型请求失败：{e}"
-    if resp.status != 200:
-        return False, f"大模型返回 {resp.status}：{str(data)[:200]}"
+    if status != 200:
+        return False, f"大模型返回 {status}：{str(data)[:200]}"
     try:
         answer = str(data["choices"][0]["message"]["content"]).strip()
     except Exception:
@@ -1011,14 +1036,11 @@ async def llm_text_call(session: ClientSession, messages: list, cfg: dict = None
         return False, "未配置大模型密钥：请到平台「设置」页填写 API Key"
     body = {"model": cfg["model"], "messages": messages}
     try:
-        async with session.post(f"{cfg['baseUrl']}/chat/completions", json=body,
-                                headers={"Authorization": f"Bearer {cfg['apiKey']}"},
-                                timeout=ClientTimeout(total=timeout_s)) as resp:
-            data = await resp.json(content_type=None)
+        status, data = await _llm_post_json(session, cfg, body, timeout_s=timeout_s)
     except Exception as e:
         return False, f"大模型请求失败：{e}"
-    if resp.status != 200:
-        return False, f"大模型返回 {resp.status}：{str(data)[:200]}"
+    if status != 200:
+        return False, f"大模型返回 {status}：{str(data)[:200]}"
     try:
         answer = str(data["choices"][0]["message"]["content"]).strip()
     except Exception:
