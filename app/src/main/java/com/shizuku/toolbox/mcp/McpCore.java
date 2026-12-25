@@ -28,6 +28,7 @@ import com.shizuku.toolbox.agent.Verifier;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.UiTreeService;
+import com.shizuku.toolbox.util.ImeGuard;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -853,6 +854,7 @@ public final class McpCore {
         if (display == 0 && args.optBoolean("highlight", false)) {
             AutomationOverlayService.flashHighlight(x, y);
         }
+        guardVirtualIme(display);
         runCommand(inputPrefix(display) + " tap " + x + " " + y, 10);
         return textContent("已点击 (" + x + ", " + y + ")" + displayNote(display));
     }
@@ -864,6 +866,7 @@ public final class McpCore {
         int y2 = requireInt(args, "y2");
         int duration = optIntClamped(args, "duration", Automation.DEFAULT_SWIPE_MS, 50, 5000);
         int display = displayIdFromArgs(args);
+        guardVirtualIme(display);
         runCommand(inputPrefix(display) + " swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
         return textContent("已滑动 (" + x1 + ", " + y1 + ") → (" + x2 + ", " + y2
                 + ")，时长 " + duration + " ms" + displayNote(display));
@@ -877,6 +880,7 @@ public final class McpCore {
         if (display == 0 && args.optBoolean("highlight", false)) {
             AutomationOverlayService.flashHighlight(x, y);
         }
+        guardVirtualIme(display);
         runCommand(inputPrefix(display) + " swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
         return textContent("已长按 (" + x + ", " + y + ")，时长 " + duration + " ms" + displayNote(display));
     }
@@ -891,6 +895,7 @@ public final class McpCore {
             throw new IllegalArgumentException("未知按键：" + raw);
         }
         int display = displayIdFromArgs(args);
+        guardVirtualIme(display);
         runCommand(inputPrefix(display) + " keyevent " + code, 10);
         return textContent("已发送按键 " + raw + "（keycode " + code + "）" + displayNote(display));
     }
@@ -914,6 +919,7 @@ public final class McpCore {
             }
         }
         String in = inputPrefix(display);
+        guardVirtualIme(display);
         if (ascii) {
             // input text 用 %s 表示空格，且只支持 ASCII 字符
             String encoded = text.replace(" ", "%s");
@@ -1677,6 +1683,7 @@ public final class McpCore {
                 out.put("clicked", false).put("error", "未找到匹配「" + text + "」的文字，未点击");
             } else {
                 // runCommand 失败会抛异常中断本调用，能走到这里说明 tap 已成功执行
+                guardVirtualIme(display);
                 runCommand(inputPrefix(display) + " tap " + first[0] + " " + first[1], 10);
                 out.put("clicked", true)
                         .put("clicked_at", new JSONArray().put(first[0]).put(first[1]))
@@ -1745,6 +1752,7 @@ public final class McpCore {
                 case "tap": {
                     int x = requireInt(s, "x");
                     int y = requireInt(s, "y");
+                    guardVirtualIme(stepDisplay);
                     runCommand(in + " tap " + x + " " + y, 10);
                     log.append("tap(").append(x).append(",").append(y).append(")");
                     break;
@@ -1755,6 +1763,7 @@ public final class McpCore {
                     int x2 = requireInt(s, "x2");
                     int y2 = requireInt(s, "y2");
                     int duration = optIntClamped(s, "duration", Automation.DEFAULT_SWIPE_MS, 50, 5000);
+                    guardVirtualIme(stepDisplay);
                     runCommand(in + " swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12);
                     log.append("swipe(").append(x1).append(",").append(y1).append("→")
                             .append(x2).append(",").append(y2).append(",").append(duration).append("ms)");
@@ -1764,6 +1773,7 @@ public final class McpCore {
                     int x = requireInt(s, "x");
                     int y = requireInt(s, "y");
                     int duration = optIntClamped(s, "duration", 800, 300, 3000);
+                    guardVirtualIme(stepDisplay);
                     runCommand(in + " swipe " + x + " " + y + " " + x + " " + y + " " + duration, 10);
                     log.append("long_press(").append(x).append(",").append(y).append(",").append(duration).append("ms)");
                     break;
@@ -1777,6 +1787,7 @@ public final class McpCore {
                     if (code <= 0) {
                         throw new IllegalArgumentException("steps[" + i + "] 未知按键：" + raw);
                     }
+                    guardVirtualIme(stepDisplay);
                     runCommand(in + " keyevent " + code, 10);
                     log.append("key(").append(raw).append(")");
                     break;
@@ -1790,6 +1801,7 @@ public final class McpCore {
                         throw new IllegalArgumentException("steps[" + i + "] text 不能为空");
                     }
                     boolean submit = s.optBoolean("submit", false);
+                    guardVirtualIme(stepDisplay);
                     runCommand(in + " text " + shellQuote(text.replace(" ", "%s")), 15);
                     if (submit) {
                         runCommand(in + " keyevent 66", 10);
@@ -2172,6 +2184,16 @@ public final class McpCore {
         return display > 0 ? "input -d " + display : "input";
     }
 
+    /** 目标是虚拟屏时：注入前临时屏蔽主屏输入法，避免键盘弹到主屏（空闲后自动恢复） */
+    private void guardVirtualIme(int display) {
+        if (display > 0) {
+            try {
+                ImeGuard.hold(appContext);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static String displayNote(int display) {
         return display > 0 ? "（虚拟屏 display " + display + "）" : "";
     }
@@ -2224,6 +2246,10 @@ public final class McpCore {
                     shell().vdDestroySync();
                 } catch (Exception e) {
                     throw new ToolFailure("销毁虚拟屏失败：" + e.getMessage());
+                }
+                try {
+                    ImeGuard.release(appContext);
+                } catch (Throwable ignored) {
                 }
                 return textContent("虚拟屏已销毁");
             }

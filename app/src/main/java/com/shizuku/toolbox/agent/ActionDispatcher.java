@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.service.UiTreeService;
+import com.shizuku.toolbox.util.ImeGuard;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -70,6 +71,13 @@ public final class ActionDispatcher {
     }
 
     private void runInput(String rest, int timeoutSec, DispatchResult r) throws Exception {
+        if (display > 0) {
+            // 虚拟屏注入前临时屏蔽主屏输入法，避免键盘弹到主屏（空闲后自动恢复）
+            try {
+                ImeGuard.hold(appContext);
+            } catch (Throwable ignored) {
+            }
+        }
         runShell(inputCmd(rest), timeoutSec, r);
     }
 

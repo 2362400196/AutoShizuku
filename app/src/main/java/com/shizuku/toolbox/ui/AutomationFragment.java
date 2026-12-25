@@ -50,6 +50,7 @@ import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.McpServerService;
 import com.shizuku.toolbox.service.VirtualDisplayWindowService;
 import com.shizuku.toolbox.stream.StreamService;
+import com.shizuku.toolbox.util.ImeGuard;
 import com.shizuku.toolbox.util.Ui;
 
 import org.json.JSONArray;
@@ -164,6 +165,8 @@ public class AutomationFragment extends Fragment {
 
     private ShellManager shell;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** 虚拟屏输入串行队列：先屏蔽主屏输入法再注入，保证多次点按顺序执行 */
+    private java.util.concurrent.ExecutorService vdInputExecutor;
 
     private boolean capturing;
     private boolean overlayPending;
@@ -356,6 +359,10 @@ public class AutomationFragment extends Fragment {
         recordingCancel = true;
         vdActive = false;
         vdDisplayId = 0;
+        if (vdInputExecutor != null) {
+            vdInputExecutor.shutdownNow();
+            vdInputExecutor = null;
+        }
         mainHandler.removeCallbacksAndMessages(null);
         super.onDestroyView();
     }
@@ -603,6 +610,10 @@ public class AutomationFragment extends Fragment {
                 boolean active = st != null && st.contains("\"active\":true");
                 if (active) {
                     shell.vdDestroySync();
+                    try {
+                        ImeGuard.release(requireContext().getApplicationContext());
+                    } catch (Throwable ignored) {
+                    }
                     resultText = "虚拟屏已关闭";
                 } else {
                     String resp = shell.vdCreateSync(metrics[0], metrics[1], metrics[2]);
@@ -861,6 +872,25 @@ public class AutomationFragment extends Fragment {
         return display > 0 ? "input -d " + display + " " + rest : "input " + rest;
     }
 
+    /** 虚拟屏输入：先临时屏蔽主屏输入法（避免键盘弹到主屏），再注入事件；串行执行 */
+    private void runVirtualInput(String rest, int timeoutSec, ShellManager.Callback callback) {
+        if (shell == null || !isAdded()) {
+            return;
+        }
+        final int display = vdDisplayId;
+        final Context app = requireContext().getApplicationContext();
+        if (vdInputExecutor == null) {
+            vdInputExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        }
+        vdInputExecutor.execute(() -> {
+            try {
+                ImeGuard.hold(app);
+            } catch (Throwable ignored) {
+            }
+            shell.exec(inputForDisplay(display, rest), timeoutSec, callback);
+        });
+    }
+
     private void injectTap(int x, int y) {
         if (!ensureReady()) {
             return;
@@ -873,8 +903,7 @@ public class AutomationFragment extends Fragment {
         boolean virtual = vdActive && vdDisplayId > 0;
         setLog((virtual ? "虚拟屏点击 (" : "点击 (") + x + ", " + y + ")");
         if (virtual) {
-            shell.exec(inputForDisplay(vdDisplayId, "tap " + x + " " + y), 10,
-                    result -> finishAction("点击", result));
+            runVirtualInput("tap " + x + " " + y, 10, result -> finishAction("点击", result));
         } else {
             Automation.tap(shell, x, y, result -> finishAction("点击", result));
         }
@@ -893,8 +922,8 @@ public class AutomationFragment extends Fragment {
         setLog((virtual ? "虚拟屏滑动 (" : "滑动 (") + x1 + ", " + y1 + ") → (" + x2 + ", " + y2 + ")");
         if (virtual) {
             int duration = Math.max(50, Math.min(durationMs, 5000));
-            shell.exec(inputForDisplay(vdDisplayId, "swipe " + x1 + " " + y1 + " "
-                    + x2 + " " + y2 + " " + duration), 12, result -> finishAction("滑动", result));
+            runVirtualInput("swipe " + x1 + " " + y1 + " " + x2 + " " + y2 + " " + duration, 12,
+                    result -> finishAction("滑动", result));
         } else {
             Automation.swipe(shell, x1, y1, x2, y2, durationMs,
                     result -> finishAction("滑动", result));
@@ -909,8 +938,7 @@ public class AutomationFragment extends Fragment {
         boolean virtual = vdActive && vdDisplayId > 0;
         setLog(virtual ? label + "（虚拟屏）" : label);
         if (virtual) {
-            shell.exec(inputForDisplay(vdDisplayId, "keyevent " + keyCode), 10,
-                    result -> finishAction(label, result));
+            runVirtualInput("keyevent " + keyCode, 10, result -> finishAction(label, result));
         } else {
             Automation.key(shell, keyCode, result -> finishAction(label, result));
         }
