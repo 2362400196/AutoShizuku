@@ -148,6 +148,18 @@ public final class AgentRuntime {
         }
     }
 
+    /** 把当前 MCP 请求的调用方身份写入风险上下文（非 MCP 线程视为不信任） */
+    private static void putCaller(JSONObject ctx) {
+        CallerContext.Caller c = CallerContext.get();
+        if (c == null) {
+            putQuiet(ctx, "trusted_caller", false);
+            putQuiet(ctx, "caller_name", "");
+        } else {
+            putQuiet(ctx, "trusted_caller", c.trusted);
+            putQuiet(ctx, "caller_name", c.name);
+        }
+    }
+
     private static void touchTask(JSONObject rec, String status, int stepIndex, String actionId,
                                   String actionType) {
         if (rec == null) {
@@ -357,6 +369,7 @@ public final class AgentRuntime {
             String initialFg = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
             putQuiet(ctx, "foreground_package", initialFg);
             putQuiet(ctx, "trusted_package", AgentPolicy.isTrusted(appContext, initialFg));
+            putCaller(ctx);
             // ---- 2) 状态版本绑定校验（过期计划在任何动作执行前拒绝，先于确认提示）
             legacyNoBinding = plan.basedOnStateVersion < 0;
             if (!legacyNoBinding) {
@@ -398,6 +411,7 @@ public final class AgentRuntime {
                 JSONObject preCtx = new JSONObject();
                 putQuiet(preCtx, "foreground_package", preFg);
                 putQuiet(preCtx, "trusted_package", AgentPolicy.isTrusted(appContext, preFg));
+                putCaller(preCtx);
                 RiskPolicy.Decision d = RiskPolicy.evaluate(a, preCtx);
                 if (!d.requiresConfirmation) {
                     continue;
@@ -542,6 +556,7 @@ public final class AgentRuntime {
                 JSONObject actx = new JSONObject();
                 putQuiet(actx, "foreground_package", fgNow);
                 putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
+                putCaller(actx);
                 RiskPolicy.Decision decision = RiskPolicy.evaluate(a, actx);
                 String digest = RiskPolicy.actionDigest(a);
 
@@ -695,6 +710,12 @@ public final class AgentRuntime {
                 if (decision.whitelisted) {
                     putQuiet(actionResult, "whitelisted", true);
                 }
+                if (decision.trustedCaller) {
+                    putQuiet(actionResult, "trusted_caller", true);
+                }
+                if (decision.callerName != null && !decision.callerName.isEmpty()) {
+                    putQuiet(actionResult, "caller", decision.callerName);
+                }
                 if (retryCapped) {
                     putQuiet(actionResult, "retry_capped", true);
                 }
@@ -716,6 +737,8 @@ public final class AgentRuntime {
                         .put("semantic_unknown", decision.semanticUnknown)
                         .put("requires_confirmation", decision.requiresConfirmation)
                         .put("whitelisted", decision.whitelisted)
+                        .put("trusted_caller", decision.trustedCaller)
+                        .put("caller", decision.callerName == null ? "" : decision.callerName)
                         .put("grant_consumed", grantConsumed)
                         .put("action_digest", RiskPolicy.shortDigest(digest))
                         .put("policy_reasons", new JSONArray(decision.reasons))
@@ -858,6 +881,7 @@ public final class AgentRuntime {
                     JSONObject ac = new JSONObject();
                     putQuiet(ac, "foreground_package", fg);
                     putQuiet(ac, "trusted_package", AgentPolicy.isTrusted(appContext, fg));
+                    putCaller(ac);
                     RiskPolicy.Decision d = RiskPolicy.evaluate(a, ac);
                     JSONObject o = new JSONObject();
                     o.put("action_id", a.id).put("type", a.type)
@@ -869,6 +893,9 @@ public final class AgentRuntime {
                     }
                     if (d.whitelisted) {
                         o.put("whitelisted", true);
+                    }
+                    if (d.trustedCaller) {
+                        o.put("trusted_caller", true);
                     }
                     arr.put(o);
                 }
@@ -928,6 +955,11 @@ public final class AgentRuntime {
             o.put("results", results);
             if (snapshot != null) {
                 o.put("state", snapshot.toJson());
+            }
+            CallerContext.Caller caller = CallerContext.get();
+            if (caller != null) {
+                o.put("caller", caller.name);
+                o.put("caller_trusted", caller.trusted);
             }
         } catch (Exception ignored) {
         }

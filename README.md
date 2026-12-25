@@ -8,13 +8,13 @@
 
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
 - **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入）
-- **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，MCP 页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
+- **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，「设置」页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
 - **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理；需确认的高风险动作在手机桌面弹出悬浮确认卡片（取消 / 确认执行 + 倒计时），不依赖系统通知栏样式
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本；「操控」页可设**循环次数**，回放时按次数重复、可随时点「停止」中断）
-- **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「MCP」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
+- **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
 ## MCP 工具一览（v1.20，共 35 个）
@@ -36,7 +36,7 @@
 | `open_app` | 按应用名/包名直接打开应用（支持 `force_stop` 强制冷启动） |
 | `shell_command` / 应用管理类 | shell 执行、应用列表、强制停止、权限管理等 |
 
-> 以上感知与操控工具（`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions`）以及 Agent 工具（`agent_get_state` / `agent_execute_plan` / `agent_skill_run` / `agent_verify_condition`）都支持可选参数 `display`：省略 = App「MCP」页的默认目标屏设置（默认主屏），`main`/`0` = 主屏，`virtual` = 当前离屏虚拟屏，也可直接传数字 displayId。虚拟屏内没有无障碍控件树，定位文字请用 `ocr_find` 或 `agent_get_state` 的 OCR 文本；详细用法与限制见 [MCP.md](MCP.md)。
+> 以上感知与操控工具（`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions`）以及 Agent 工具（`agent_get_state` / `agent_execute_plan` / `agent_skill_run` / `agent_verify_condition`）都支持可选参数 `display`：省略 = App「设置」页的默认目标屏设置（默认主屏），`main`/`0` = 主屏，`virtual` = 当前离屏虚拟屏，也可直接传数字 displayId。虚拟屏内没有无障碍控件树，定位文字请用 `ocr_find` 或 `agent_get_state` 的 OCR 文本；详细用法与限制见 [MCP.md](MCP.md)。
 
 **Agent Runtime（推荐入口）**
 
@@ -48,7 +48,7 @@
 | `agent_task_status` / `agent_cancel_task` | 并发查询执行进度/占用/待确认 / 取消执行中的计划（可校验 display） |
 | `agent_confirm_action` | 动作级确认授权：绑定 task_id + plan_id + action_id + 摘要，单次消费、有效期可控 |
 | `agent_metrics` | 端到端指标：成功率、任务耗时 P50/P95、动作/等待/验证耗时、MCP 往返、截图、互斥/过期/确认/重规划次数 |
-| `agent_policy_whitelist` | 设备端信任应用白名单（仅本机配置）：白名单应用在前台时跳过逐动作风险确认，原风险等级保留审计并标 `whitelisted:true`；`request_confirmation`/`STALE_PLAN`/`DEVICE_BUSY`/防重放仍生效 |
+| `agent_policy_whitelist` | 设备端信任应用白名单（仅本机配置）：白名单应用在前台时跳过逐动作风险确认，原风险等级保留审计并标 `whitelisted:true`；`request_confirmation`/`STALE_PLAN`/`DEVICE_BUSY`/防重放仍生效。`add`/`remove`/`clear` 仅主令牌或受信任调用方令牌可执行 |
 | `debug_shizuku_apps` | 检查 Shizuku 授权状态 |
 
 **轨迹库（技能层）**
@@ -67,7 +67,7 @@
 1. 安装 [Shizuku](https://shizuku.rikka.app/download/) 并启动（无线调试或 root）
 2. 安装 AutoShizuku，在「概览」页完成 Shizuku 授权
 3. （可选，OCR 功能需要）安装 **ShizukuOCR 插件**，并在系统设置中为其开启「自启动」——MIUI/HyperOS 会拦截未开自启动的跨应用服务绑定；插件进程存活期间（打开过一次）绑定不受此限制
-4. 打开「MCP」页，点击「启动服务」，页面会显示局域网地址和访问令牌
+4. 打开「设置」页，点击「启动服务」，页面会显示局域网地址和访问令牌
 5. 在 MCP 客户端中添加配置：
 
 ```json
@@ -90,8 +90,9 @@
 - 重复任务优先用 `agent_execute_plan` / `agent_skill_run`（本地连续执行、逐步验证），比逐个调用单步工具快一个数量级
 - 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）
 - 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`
-- 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`（Agent 计划同样支持）；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏），点「悬浮小窗」则把虚拟屏画面缩小叠加到主屏任意界面（可拖动 / 调整大小，便于切到桌面或其他应用时继续观察），或在 App「MCP」页打开「默认目标屏：虚拟屏（AI / MCP）」让所有未指定 display 的调用默认走虚拟屏
+- 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`（Agent 计划同样支持）；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏），点「悬浮小窗」则把虚拟屏画面缩小叠加到主屏任意界面（可拖动 / 调整大小，便于切到桌面或其他应用时继续观察），或在 App「设置」页打开「默认目标屏：虚拟屏（AI / MCP）」让所有未指定 display 的调用默认走虚拟屏
 - 需要某应用完全免逐动作风险确认时，在手机本机配置信任白名单：`agent_policy_whitelist(action="add", packages=["com.android.settings"])`（仅本机持久化，计划/模型不能自声明；`request_confirmation`、状态过期、同屏互斥与防重放保护不受影响）
+- 需要按模型 / 客户端区分权限（如「模型A 免确认、模型B 需确认」）时，在 App「设置」页的「调用方令牌」卡片为每个客户端新建令牌并设置「信任」开关，把对应令牌填到该客户端的 `Authorization: Bearer <令牌>` 即可；受信任令牌的请求跳过逐动作风险确认（结果/审计标 `trusted_caller:true`），主令牌与未信任令牌仍需逐动作确认；令牌只能本机配置、删除立即 401，且 `request_confirmation`、状态过期、同屏互斥与防重放保护同样不受影响
 - 在可信局域网内使用，不要把服务端口暴露到公网
 
 ## 构建

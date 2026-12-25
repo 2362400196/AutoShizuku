@@ -1065,7 +1065,7 @@ public class AutomationFragment extends Fragment {
             return;
         }
         if (!McpServerService.isRelayConnected()) {
-            toast("云端中继未连接，实时流需要中继通道（MCP 页开启云端中继）");
+            toast("云端中继未连接，实时流需要中继通道（在「设置」页开启云端中继）");
             return;
         }
         if (Build.VERSION.SDK_INT >= 33
@@ -1108,7 +1108,7 @@ public class AutomationFragment extends Fragment {
             btnStream.setText("开启");
             tvStreamStatus.setText(McpServerService.isRelayConnected()
                     ? "平台实时监控专用：抓屏推流到云端，未开启"
-                    : "云端中继未连接，请先在「MCP」页开启云端中继");
+                    : "云端中继未连接，请先在「设置」页开启云端中继");
         }
     }
 

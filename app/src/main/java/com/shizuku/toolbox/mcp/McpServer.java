@@ -3,6 +3,8 @@ package com.shizuku.toolbox.mcp;
 import android.content.Context;
 import android.util.Log;
 
+import com.shizuku.toolbox.agent.CallerContext;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -164,6 +166,8 @@ public final class McpServer {
                         "WWW-Authenticate: Bearer realm=\"shizuku-mcp\"");
                 return;
             }
+            // 按访问令牌识别调用方（模型/客户端）：信任令牌在 Agent 风险策略里免逐动作确认
+            CallerContext.set(resolveCaller(req));
             switch (req.path) {
                 case "/mcp":
                     handleMcpEndpoint(in, out, req);
@@ -192,6 +196,7 @@ public final class McpServer {
         } catch (Throwable t) {
             Log.w(TAG, "connection error: " + t);
         } finally {
+            CallerContext.clear();
             try {
                 socket.close();
             } catch (Throwable ignored) {
@@ -379,9 +384,12 @@ public final class McpServer {
         try {
             String endpoint = "/messages?sessionId=" + sid;
             String qToken = req.query.get("token");
-            if (qToken != null && !token.isEmpty()) {
+            if (qToken == null || qToken.isEmpty()) {
+                qToken = presentedToken(req);
+            }
+            if (qToken != null && !qToken.isEmpty()) {
                 try {
-                    endpoint += "&token=" + URLEncoder.encode(token, "UTF-8");
+                    endpoint += "&token=" + URLEncoder.encode(qToken, "UTF-8");
                 } catch (Exception ignored) {
                 }
             }
@@ -554,7 +562,7 @@ public final class McpServer {
                 + "<li>健康检查：<code>GET /health</code></li></ul>"
                 + "<p>鉴权：" + (token.isEmpty() ? "未启用" : "Bearer Token / X-Mcp-Token / ?token=")
                 + "。请求头示例：<code>Authorization: Bearer &lt;token&gt;</code></p>"
-                + "<p>在应用「MCP」页面可查看连接地址、令牌与客户端配置。</p>"
+                + "<p>在应用「设置」页面可查看连接地址、令牌与客户端配置。</p>"
                 + "</main></body></html>";
         writeResponse(out, 200, "text/html; charset=utf-8",
                 html.getBytes(StandardCharsets.UTF_8), null, null);
@@ -620,24 +628,61 @@ public final class McpServer {
         }
     }
 
-    private boolean isAuthorized(Request req) {
-        String required = token;
-        if (required == null || required.isEmpty()) {
-            return true;
-        }
+    /** 提取请求携带的令牌：Authorization: Bearer / X-Mcp-Token / ?token= */
+    private static String presentedToken(Request req) {
         String auth = req.headers.get("authorization");
         if (auth != null && auth.length() > 7
                 && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
-            if (constantTimeEquals(required, auth.substring(7).trim())) {
-                return true;
+            String t = auth.substring(7).trim();
+            if (!t.isEmpty()) {
+                return t;
             }
         }
         String xToken = req.headers.get("x-mcp-token");
-        if (xToken != null && constantTimeEquals(required, xToken.trim())) {
-            return true;
+        if (xToken != null && !xToken.trim().isEmpty()) {
+            return xToken.trim();
         }
         String qToken = req.query.get("token");
-        return qToken != null && constantTimeEquals(required, qToken);
+        return qToken == null ? "" : qToken.trim();
+    }
+
+    private boolean isAuthorized(Request req) {
+        String required = token;
+        // 未启用主令牌鉴权：保持旧行为，直接放行（调用方按 anonymous 处理）
+        if (required == null || required.isEmpty()) {
+            return true;
+        }
+        String presented = presentedToken(req);
+        if (presented.isEmpty()) {
+            return false;
+        }
+        if (required != null && !required.isEmpty() && constantTimeEquals(required, presented)) {
+            return true;
+        }
+        // 调用方令牌（App「设置」页创建）同样可以通过鉴权
+        return CallerTokens.findByToken(appContext, presented) != null;
+    }
+
+    /** 当前请求的调用方身份：主令牌=默认令牌（需确认）；调用方令牌按其信任开关 */
+    private CallerContext.Caller resolveCaller(Request req) {
+        String presented = presentedToken(req);
+        String required = token;
+        if (presented.isEmpty()) {
+            return required == null || required.isEmpty()
+                    ? CallerContext.Caller.anonymous() : CallerContext.Caller.main();
+        }
+        if (required != null && !required.isEmpty() && constantTimeEquals(required, presented)) {
+            return CallerContext.Caller.main();
+        }
+        CallerTokens.Entry e = CallerTokens.findByToken(appContext, presented);
+        if (e != null) {
+            return new CallerContext.Caller(e.id, e.name, e.trusted, "token");
+        }
+        if (required == null || required.isEmpty()) {
+            // 未启用主令牌鉴权：未知令牌按匿名处理
+            return CallerContext.Caller.anonymous();
+        }
+        return CallerContext.Caller.main();
     }
 
     private static boolean constantTimeEquals(String a, String b) {

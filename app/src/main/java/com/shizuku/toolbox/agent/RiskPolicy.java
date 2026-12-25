@@ -70,6 +70,10 @@ public final class RiskPolicy {
         public boolean semanticUnknown;
         /** 目标应用是否在设备端信任白名单中（跳过逐动作确认，风险等级保留用于审计） */
         public boolean whitelisted;
+        /** 调用方令牌是否被信任（按模型/客户端区分，跳过逐动作确认，风险等级保留用于审计） */
+        public boolean trustedCaller;
+        /** 调用方名称（如「模型A」，可空） */
+        public String callerName = "";
         /** 命中的敏感应用包名（可空） */
         public String foregroundPackage = "";
         public List<String> reasons = new ArrayList<>();
@@ -90,6 +94,12 @@ public final class RiskPolicy {
                 }
                 if (whitelisted) {
                     o.put("whitelisted", true);
+                }
+                if (trustedCaller) {
+                    o.put("trusted_caller", true);
+                }
+                if (callerName != null && !callerName.isEmpty()) {
+                    o.put("caller", callerName);
                 }
                 if (foregroundPackage != null && !foregroundPackage.isEmpty()) {
                     o.put("foreground_package", foregroundPackage);
@@ -214,14 +224,26 @@ public final class RiskPolicy {
         // 模型 risk 仅作为提示：不参与降级；仅记录到 modelRisk 供审计
         // 模型声明 high 时也不强制提升（设备端判定已独立完成），但记录差异
         d.requiresConfirmation = HIGH.equals(d.level) && !"request_confirmation".equals(d.type);
-        // 设备端信任应用白名单：命中后跳过逐动作风险确认（原等级保留审计，标记 whitelisted）
+        // 设备端信任应用白名单 + 信任调用方令牌：命中后跳过逐动作风险确认（原等级保留审计）
+        d.callerName = ctx == null ? "" : ctx.optString("caller_name", "");
         boolean trusted = ctx != null && ctx.optBoolean("trusted_package", false);
-        if (trusted && !"request_confirmation".equals(d.type)) {
-            d.whitelisted = true;
-            if (d.requiresConfirmation) {
-                d.reasons.add("应用在信任白名单（" + fg + "）：跳过风险确认");
+        boolean callerTrusted = ctx != null && ctx.optBoolean("trusted_caller", false);
+        if (!"request_confirmation".equals(d.type)) {
+            if (trusted) {
+                d.whitelisted = true;
+                if (d.requiresConfirmation) {
+                    d.reasons.add("应用在信任白名单（" + fg + "）：跳过风险确认");
+                }
+                d.requiresConfirmation = false;
             }
-            d.requiresConfirmation = false;
+            if (callerTrusted) {
+                d.trustedCaller = true;
+                if (d.requiresConfirmation) {
+                    String cn = d.callerName.isEmpty() ? "未知调用方" : d.callerName;
+                    d.reasons.add("调用方「" + cn + "」的令牌被信任：跳过风险确认");
+                }
+                d.requiresConfirmation = false;
+            }
         }
         return d;
     }

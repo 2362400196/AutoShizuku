@@ -5,7 +5,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 ## 1. 快速开始
 
 1. 安装最新 APK（v1.2.0），先在「概览」页完成 Shizuku 授权。
-2. 打开底栏 **「MCP」** 页面，点击 **「启动服务」**。
+2. 打开底栏 **「设置」** 页面，点击 **「启动服务」**。
 3. 页面会显示连接地址（如 `http://192.168.1.5:8765/mcp`）和访问令牌（首次启动自动生成）。
 4. 确保手机与运行 MCP 客户端的电脑处于同一局域网（或使用下方 adb forward）。
 5. 复制页面里的「客户端配置」到客户端即可。
@@ -14,7 +14,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 ## 2. 传输与端点
 
-服务器监听 `0.0.0.0:8765`（端口可在「MCP」页修改），同时支持两种 MCP 传输：
+服务器监听 `0.0.0.0:8765`（端口可在「设置」页修改），同时支持两种 MCP 传输：
 
 | 端点 | 说明 |
 |---|---|
@@ -32,6 +32,17 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 - URL 查询参数 `?token=<token>`（方便 EventSource 等无法自定义请求头的旧客户端）
 
 令牌错误返回 `HTTP 401`。
+
+### 调用方令牌（按模型 / 客户端区分权限）
+
+除了页面上的**主访问令牌**，还可以在 App 「设置」页 →「调用方令牌（按模型区分是否免确认）」卡片里创建多个**调用方令牌**，每个令牌有名称（如「模型A」「模型B」）和「信任」开关。把某个令牌填进对应客户端的 `Authorization: Bearer <令牌>`（或 `X-Mcp-Token` / `?token=`）后，服务端会按令牌识别调用方：
+
+- **受信任**（信任开关打开）的调用方令牌：其请求中的高风险动作跳过逐动作风险确认（`RiskPolicy` 原风险等级仍保留审计），动作结果与审计日志标 `trusted_caller:true`、`caller:<名称>`；
+- **未受信任**的调用方令牌与**主访问令牌**：仍需逐动作确认（返回 `NEED_CONFIRMATION`，走 `agent_confirm_action` 流程）；
+- 与「信任应用白名单」相互独立、任一命中即免逐动作确认：目标应用在应用白名单（`whitelisted:true`）**或**调用方令牌受信任（`trusted_caller:true`）都会跳过逐动作确认；
+- 调用方令牌只能在本机 App「设置」页创建 / 切换信任 / 删除（不提供 MCP 工具，模型无法自我提权），修改后即时生效、无需重启服务；删除后使用该令牌的客户端立即返回 `401`。令牌明文只保存在本机 `SharedPreferences`，审计只记录名称/ID/信任状态；
+- **不受调用方信任影响的保护**：计划内显式 `request_confirmation` 确认门、`STALE_PLAN` 状态版本绑定、`DEVICE_BUSY` 同屏互斥、`DUPLICATE_PLAN` 防重放、技能重放安全校验与轨迹脱敏；
+- 未受信任的调用方令牌只能 `agent_policy_whitelist(action="list")` 查看信任应用白名单，`add` / `remove` / `clear` 仅允许主访问令牌或受信任调用方令牌执行（避免低权限调用方改白名单给自己提权）。
 
 ## 3. 可用工具
 
@@ -66,18 +77,18 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_task_status` | 可选 `task_id`（传则返回该任务详情） | 查询 Agent 任务状态：运行中任务列表（task_id、display_id、goal、状态 `RUNNING/WAITING_CONFIRMATION`、当前步/动作）、display 占用、等待中的确认、未消费授权。 |
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 | `agent_metrics` | `action`（`snapshot` 默认 / `reset`） | 端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、`DEVICE_BUSY`/`STALE_PLAN`/确认授予拒绝次数、重规划次数、技能重放次数，用于改造前后对比。 |
-| `agent_policy_whitelist` | `action`（`list` 默认 / `add` / `remove` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串） | **【风险白名单】** 管理设备端信任应用白名单（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。白名单应用处于前台时跳过逐动作风险确认（原风险等级保留审计，结果与审计标 `whitelisted=true`）；`request_confirmation`、`STALE_PLAN`、`DEVICE_BUSY`、防重放与技能重放安全校验不受影响。 |
+| `agent_policy_whitelist` | `action`（`list` 默认 / `add` / `remove` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串） | **【风险白名单】** 管理设备端信任应用白名单（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。`add`/`remove`/`clear` 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 `list`。白名单应用处于前台时跳过逐动作风险确认（原风险等级保留审计，结果与审计标 `whitelisted=true`）；`request_confirmation`、`STALE_PLAN`、`DEVICE_BUSY`、防重放与技能重放安全校验不受影响。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
-**按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 以及 Agent 工具（`agent_execute_plan` / `agent_skill_run` / `agent_get_state` / `agent_verify_condition`）均支持可选 `display`：省略 = App「MCP」页「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中时解析为虚拟屏 displayId，虚拟屏未开启或关闭后自动回落主屏）；`main` / `0` = 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
+**按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 以及 Agent 工具（`agent_execute_plan` / `agent_skill_run` / `agent_get_state` / `agent_verify_condition`）均支持可选 `display`：省略 = App「设置」页「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中时解析为虚拟屏 displayId，虚拟屏未开启或关闭后自动回落主屏）；`main` / `0` = 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
 
 ### 虚拟屏（离屏运行）
 
 需要自动化在后台跑、同时用户继续用主屏做别的事时使用：
 
 1. `virtual_display(action="create")`：创建离屏虚拟屏（默认与主屏同分辨率/DPI，可传 `width` / `height` / `dpi`），返回 displayId。也可在 App「操控」页「虚拟屏（离屏运行）」卡片一键开关。
-   也可以在 App「MCP」页打开「默认目标屏：虚拟屏（AI / MCP）」：此后所有未显式传 `display` 的 AI/MCP 调用（含 Agent 路径）默认解析到虚拟屏；虚拟屏未开启或 `destroy` 后自动回落主屏，开关可随时关闭。
+   也可以在 App「设置」页打开「默认目标屏：虚拟屏（AI / MCP）」：此后所有未显式传 `display` 的 AI/MCP 调用（含 Agent 路径）默认解析到虚拟屏；虚拟屏未开启或 `destroy` 后自动回落主屏，开关可随时关闭。
 2. `open_app(package="...", display="virtual")` 把应用拉起在虚拟屏；`screenshot(display="virtual")`、`ocr_find(display="virtual", click=true)`、`tap/swipe/long_press/key/text_input/actions(display="virtual")` 全部只作用于虚拟屏，主屏的焦点、触摸、截图不受影响。
    **主屏输入法自动屏蔽**：向虚拟屏注入点击/按键/文本（MCP 工具与 Agent 计划、App 操控页虚拟屏点按均包含）前，应用会自动临时禁用本机已启用的输入法，避免虚拟屏里的输入框把键盘弹到主屏；最后一次虚拟屏输入约 6 秒后自动恢复原输入法和默认输入法（`text_input` 中文走剪贴板粘贴，不依赖输入法）。若进程异常退出遗留禁用状态，下次打开 App 时自动恢复。
    **Agent Runtime 在虚拟屏运行**：`agent_execute_plan(display="virtual")`、`agent_skill_run(display="virtual")`、`agent_get_state(display="virtual")`、`agent_verify_condition(display="virtual")`。虚拟屏无控件树：`agent_get_state` 的前台包名/窗口取自 `dumpsys` 对应 display，可见文本来自虚拟屏截图 OCR（JSON 中 `a11y_connected=false`、`text_source="ocr"`）；计划内 `launch_app`（`am start --display N -n 入口组件`）、`tap` / `swipe` / `scroll` / `press_back` / `input_text`（`input -d N`）、`capture_screen`（宿主 ImageReader 帧）、`wait_until` / `postcondition` / `completion`（`foreground_package`、`visible_text`、`visible_text_contains`、`text_gone`、`all` / `any` 等）均可用；`click_node` / `long_click_node` / `find_node` 及 `resource_id` / `focused_edit` 条件在虚拟屏不可用，会返回明确提示（改用 `agent_get_state` 的 OCR 文本 / `ocr_find` 取坐标后 `tap` / `swipe`）。
@@ -173,7 +184,7 @@ docker run -d --name autoshizuku-relay --restart unless-stopped \
   -p 8765:8765 -e RELAY_TOKEN='你的中继密钥' autoshizuku-relay
 ```
 
-**手机端**：MCP 页 → 「云端中继」卡片 → 填服务器地址（如 `http://1.2.3.4:8765`）和中继密钥 → 「保存并连接中继」。启动 MCP 服务后自动连接，卡片会显示连接状态。
+**手机端**：「设置」页 → 「云端中继」卡片 → 填服务器地址（如 `http://1.2.3.4:8765`）和中继密钥 → 「保存并连接中继」。启动 MCP 服务后自动连接，卡片会显示连接状态。
 
 **息屏保活（保持中继一直在线）**：手机熄屏进入休眠后，系统会暂停应用网络与心跳，服务器约 30 秒收不到心跳就会断开连接，表现为「中继莫名其妙断了」。中继开启期间应用会持有 `PARTIAL_WAKE_LOCK` 保持心跳，但还需要在系统里**放开省电限制**：卡片中的「息屏保活」提示行会显示状态，未开启时点「去设置」——
 
@@ -334,6 +345,7 @@ curl -s "$URL" \
 - **信任应用白名单（按应用包名，v1.20）**：`agent_policy_whitelist(action="add", packages=["com.android.settings"])` 把指定应用加入设备端白名单（`list` 查看、`remove` 移除、`clear` 清空）。白名单应用处于前台时，`RiskPolicy` 跳过逐动作风险确认（`requiresConfirmation=false`），发送/删除/支付/输入密码等高风险动作直接执行；原 `policy_risk`、`side_effect`、`reasons` 仍保留用于审计，动作结果与审计日志标 `whitelisted:true`。预检会按计划内 `launch_app` 推演前台应用，因此「从桌面 launch 白名单应用 → 操作」可直接放行；实际执行时每步仍按真实前台重新判定，未命中白名单的应用仍走逐动作确认（fail-closed）。
   - 白名单只能在本机通过该工具配置（持久化在 App 私有 SharedPreferences），计划 JSON 与模型输出不能自行声明白名单，避免远程模型自我提权；改动写审计 `policy_whitelist_change`。
   - 白名单**不影响**：计划内显式 `request_confirmation` 确认门（仍弹通知 + 悬浮确认卡片等待用户）、`STALE_PLAN` 状态版本绑定、`DEVICE_BUSY` display 互斥、`DUPLICATE_PLAN` 防重放、技能重放安全校验（参数/前置条件/所属应用/熔断/次数）与轨迹脱敏。
+- **调用方令牌（按模型 / 客户端区分权限，v1.20）**：App「设置」页可为不同模型创建独立调用方令牌（如「模型A」信任、「模型B」不信任）。受信任令牌的请求跳过逐动作风险确认（结果/审计标 `trusted_caller:true`、`caller:<名称>`）；主令牌与未信任令牌仍需逐动作确认。应用白名单与调用方信任是「或」关系（任一命中免确认），都只跳过 `RiskPolicy` 逐动作确认，不影响 `request_confirmation` 确认门、`STALE_PLAN`、`DEVICE_BUSY`、`DUPLICATE_PLAN`、技能重放安全校验与轨迹脱敏。未受信任调用方令牌不能修改应用白名单（仅 `list`），调用方令牌配置只能在本机 App 设置页完成。详见第 2 节「调用方令牌」。
 - 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），敏感参数键自动打码、长文本脱敏并记录动作摘要，`input_text` 内容默认脱敏。
 
 ### 8.5 失败、生命周期与重规划
@@ -350,7 +362,7 @@ curl -s "$URL" \
 2. 依状态生成 5～8 步短计划 → `agent_execute_plan`；
 3. 计划结束时通过 `completion` 自动验证；失败读取 `current_state` 重新规划；
 4. 需要时用 `agent_verify_condition` 单独复核；用 `agent_get_trace` 查看耗时瓶颈；长计划执行中可用 `agent_task_status` 看进度、`agent_cancel_task` 中途取消；
-5. 高风险动作先向用户说明并获得确认：`NEED_CONFIRMATION` 时逐条展示 `pending_confirmations`，取得同意后逐动作 `agent_confirm_action` 再原样重发；已在本机加入 `agent_policy_whitelist` 的应用可按用户授权直接执行（结果带 `whitelisted:true`）。
+5. 高风险动作先向用户说明并获得确认：`NEED_CONFIRMATION` 时逐条展示 `pending_confirmations`，取得同意后逐动作 `agent_confirm_action` 再原样重发；已在本机加入 `agent_policy_whitelist` 的应用可按用户授权直接执行（结果带 `whitelisted:true`）；使用受信任调用方令牌的请求也会直接执行（结果带 `trusted_caller:true`）。
 
 ### 8.7 轨迹库（技能层）：秒级重放与云端/设备端分工
 

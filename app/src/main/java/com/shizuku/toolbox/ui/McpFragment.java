@@ -5,7 +5,11 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,6 +22,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -27,16 +33,32 @@ import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.agent.AgentPolicy;
+import com.shizuku.toolbox.agent.AuditLog;
+import com.shizuku.toolbox.mcp.CallerTokens;
 import com.shizuku.toolbox.mcp.McpConfig;
 import com.shizuku.toolbox.service.McpServerService;
 import com.shizuku.toolbox.service.UiTreeService;
 import com.shizuku.toolbox.util.Ui;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.text.Collator;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
 /**
- * 「MCP」页面：启动 / 停止内置 MCP 服务器，查看连接地址、令牌与客户端配置。
+ * 「设置」页面：启动 / 停止内置 MCP 服务器，查看连接地址、令牌与客户端配置，
+ * 管理服务设置、云端中继、信任应用白名单与调用方令牌。
  */
 public class McpFragment extends Fragment {
 
@@ -68,6 +90,13 @@ public class McpFragment extends Fragment {
     private MaterialButton btnSave;
     private MaterialButton btnCopyConfig;
     private MaterialSwitch switchDefaultVirtual;
+    private LinearLayout llWhitelist;
+    private TextView tvWhitelistEmpty;
+    private MaterialButton btnWhitelistAdd;
+    private MaterialButton btnWhitelistClear;
+    private LinearLayout llCallerTokens;
+    private TextView tvCallerTokensEmpty;
+    private MaterialButton btnCallerTokenAdd;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ShizukuState.Listener shizukuListener = this::updateUi;
@@ -118,6 +147,16 @@ public class McpFragment extends Fragment {
         etRelayDeviceId = view.findViewById(R.id.et_relay_device_id);
         btnRelaySave = view.findViewById(R.id.btn_relay_save);
         switchDefaultVirtual = view.findViewById(R.id.switch_default_virtual);
+        llWhitelist = view.findViewById(R.id.ll_whitelist_apps);
+        tvWhitelistEmpty = view.findViewById(R.id.tv_whitelist_empty);
+        btnWhitelistAdd = view.findViewById(R.id.btn_whitelist_add);
+        btnWhitelistClear = view.findViewById(R.id.btn_whitelist_clear);
+        btnWhitelistAdd.setOnClickListener(v -> showWhitelistAppPicker());
+        btnWhitelistClear.setOnClickListener(v -> confirmClearWhitelist());
+        llCallerTokens = view.findViewById(R.id.ll_caller_tokens);
+        tvCallerTokensEmpty = view.findViewById(R.id.tv_caller_tokens_empty);
+        btnCallerTokenAdd = view.findViewById(R.id.btn_caller_token_add);
+        btnCallerTokenAdd.setOnClickListener(v -> showCreateCallerTokenDialog());
 
         btnA11y.setOnClickListener(v -> openAccessibilitySettings());
         btnRelaySave.setOnClickListener(v -> onRelaySaveClick());
@@ -148,6 +187,8 @@ public class McpFragment extends Fragment {
         });
 
         ShizukuState.addListener(shizukuListener);
+        refreshWhitelist();
+        refreshCallerTokens();
         updateUi();
     }
 
@@ -163,6 +204,8 @@ public class McpFragment extends Fragment {
             McpServerService.start(ctx, true);
         }
         switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(ctx));
+        refreshWhitelist();
+        refreshCallerTokens();
         updateUi();
         // 从无障碍设置返回时，连接需要一点时间，延迟刷新一次状态
         mainHandler.postDelayed(this::updateUi, 1200);
@@ -505,6 +548,415 @@ public class McpFragment extends Fragment {
             Ui.setDot(dotA11y, ContextCompat.getColor(ctx, R.color.error));
             btnA11y.setText("去开启");
             btnA11y.setEnabled(true);
+        }
+    }
+
+    // ------------------------------------------------------------ 信任应用白名单
+
+    /** 刷新白名单列表：逐条显示应用名 + 包名 + 移除按钮 */
+    private void refreshWhitelist() {
+        if (getView() == null || !isAdded() || llWhitelist == null) {
+            return;
+        }
+        Context ctx = requireContext();
+        llWhitelist.removeAllViews();
+        List<String> list = AgentPolicy.list(ctx);
+        tvWhitelistEmpty.setVisibility(list.isEmpty() ? View.VISIBLE : View.GONE);
+        PackageManager pm = ctx.getPackageManager();
+        LayoutInflater inf = LayoutInflater.from(ctx);
+        for (String pkg : list) {
+            View row = inf.inflate(R.layout.item_whitelist_app, llWhitelist, false);
+            TextView tvLabel = row.findViewById(R.id.tv_wl_label);
+            TextView tvPkg = row.findViewById(R.id.tv_wl_pkg);
+            MaterialButton btnRemove = row.findViewById(R.id.btn_wl_remove);
+            String label = "";
+            try {
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                CharSequence cs = ai.loadLabel(pm);
+                label = cs == null ? "" : cs.toString();
+            } catch (Throwable ignored) {
+            }
+            tvLabel.setText(label.isEmpty() ? "未安装 / 未知应用" : label);
+            tvPkg.setText(pkg);
+            btnRemove.setOnClickListener(v -> removeWhitelistPackage(pkg));
+            llWhitelist.addView(row);
+        }
+    }
+
+    /** 选择要加入白名单的应用（已安装可启动应用，多选） */
+    private void showWhitelistAppPicker() {
+        if (!isAdded()) {
+            return;
+        }
+        final List<WlAppEntry> apps = loadWhitelistApps();
+        if (apps.isEmpty()) {
+            toast("没有找到可启动的应用，可改用手动输入包名");
+            showManualPackageDialog();
+            return;
+        }
+        final boolean[] checked = new boolean[apps.size()];
+        final Context ctx = requireContext();
+        final LayoutInflater inf = LayoutInflater.from(ctx);
+        android.widget.BaseAdapter adapter = new android.widget.BaseAdapter() {
+            @Override
+            public int getCount() {
+                return apps.size();
+            }
+
+            @Override
+            public Object getItem(int position) {
+                return apps.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                View row = convertView != null ? convertView
+                        : inf.inflate(R.layout.item_whitelist_pick, parent, false);
+                WlAppEntry e = apps.get(position);
+                TextView tvLabel = row.findViewById(R.id.tv_wl_pick_label);
+                TextView tvPkg = row.findViewById(R.id.tv_wl_pick_pkg);
+                android.widget.CheckBox cb = row.findViewById(R.id.cb_wl_pick);
+                tvLabel.setText(e.label);
+                tvPkg.setText(e.pkg);
+                cb.setChecked(checked[position]);
+                row.setOnClickListener(v -> {
+                    checked[position] = !checked[position];
+                    notifyDataSetChanged();
+                });
+                return row;
+            }
+        };
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("选择信任应用（可多选）")
+                .setAdapter(adapter, null)
+                .setPositiveButton("添加所选", (d, w) -> {
+                    List<String> sel = new ArrayList<>();
+                    for (int i = 0; i < apps.size(); i++) {
+                        if (checked[i]) {
+                            sel.add(apps.get(i).pkg);
+                        }
+                    }
+                    if (sel.isEmpty()) {
+                        toast("未选择应用");
+                        return;
+                    }
+                    addWhitelistPackages(sel);
+                })
+                .setNeutralButton("手动输入包名", (d, w) -> showManualPackageDialog())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 手动输入包名（系统应用或没有启动图标的应用） */
+    private void showManualPackageDialog() {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        final EditText et = new EditText(ctx);
+        et.setHint("应用包名，如 com.android.settings");
+        et.setSingleLine(true);
+        et.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
+        et.setHintTextColor(ContextCompat.getColor(ctx, R.color.onSurfaceVariant));
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        FrameLayout box = new FrameLayout(ctx);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(et);
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("手动输入包名")
+                .setView(box)
+                .setPositiveButton("添加", (d, w) -> {
+                    String pkg = et.getText().toString().trim();
+                    if (pkg.isEmpty()) {
+                        toast("请输入应用包名");
+                        return;
+                    }
+                    addWhitelistPackages(Collections.singletonList(pkg));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void addWhitelistPackages(List<String> pkgs) {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        List<String> invalid = new ArrayList<>();
+        for (String p : pkgs) {
+            if (!AgentPolicy.isValidPackage(p)) {
+                invalid.add(p);
+            }
+        }
+        List<String> added = AgentPolicy.add(ctx, pkgs);
+        if (!added.isEmpty()) {
+            writeWhitelistAudit(ctx, "add", added, invalid);
+            toast("已加入信任白名单：" + added.size() + " 个应用");
+        } else if (!invalid.isEmpty()) {
+            toast("包名格式不正确：" + invalid);
+        } else {
+            toast("所选应用已在白名单中");
+        }
+        refreshWhitelist();
+    }
+
+    private void removeWhitelistPackage(String pkg) {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        List<String> removed = AgentPolicy.remove(ctx, Collections.singletonList(pkg));
+        if (!removed.isEmpty()) {
+            writeWhitelistAudit(ctx, "remove", removed, Collections.emptyList());
+            toast("已移出信任白名单：" + pkg);
+        }
+        refreshWhitelist();
+    }
+
+    private void confirmClearWhitelist() {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        List<String> current = AgentPolicy.list(ctx);
+        if (current.isEmpty()) {
+            toast("白名单为空");
+            return;
+        }
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("清空信任白名单")
+                .setMessage("将移除全部 " + current.size() + " 个信任应用，之后所有应用的高风险动作都需要逐动作确认。")
+                .setPositiveButton("清空", (d, w) -> {
+                    List<String> removed = AgentPolicy.list(requireContext());
+                    AgentPolicy.clear(requireContext());
+                    writeWhitelistAudit(requireContext(), "clear", removed, Collections.emptyList());
+                    toast("已清空信任白名单");
+                    refreshWhitelist();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static void writeWhitelistAudit(Context ctx, String action, List<String> changed,
+                                            List<String> invalid) {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("action", action)
+                    .put("source", "app_ui")
+                    .put("trusted_packages", new JSONArray(AgentPolicy.list(ctx)));
+            if ("add".equals(action)) {
+                o.put("added", new JSONArray(changed));
+                o.put("invalid", new JSONArray(invalid));
+            } else {
+                o.put("removed", new JSONArray(changed));
+            }
+            AuditLog.write("policy_whitelist_change", o);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class WlAppEntry {
+        String label;
+        String pkg;
+    }
+
+    /** 已安装的可启动应用（按包名去重、按名称排序） */
+    private List<WlAppEntry> loadWhitelistApps() {
+        List<WlAppEntry> result = new ArrayList<>();
+        try {
+            Context ctx = requireContext();
+            PackageManager pm = ctx.getPackageManager();
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> ris = pm.queryIntentActivities(launcher, 0);
+            Set<String> seen = new HashSet<>();
+            for (ResolveInfo ri : ris) {
+                if (ri.activityInfo == null) {
+                    continue;
+                }
+                String pkg = ri.activityInfo.packageName;
+                if (!seen.add(pkg)) {
+                    continue;
+                }
+                ActivityInfo ai = ri.activityInfo;
+                try {
+                    ResolveInfo pref = pm.resolveActivity(new Intent(launcher).setPackage(pkg), 0);
+                    if (pref != null && pref.activityInfo != null
+                            && pkg.equals(pref.activityInfo.packageName)) {
+                        ai = pref.activityInfo;
+                    }
+                } catch (Throwable ignored) {
+                }
+                WlAppEntry e = new WlAppEntry();
+                e.label = ai.loadLabel(pm).toString();
+                e.pkg = pkg;
+                result.add(e);
+            }
+            final Collator collator = Collator.getInstance(Locale.CHINA);
+            Collections.sort(result, (a, b) -> collator.compare(a.label, b.label));
+        } catch (Throwable ignored) {
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------ 调用方令牌（按模型区分权限）
+
+    /** 刷新调用方令牌列表：名称 + 信任开关 + 令牌 + 复制/删除 */
+    private void refreshCallerTokens() {
+        if (getView() == null || !isAdded() || llCallerTokens == null) {
+            return;
+        }
+        Context ctx = requireContext();
+        llCallerTokens.removeAllViews();
+        List<CallerTokens.Entry> list = CallerTokens.list(ctx);
+        tvCallerTokensEmpty.setVisibility(list.isEmpty() ? View.VISIBLE : View.GONE);
+        LayoutInflater inf = LayoutInflater.from(ctx);
+        for (CallerTokens.Entry e : list) {
+            View row = inf.inflate(R.layout.item_caller_token, llCallerTokens, false);
+            TextView tvName = row.findViewById(R.id.tv_ct_name);
+            TextView tvState = row.findViewById(R.id.tv_ct_state);
+            TextView tvToken = row.findViewById(R.id.tv_ct_token);
+            MaterialSwitch sw = row.findViewById(R.id.sw_ct_trust);
+            MaterialButton btnCopy = row.findViewById(R.id.btn_ct_copy);
+            MaterialButton btnDelete = row.findViewById(R.id.btn_ct_delete);
+            tvName.setText(e.name);
+            tvToken.setText(e.token);
+            sw.setChecked(e.trusted);
+            applyCallerState(tvState, e.trusted);
+            sw.setOnCheckedChangeListener((buttonView, checked) -> {
+                if (e.trusted == checked) {
+                    return;
+                }
+                if (CallerTokens.setTrusted(ctx, e.id, checked)) {
+                    e.trusted = checked;
+                    applyCallerState(tvState, checked);
+                    writeCallerTokenAudit(ctx, checked ? "trust_on" : "trust_off", e, null);
+                    toast(checked
+                            ? "「" + e.name + "」已设为信任：高风险动作免逐动作确认"
+                            : "「" + e.name + "」已设为不信任：高风险动作恢复逐动作确认");
+                }
+            });
+            btnCopy.setOnClickListener(v -> copyToClipboard("调用方令牌「" + e.name + "」", e.token));
+            btnDelete.setOnClickListener(v -> confirmDeleteCallerToken(e));
+            llCallerTokens.addView(row);
+        }
+    }
+
+    private static void applyCallerState(TextView tv, boolean trusted) {
+        tv.setText(trusted
+                ? "已信任：高风险动作免逐动作确认（原风险等级仍记录审计）"
+                : "未信任：高风险动作需逐动作确认");
+        tv.setTextColor(ContextCompat.getColor(tv.getContext(),
+                trusted ? R.color.success : R.color.onSurfaceVariant));
+    }
+
+    /** 新建调用方令牌：名称 + 「信任（免逐动作确认）」开关 */
+    private void showCreateCallerTokenDialog() {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        final EditText et = new EditText(ctx);
+        et.setHint("调用方名称，如 模型A");
+        et.setSingleLine(true);
+        et.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
+        et.setHintTextColor(ContextCompat.getColor(ctx, R.color.onSurfaceVariant));
+        box.addView(et);
+        final MaterialSwitch sw = new MaterialSwitch(ctx);
+        sw.setText("信任：高风险动作免逐动作确认");
+        sw.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
+        sw.setTextSize(13);
+        sw.setChecked(false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Math.round(8 * getResources().getDisplayMetrics().density);
+        box.addView(sw, lp);
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("新建调用方令牌")
+                .setView(box)
+                .setPositiveButton("创建", (d, w) -> {
+                    CallerTokens.Entry e = CallerTokens.create(ctx,
+                            et.getText().toString().trim(), sw.isChecked());
+                    writeCallerTokenAudit(ctx, "create", e, null);
+                    refreshCallerTokens();
+                    showCallerTokenCreated(e);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 创建成功后展示完整令牌，方便直接复制到对应客户端的 MCP 配置 */
+    private void showCallerTokenCreated(CallerTokens.Entry e) {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        TextView tv = new TextView(ctx);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(13);
+        tv.setTextIsSelectable(true);
+        tv.setTextColor(ContextCompat.getColor(ctx, R.color.onSurface));
+        tv.setText("名称：" + e.name + "\n"
+                + (e.trusted ? "权限：已信任（高风险动作免逐动作确认）\n" : "权限：未信任（高风险动作需逐动作确认）\n")
+                + "\n令牌：\n" + e.token
+                + "\n\n把该令牌填到「" + e.name + "」对应客户端的 MCP 配置里：\n"
+                + "Authorization: Bearer " + e.token);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        FrameLayout box = new FrameLayout(ctx);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(tv);
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("已创建调用方令牌")
+                .setView(box)
+                .setPositiveButton("复制令牌", (d, w) -> copyToClipboard("调用方令牌「" + e.name + "」", e.token))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void confirmDeleteCallerToken(CallerTokens.Entry e) {
+        if (!isAdded()) {
+            return;
+        }
+        Context ctx = requireContext();
+        new MaterialAlertDialogBuilder(ctx)
+                .setTitle("删除调用方令牌")
+                .setMessage("删除「" + e.name + "」后，使用该令牌的客户端会立即被拒绝（401），且无法恢复。")
+                .setPositiveButton("删除", (d, w) -> {
+                    if (CallerTokens.delete(requireContext(), e.id)) {
+                        writeCallerTokenAudit(requireContext(), "delete", e, null);
+                        toast("已删除调用方令牌「" + e.name + "」");
+                    }
+                    refreshCallerTokens();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 审计只记录名称/ID/信任状态，不记录令牌明文 */
+    private static void writeCallerTokenAudit(Context ctx, String action, CallerTokens.Entry e,
+                                              String detail) {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("action", action)
+                    .put("source", "app_ui");
+            if (e != null) {
+                o.put("id", e.id);
+                o.put("name", e.name);
+                o.put("trusted", e.trusted);
+            }
+            if (detail != null) {
+                o.put("detail", detail);
+            }
+            AuditLog.write("caller_token_change", o);
+        } catch (Throwable ignored) {
         }
     }
 

@@ -21,6 +21,7 @@ import com.shizuku.toolbox.agent.AgentModels;
 import com.shizuku.toolbox.agent.AgentPolicy;
 import com.shizuku.toolbox.agent.AgentRuntime;
 import com.shizuku.toolbox.agent.AuditLog;
+import com.shizuku.toolbox.agent.CallerContext;
 import com.shizuku.toolbox.agent.RiskPolicy;
 import com.shizuku.toolbox.agent.RuntimeMetrics;
 import com.shizuku.toolbox.agent.AgentConfirmation;
@@ -108,8 +109,11 @@ public final class McpCore {
                     + "再原样重发同一计划（相同 task_id 与 plan_id）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
                     + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
                     + "设备本机可用 agent_policy_whitelist 为指定应用包名配置信任白名单（仅本机持久化配置，计划与模型不能自声明）："
-                    + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true；"
+                    + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true（add/remove/clear 仅主令牌或受信任调用方令牌可执行，未受信任调用方只能 list）；"
                     + "request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能安全校验不受白名单影响。"
+                    + "另外 MCP 连接按访问令牌区分调用方：App「设置」页可创建多个「调用方令牌」（如模型A、模型B）并分别设置信任开关；"
+                    + "使用受信任令牌的请求跳过逐动作风险确认（动作结果/审计标记 trusted_caller=true、caller=名称），"
+                    + "主令牌与未受信任令牌仍需逐动作确认；调用方令牌只能在本机 App「设置」页配置，模型无法创建或自我提权。"
                     + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
                     + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
@@ -123,7 +127,7 @@ public final class McpCore {
                     + "打开应用直接用 open_app 或计划内 launch_app，不要回桌面找图标。"
                     + "screenshot 建议设置 maxWidth=640 左右、quality=50~60；所有坐标均为屏幕像素，使用 maxWidth 缩放截图时点按坐标仍须使用原始屏幕尺寸。"
             + "【虚拟屏】需要后台离屏跑任务、不占用用户手机主屏时：先 virtual_display(action=create) 创建虚拟屏，然后 open_app/screenshot/ocr_find/tap/swipe/long_press/key/text_input/actions 以及 Agent 路径（agent_get_state/agent_execute_plan/agent_skill_run/agent_verify_condition）传 display=\"virtual\"（或数字 displayId）即只作用于虚拟屏，用户可继续用主屏；虚拟屏内没有无障碍控件树：定位文字用 ocr_find 或 agent_get_state 返回的 OCR 可见文本，操作改用 tap/swipe；Agent 计划在虚拟屏可用 launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until（visible_text/foreground_package 条件可用，文本来自 OCR），click_node/find_node/resource_id/focused_edit 不可用；用完 virtual_display(action=destroy) 释放。"
-            + "App「MCP」页可设「默认目标屏=虚拟屏」：未传 display 的 AI/MCP 调用（含 Agent 路径）默认全部作用于虚拟屏；虚拟屏未开启或关闭后自动回落主屏。";
+            + "App「设置」页可设「默认目标屏=虚拟屏」：未传 display 的 AI/MCP 调用（含 Agent 路径）默认全部作用于虚拟屏；虚拟屏未开启或关闭后自动回落主屏。";
 
     private static final String TOOLS_JSON = "["
             + "{"
@@ -513,7 +517,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_policy_whitelist\","
-            + "  \"description\": \"【风险白名单】管理设备端信任应用白名单（按应用包名，SharedPreferences 持久化，仅本机配置，计划/模型不能自行声明）：action=list 查看当前白名单（默认）；add 加入包名；remove 移除；clear 清空。白名单应用处于前台时，设备端 RiskPolicy 跳过逐动作风险确认（发送/删除/支付/输入密码等高风险动作直接执行），原风险等级仍保留用于审计并在动作结果与审计中标记 whitelisted=true；但 request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能重放安全校验不受影响。\","
+            + "  \"description\": \"【风险白名单】管理设备端信任应用白名单（按应用包名，SharedPreferences 持久化，仅本机配置，计划/模型不能自行声明）：action=list 查看当前白名单（默认）；add 加入包名；remove 移除；clear 清空。add/remove/clear 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 list。白名单应用处于前台时，设备端 RiskPolicy 跳过逐动作风险确认（发送/删除/支付/输入密码等高风险动作直接执行），原风险等级仍保留用于审计并在动作结果与审计中标记 whitelisted=true；但 request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能重放安全校验不受影响。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1719,6 +1723,13 @@ public final class McpCore {
         sb.append("\n信任应用白名单（agent_policy_whitelist 管理）：")
                 .append(trustedPkgs.isEmpty() ? "（空，全部应用均按 RiskPolicy 逐动作确认）" : trustedPkgs.toString())
                 .append("；白名单应用在前台时跳过逐动作风险确认（原风险等级保留审计，仍保留 request_confirmation / STALE_PLAN / DEVICE_BUSY / 防重放）。");
+        CallerContext.Caller curCaller = CallerContext.get();
+        if (curCaller != null) {
+            sb.append("\n当前调用方：").append(curCaller.name)
+                    .append("（type=").append(curCaller.kind)
+                    .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认" : "，未信任：高风险动作仍需逐动作确认")
+                    .append("）。");
+        }
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
@@ -1897,6 +1908,17 @@ public final class McpCore {
         StringBuilder sb = new StringBuilder();
         List<String> added = new ArrayList<>();
         List<String> removed = new ArrayList<>();
+        // 防止未受信任调用方通过修改白名单给自己提权：仅主令牌 / 受信任调用方 / 未启用鉴权模式可改
+        if (!action.isEmpty() && !"list".equals(action)) {
+            CallerContext.Caller c = CallerContext.get();
+            boolean allowed = c != null && ("main".equals(c.kind) || "anonymous".equals(c.kind) || c.trusted);
+            if (!allowed) {
+                String who = c == null ? "未知调用方" : c.name;
+                throw new IllegalArgumentException("权限不足：调用方「" + who
+                        + "」的令牌未受信任，只能 list 查看信任应用白名单；add / remove / clear 仅允许主访问令牌或受信任调用方令牌执行"
+                        + "（如需调整请在手机 App「设置」页的调用方令牌中开启信任，或使用主访问令牌）。");
+            }
+        }
         if (action.isEmpty() || "list".equals(action)) {
             // 仅查询
         } else if ("add".equals(action)) {
@@ -2107,7 +2129,7 @@ public final class McpCore {
         android.view.accessibility.AccessibilityNodeInfo root = UiTreeService.rootOrNull(2500);
         if (root == null) {
             throw new ToolFailure("无障碍服务未连接。请在系统设置 → 无障碍 → 已下载的应用 中开启"
-                    + "「AutoShizuku · 界面读取」，或在 MCP 页查看引导。");
+                    + "「AutoShizuku · 界面读取」，或在 App「设置」页查看引导。");
         }
         StringBuilder sb = new StringBuilder();
         int[] count = {0};
