@@ -574,7 +574,11 @@ async function renderFlows(view) {
   await loadFlowList();
   renderToolbar();
   bindCanvas();
-  if (FL.list.length) openFlowById(FL.list[0].id);
+  // 从脚本市场下载后：自动打开刚生成到自己流程里的那个流程
+  const openId = window.__openFlowId;
+  window.__openFlowId = 0;
+  if (openId && FL.list.some(f => f.id === openId)) await openFlowById(openId);
+  else if (FL.list.length) openFlowById(FL.list[0].id);
   else renderEditorEmpty();
 }
 
@@ -630,6 +634,7 @@ function renderToolbar() {
     <span class="pts-sep"></span>
     <button class="btn tiny" id="fl-save-tool">存为工具</button>
     <button class="btn tiny" id="fl-tools">工具库</button>
+    <button class="btn tiny" id="fl-pub" title="把当前画布流程开源到脚本市场，供其他用户下载到自己的流程">开源到市场</button>
     <span class="pts-sep"></span>
     <button class="btn tiny ai" id="fl-ai-open" title="AI 编排助手：用对话描述步骤，自动添加节点并连线">AI 编排</button>
     <span class="pts-sep"></span>
@@ -649,6 +654,11 @@ function renderToolbar() {
   $("#fl-fit").onclick = fitView;
   $("#fl-save-tool").onclick = saveSelectionAsTool;
   $("#fl-tools").onclick = openToolLibrary;
+  $("#fl-pub").onclick = () => {
+    if (typeof openMarketPublishDialog !== "function") { toast("脚本市场未加载", true); return; }
+    if (!FL.nodes.some(n => n.nodeType === "start")) { toast("流程缺少「开始」节点", true); return; }
+    openMarketPublishDialog({ kind: "flow", defaultTitle: FL.name || "未命名流程", payload: flowV2() });
+  };
   $("#fl-run").onclick = () => runFlowById(FL.curId);
   $("#fl-ai-open").onclick = openAiChat;
   if (FL.runDevRow) $("#fl-run-dev").value = FL.runDevRow;
@@ -1447,6 +1457,7 @@ async function openToolLibrary() {
           <span class="tpl-meta">${r.stepsCount} 步</span></div>
         <div class="tpl-actions">
           <button class="btn tiny orange" data-recins="${esc(r.name)}">插入画布</button>
+          <button class="btn tiny" data-recmarket="${esc(r.name)}">开源</button>
           <button class="btn tiny danger" data-recdel2="${esc(r.name)}">删除</button>
         </div>
       </div>`).join("") : `<div class="empty-tip">这台设备还没有网页录制：去「工作台 → 实时监控」点「● 开始录制」，操作画面后保存</div>`}
@@ -1497,6 +1508,16 @@ async function openToolLibrary() {
       const doc = await getRecordDoc(devObj.deviceId, name);
       insertRecording(doc, name);
       closeFlModal();
+    } catch (e) { toast(e.message, true); }
+  });
+  $$("#rec-list [data-recmarket]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.recmarket;
+    if (typeof openMarketPublishDialog !== "function") { toast("脚本市场未加载", true); return; }
+    if (!devObj) { toast("未识别设备", true); return; }
+    try {
+      const doc = await getRecordDoc(devObj.deviceId, name);
+      openMarketPublishDialog({ kind: "record", defaultTitle: name,
+        payload: { screen: doc.screen, steps: doc.steps } });
     } catch (e) { toast(e.message, true); }
   });
   $$("#rec-list [data-recdel2]").forEach(b => b.onclick = async () => {

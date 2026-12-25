@@ -110,7 +110,7 @@ function renderLogin() {
 
 // ---------------------------------------------------------------- 框架
 
-const PAGE_NAMES = { workbench: "用户工作台", devices: "设备管理", tasks: "工作台 · 定时任务", flows: "工作台 · 流程编排", points: "工作台 · 取点工具", history: "执行记录", settings: "平台设置" };
+const PAGE_NAMES = { workbench: "用户工作台", devices: "设备管理", market: "脚本市场", tasks: "工作台 · 定时任务", flows: "工作台 · 流程编排", points: "工作台 · 取点工具", history: "执行记录", settings: "平台设置" };
 // 工作台的页签路由（不再单独占侧边栏；导航高亮统一落在「工作台」上）
 const WB_TAB_ROUTES = ["flows", "points", "tasks"];
 
@@ -127,7 +127,7 @@ function route() {
   if (!ME) return;
   const view = $("#view");
   stopMonitor();
-  if (name === "login" || !["workbench", "devices", "tasks", "flows", "points", "history", "settings"].includes(name)) {
+  if (name === "login" || !["workbench", "devices", "market", "tasks", "flows", "points", "history", "settings"].includes(name)) {
     location.hash = "#/workbench";
     return;
   }
@@ -141,6 +141,7 @@ function route() {
   else if (name === "tasks") renderTasks(wbShell(view, "tasks"));
   else if (name === "flows") renderFlows(wbShell(view, "flows"));
   else if (name === "points") renderPoints(wbShell(view, "points"));
+  else if (name === "market") renderMarket(view);
   else if (name === "history") renderHistory(view);
   else if (name === "settings") renderSettings(view);
 }
@@ -1112,6 +1113,7 @@ function openRecPanel(devRowId) {
         <span class="tpl-meta">${r.stepsCount} 步</span></div>
       <div class="tpl-actions">
         <button class="btn tiny orange" data-recrun="${esc(r.name)}">运行</button>
+        <button class="btn tiny" data-recmk="${esc(r.name)}">开源</button>
         <button class="btn tiny danger" data-recdel="${esc(r.name)}">删除</button>
       </div></div>`).join("")
     : `<div class="empty-tip">这台设备还没有保存的录制。保存后的录制可以在「流程编排」画布里插入编辑。</div>`;
@@ -1137,6 +1139,15 @@ function openRecPanel(devRowId) {
       try {
         const r = await api("/api/records/run", { method: "POST", body: { deviceId: +rowId, name: b.dataset.recrun } });
         toast(r.success ? `「${b.dataset.recrun}」执行完成` : `执行失败：${(r.log || [""])[0]}`, !r.success);
+      } catch (e) { toast(e.message, true); }
+    });
+    $$("#rec-saved [data-recmk]").forEach(b => b.onclick = async () => {
+      if (typeof openMarketPublishDialog !== "function") { toast("脚本市场未加载", true); return; }
+      try {
+        const doc = await api(`/api/records?device=${encodeURIComponent(devStr)}&name=${encodeURIComponent(b.dataset.recmk)}`);
+        if (!doc || !Array.isArray(doc.steps)) throw new Error("录制不存在");
+        openMarketPublishDialog({ kind: "record", defaultTitle: b.dataset.recmk,
+          payload: { screen: doc.screen, steps: doc.steps } });
       } catch (e) { toast(e.message, true); }
     });
     $$("#rec-saved [data-recdel]").forEach(b => b.onclick = async () => {

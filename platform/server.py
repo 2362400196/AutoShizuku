@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -172,6 +173,18 @@ def init_db():
         detail TEXT,
         ok INTEGER NOT NULL DEFAULT 1,
         ts REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS market_items(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        author TEXT NOT NULL,
+        kind TEXT NOT NULL,               -- flow | record
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '',    -- 逗号分隔
+        payload TEXT NOT NULL,            -- 流程 v2 JSON 或网页录制 { screen, steps }
+        downloads INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL
     );
     """)
     conn.commit()
@@ -2136,6 +2149,357 @@ async def api_record_run(request: web.Request):
     log_op(user["id"], dev["device_id"], f"record:{name}", detail, ok=True)
     return json_ok({"success": True, "log": [detail]})
 
+# ---------------------------------------------------------------- 脚本市场（开源流程画布 / 网页录制）
+
+MARKET_NODE_LABELS = {
+    "start": "开始", "tap": "点击", "long_press": "长按", "swipe": "滑动", "delay": "延时",
+    "input_text": "文字输入", "screenshot": "截图存档", "flow": "子流程", "text": "文字识别",
+    "ai": "AI图片理解", "ai_region": "大模型理解", "ai_number": "数字判断", "find_tap": "找图点击",
+    "wait_image": "等待画面", "var": "变量", "if_var": "条件判断", "stop": "终止", "loop": "循环",
+    "key": "按键", "open_app": "打开应用",
+}
+
+def _mk_num(v):
+    try:
+        return float(v if v is not None else 0)
+    except Exception:
+        return 0.0
+
+def _mk_flow_node_brief(n):
+    """把画布节点压缩成一行可读文案，供市场列表/详情预览。"""
+    if not isinstance(n, dict):
+        return "节点"
+    t = str(n.get("type") or n.get("nodeType") or "")
+    label = MARKET_NODE_LABELS.get(t, t or "节点")
+    name = str(n.get("name") or "").strip()
+    bits = []
+    if t == "delay":
+        bits.append(f"{int(_mk_num(n.get('ms')))}ms")
+    elif t in ("tap", "long_press"):
+        bits.append(f"({round(_mk_num(n.get('x')), 3)}, {round(_mk_num(n.get('y')), 3)})")
+        if t == "long_press":
+            bits.append(f"{int(_mk_num(n.get('duration') or 800))}ms")
+    elif t == "swipe":
+        bits.append(f"({round(_mk_num(n.get('x')), 3)},{round(_mk_num(n.get('y')), 3)})→({round(_mk_num(n.get('endX')), 3)},{round(_mk_num(n.get('endY')), 3)})")
+        bits.append(f"{int(_mk_num(n.get('duration') or 400))}ms")
+    elif t == "key":
+        bits.append(str(n.get("key") or ""))
+    elif t == "input_text":
+        bits.append(str(n.get("text") or "")[:18])
+    elif t == "text":
+        bits.append("关键词:" + str(n.get("keyword") or "")[:16])
+    elif t in ("ai", "ai_region", "ai_number"):
+        bits.append("提示词:" + (str(n.get("prompt") or "")[:18] or "（空）"))
+        if t == "ai_number":
+            bits.append(f"{n.get('op') or '>='} {n.get('target') or ''}".strip())
+    elif t == "open_app":
+        bits.append(str(n.get("app") or "")[:18])
+    elif t == "loop":
+        bits.append(f"{int(_mk_num(n.get('times') or 3))} 次")
+    elif t == "flow":
+        fnames = n.get("flowNames") if isinstance(n.get("flowNames"), list) else []
+        bits.append(("、".join(str(x) for x in fnames) or str(n.get("flowName") or ""))[:18])
+    elif t in ("find_tap", "wait_image"):
+        bits.append("模板:" + (str(n.get("tpl") or "")[:16] or "（未选）"))
+    elif t in ("var", "if_var"):
+        bits.append(str(n.get("name") or ""))
+    if n.get("point"):
+        bits.append("点位:" + str(n.get("point"))[:14])
+    if n.get("area"):
+        bits.append("区域:" + str(n.get("area"))[:14])
+    if name:
+        bits.insert(0, name)
+    body = " · ".join([b for b in bits if b])
+    return f"{label}（{body}）" if body else label
+
+def _mk_record_step_brief(st):
+    if not isinstance(st, dict):
+        return "步骤"
+    t = st.get("type")
+    if t == "wait":
+        return f"等待 {int(_mk_num(st.get('ms')))}ms"
+    if t == "key":
+        return f"按键 {st.get('key') or ''}"
+    if t == "long_press":
+        return f"长按 ({st.get('x')}, {st.get('y')}) · {int(_mk_num(st.get('duration') or 0))}ms"
+    if t == "swipe":
+        return f"滑动 ({st.get('x1')},{st.get('y1')}) → ({st.get('x2')},{st.get('y2')}) · {int(_mk_num(st.get('duration') or 0))}ms"
+    return f"点击 ({st.get('x')}, {st.get('y')})"
+
+def _mk_parse_payload(row):
+    try:
+        payload = json.loads(row["payload"])
+    except Exception:
+        payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+def _mk_item_dict(row, viewer_id):
+    payload = _mk_parse_payload(row)
+    kind = row["kind"]
+    if kind == "flow":
+        nodes = payload.get("nodes") if isinstance(payload.get("nodes"), list) else []
+        preview = [_mk_flow_node_brief(n) for n in nodes]
+        node_count, step_count = len(nodes), 0
+    else:
+        steps = payload.get("steps") if isinstance(payload.get("steps"), list) else []
+        preview = [_mk_record_step_brief(x) for x in steps]
+        node_count, step_count = 0, len(steps)
+    tags = [t for t in re.split(r"[,，\s]+", row["tags"] or "") if t][:8]
+    return {
+        "id": row["id"], "kind": kind, "title": row["title"], "description": row["description"] or "",
+        "tags": tags, "author": row["author"], "downloads": row["downloads"], "createdAt": row["created_at"],
+        "isMine": row["user_id"] == viewer_id,
+        "nodeCount": node_count, "stepCount": step_count,
+        "preview": preview[:60], "previewTotal": len(preview),
+    }
+
+def _mk_sanitize_flow(flow):
+    """清洗前端提交的画布对象：只保留必要字段、去掉 _ 私有字段，限制尺寸。"""
+    nodes = []
+    for n in (flow.get("nodes") or []):
+        if not isinstance(n, dict):
+            continue
+        nn = {k: v for k, v in n.items() if not str(k).startswith("_")}
+        pos = nn.get("position")
+        if isinstance(pos, dict):
+            nn["position"] = {"x": int(_mk_num(pos.get("x"))), "y": int(_mk_num(pos.get("y")))}
+        else:
+            nn["position"] = {"x": 0, "y": 0}
+        nodes.append(nn)
+    edges = []
+    for e in (flow.get("edges") or []):
+        if not isinstance(e, dict):
+            continue
+        if not e.get("source") or not e.get("target"):
+            continue
+        edges.append({"source": str(e.get("source")), "target": str(e.get("target")),
+                      "sourceHandle": str(e.get("sourceHandle") or "out")})
+    try:
+        loops = max(1, min(999, int(flow.get("loops") or 1)))
+    except Exception:
+        loops = 1
+    return {"version": 2, "loops": loops, "nodes": nodes, "edges": edges}
+
+def _mk_record_to_flow(payload):
+    """把网页录制步骤转换成可独立运行的流程画布（屏幕物理坐标 → 归一化比例）。"""
+    steps = payload.get("steps") if isinstance(payload, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return None
+    screen = payload.get("screen")
+    sw = sh = 0.0
+    if isinstance(screen, (list, tuple)) and len(screen) >= 2:
+        sw, sh = _mk_num(screen[0]), _mk_num(screen[1])
+        if sw <= 0 or sh <= 0:
+            sw = sh = 0.0
+    def nx(v):
+        return round(_mk_num(v) / sw, 4) if sw > 0 else round(_mk_num(v), 4)
+    def ny(v):
+        return round(_mk_num(v) / sh, 4) if sh > 0 else round(_mk_num(v), 4)
+    nodes = [{"id": "start", "type": "start", "position": {"x": 0, "y": 0}}]
+    edges = []
+    prev = "start"
+    px, py, idx = 0, 140, 0
+    def push(ntype, params):
+        nonlocal prev, px, py, idx
+        nid = f"rec{idx}"
+        idx += 1
+        nodes.append({"id": nid, "type": ntype, "position": {"x": px, "y": py}, **params})
+        edges.append({"source": prev, "target": nid, "sourceHandle": "out"})
+        prev = nid
+        py += 110
+        if idx % 5 == 0:
+            py, px = 140, px + 260
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        t = st.get("type")
+        if t == "wait":
+            ms = int(_mk_num(st.get("ms")))
+            if ms >= 200:
+                push("delay", {"ms": min(ms, 60000)})
+        elif t == "tap":
+            push("tap", {"x": nx(st.get("x")), "y": ny(st.get("y")), "point": "", "area": "",
+                         "times": 1, "intervalMs": 300, "jitter": 0})
+        elif t == "long_press":
+            dur = min(max(int(_mk_num(st.get("duration") or 800)), 100), 60000)
+            push("long_press", {"x": nx(st.get("x")), "y": ny(st.get("y")), "point": "", "area": "",
+                                "duration": dur, "jitter": 0})
+        elif t == "swipe":
+            dur = min(max(int(_mk_num(st.get("duration") or 400)), 50), 10000)
+            push("swipe", {"x": nx(st.get("x1")), "y": ny(st.get("y1")), "endX": nx(st.get("x2")),
+                           "endY": ny(st.get("y2")), "duration": dur,
+                           "point": "", "area": "", "endPoint": "", "endArea": ""})
+        elif t == "key":
+            push("key", {"key": str(st.get("key") or "back")})
+    if len(nodes) <= 1:
+        return None
+    return {"version": 2, "loops": 1, "nodes": nodes, "edges": edges}
+
+async def api_market_list(request: web.Request):
+    user = require_user(request)
+    q = str(request.query.get("q") or "").strip().lower()
+    kind = str(request.query.get("type") or "all").strip()
+    sort = str(request.query.get("sort") or "latest").strip()
+    mine = str(request.query.get("mine") or "") in ("1", "true")
+    conn = db()
+    rows = conn.execute("SELECT * FROM market_items ORDER BY id DESC LIMIT 500").fetchall()
+    conn.close()
+    items = []
+    for r in rows:
+        if mine and r["user_id"] != user["id"]:
+            continue
+        if kind in ("flow", "record") and r["kind"] != kind:
+            continue
+        d = _mk_item_dict(r, user["id"])
+        if q:
+            hay = " ".join([d["title"], d["description"], d["author"], " ".join(d["tags"])]).lower()
+            if q not in hay:
+                continue
+        items.append(d)
+    if sort == "downloads":
+        items.sort(key=lambda x: (-x["downloads"], -x["createdAt"]))
+    else:
+        items.sort(key=lambda x: -x["createdAt"])
+    return json_ok({"items": items})
+
+async def api_market_item(request: web.Request):
+    user = require_user(request)
+    item_id = int(request.match_info["item_id"])
+    conn = db()
+    row = conn.execute("SELECT * FROM market_items WHERE id=?", (item_id,)).fetchone()
+    conn.close()
+    if row is None:
+        return json_err("脚本不存在", 404)
+    return json_ok({"item": _mk_item_dict(row, user["id"])})
+
+async def api_market_publish(request: web.Request):
+    user = require_user(request)
+    body = await request.json()
+    kind = str(body.get("kind") or "").strip()
+    title = str(body.get("title") or "").strip()
+    desc = str(body.get("description") or "").strip()
+    tags_raw = body.get("tags")
+    payload = body.get("payload")
+    if kind not in ("flow", "record"):
+        return json_err("类型必须是 flow 或 record")
+    if not title:
+        return json_err("标题不能为空")
+    if len(title) > 60:
+        return json_err("标题最多 60 个字")
+    if len(desc) > 500:
+        return json_err("简介最多 500 个字")
+    if not isinstance(payload, dict):
+        return json_err("脚本内容格式不正确")
+    if isinstance(tags_raw, list):
+        tag_items = [str(t) for t in tags_raw]
+    else:
+        tag_items = re.split(r"[,，\s]+", str(tags_raw or ""))
+    tags = []
+    for t in tag_items:
+        t = t.strip().lstrip("#")[:16]
+        if t and t not in tags:
+            tags.append(t)
+    tags = tags[:5]
+    if kind == "flow":
+        if not isinstance(payload.get("nodes"), list) or not isinstance(payload.get("edges"), list):
+            return json_err("流程数据格式不合法（需要 v2 画布对象）")
+        if len(payload["nodes"]) > 300 or len(payload["edges"]) > 600:
+            return json_err("流程节点过多（最多 300 个节点、600 条连线）")
+        clean_payload = _mk_sanitize_flow(payload)
+        if not clean_payload["nodes"]:
+            return json_err("流程没有任何节点，无法开源")
+    else:
+        steps = payload.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return json_err("录制没有任何步骤，无法开源")
+        if len(steps) > 2000:
+            return json_err("录制步骤过多（最多 2000 步）")
+        clean_steps = []
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            t = str(st.get("type") or "")
+            if t not in ("wait", "tap", "long_press", "swipe", "key"):
+                continue
+            item = {"type": t}
+            for k in ("x", "y", "ms", "duration", "x1", "y1", "x2", "y2", "key"):
+                if k in st:
+                    item[k] = st[k]
+            clean_steps.append(item)
+        if not clean_steps:
+            return json_err("录制里没有可开源的步骤")
+        screen = payload.get("screen")
+        scr = None
+        if isinstance(screen, (list, tuple)) and len(screen) >= 2:
+            sw, sh = int(_mk_num(screen[0])), int(_mk_num(screen[1]))
+            if sw > 0 and sh > 0:
+                scr = [sw, sh]
+        clean_payload = {"screen": scr, "steps": clean_steps}
+    payload_text = json.dumps(clean_payload, ensure_ascii=False)
+    if len(payload_text) > 200_000:
+        return json_err("脚本数据过大（最多 200KB）")
+    now = time.time()
+    conn = db()
+    cur = conn.execute("INSERT INTO market_items(user_id, author, kind, title, description, tags, payload, downloads, created_at)"
+                       " VALUES(?,?,?,?,?,?,?,0,?)",
+                       (user["id"], user["username"], kind, title, desc, ",".join(tags), payload_text, now))
+    item_id = cur.lastrowid
+    conn.commit()
+    row = conn.execute("SELECT * FROM market_items WHERE id=?", (item_id,)).fetchone()
+    conn.close()
+    log_op(user["id"], "", "market:publish", f"开源{kind}「{title}」到脚本市场")
+    return json_ok({"item": _mk_item_dict(row, user["id"])}, message="已开源到脚本市场")
+
+async def api_market_download(request: web.Request):
+    user = require_user(request)
+    item_id = int(request.match_info["item_id"])
+    conn = db()
+    row = conn.execute("SELECT * FROM market_items WHERE id=?", (item_id,)).fetchone()
+    if row is None:
+        conn.close()
+        return json_err("脚本不存在", 404)
+    try:
+        payload = json.loads(row["payload"])
+    except Exception:
+        conn.close()
+        return json_err("脚本数据损坏", 500)
+    if row["kind"] == "flow":
+        if not isinstance(payload, dict) or not isinstance(payload.get("nodes"), list) or not isinstance(payload.get("edges"), list):
+            conn.close()
+            return json_err("脚本数据损坏", 500)
+        flow = payload
+    else:
+        flow = _mk_record_to_flow(payload)
+        if flow is None:
+            conn.close()
+            return json_err("该录制没有可转换的步骤", 400)
+    base = (row["title"] or "市场脚本").strip()[:40]
+    existing = {r["name"] for r in conn.execute("SELECT name FROM flows WHERE user_id=?", (user["id"],)).fetchall()}
+    name = base
+    if name in existing:
+        i = 2
+        while f"{base}（{i}）" in existing:
+            i += 1
+        name = f"{base}（{i}）"
+    cur = conn.execute("INSERT INTO flows(user_id, name, flow, updated_at) VALUES(?,?,?,?)",
+                       (user["id"], name, json.dumps(flow, ensure_ascii=False), time.time()))
+    flow_id = cur.lastrowid
+    conn.execute("UPDATE market_items SET downloads=downloads+1 WHERE id=?", (item_id,))
+    conn.commit()
+    conn.close()
+    log_op(user["id"], "", f"market:download:{item_id}", f"下载市场脚本「{row['title']}」→ 流程「{name}」")
+    return json_ok({"flowId": flow_id, "flowName": name, "kind": row["kind"]}, message=f"已下载到我的流程「{name}」")
+
+async def api_market_delete(request: web.Request):
+    user = require_user(request)
+    item_id = int(request.match_info["item_id"])
+    conn = db()
+    cur = conn.execute("DELETE FROM market_items WHERE id=? AND user_id=?", (item_id, user["id"]))
+    conn.commit()
+    conn.close()
+    return json_ok(message="已下架") if cur.rowcount else json_err("脚本不存在或无权下架", 404)
+
+
 # ---------------------------------------------------------------- 网页端设置（每个用户的大模型配置）
 
 def _mask_key(key: str) -> str:
@@ -2443,6 +2807,12 @@ def build_app() -> web.Application:
     app.router.add_post("/api/tools", api_tool_save)
     app.router.add_post("/api/tools/rename", api_tool_rename)
     app.router.add_delete("/api/tools/{name}", api_tool_delete)
+    # 脚本市场
+    app.router.add_get("/api/market", api_market_list)
+    app.router.add_post("/api/market/publish", api_market_publish)
+    app.router.add_get("/api/market/{item_id}", api_market_item)
+    app.router.add_post("/api/market/{item_id}/download", api_market_download)
+    app.router.add_delete("/api/market/{item_id}", api_market_delete)
     # 网页端设置
     app.router.add_get("/api/settings/llm", api_settings_llm_get)
     app.router.add_post("/api/settings/llm", api_settings_llm_save)
