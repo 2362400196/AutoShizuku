@@ -327,7 +327,7 @@ curl -s "$URL" \
 - **动作级确认授权**：计划执行前会逐动作预检。存在需要确认的动作且未获有效授权 → 返回 `NEED_CONFIRMATION`，附带 `pending_confirmations`（`task_id`、`plan_id`、`action_id`、`action_digest`、`action_summary`、`policy_risk`、`side_effect`、`reasons` 等）与 `confirm_hint`，此时**不执行任何动作**。
 - 用户同意后调用 `agent_confirm_action(task_id, plan_id, action_id, action_digest, ttl_ms)` 登记授权：绑定 `task_id + plan_id + action_id + 动作内容摘要`（SHA-256），**逐动作、单次消费（执行后作废）、有效期默认 120s（最大 600s）、任务结束统一回收**；动作参数被替换导致摘要变化时旧授权自动失效，需重新确认。登记后把原计划原样重发即可继续。
 - 执行时若授权校验失败/过期 → 返回 `NEED_CONFIRMATION`（`grant_invalid` 审计记录）并停止，不会执行该动作；成功消费写 `action_grant_consumed` 审计。副作用动作重试次数强制为 1（`retry_capped`）。
-- **设备侧确认（`request_confirmation` 动作）**：计划执行到该步时进入 `WAITING_CONFIRMATION` 状态，手机弹出高优先级通知（确认执行 / 取消按钮），上游可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态；等待期间仍持有该 display 的占用；用户在 timeout 内未确认则返回 `NEED_CONFIRMATION` 并停止。
+- **设备侧确认（`request_confirmation` 动作）**：计划执行到该步时进入 `WAITING_CONFIRMATION` 状态，手机同时弹出**高优先级通知**与**桌面悬浮确认卡片**（居中的白色卡片：标题、原因、动作摘要、剩余倒计时 + 「取消」「确认执行」两个大按钮）；适配 HyperOS/MIUI 通知栏按钮折叠、不弹横幅的情况，用户直接点桌面卡片即可。上游也可用 `agent_confirm_task` 应答、`agent_task_status` 查看等待状态，或直接重发/取消；等待期间仍持有该 display 的占用；用户在 timeout 内未确认则返回 `NEED_CONFIRMATION` 并停止。
 - **display 级互斥（P0）**：同一 display 同时只允许一个任务执行（含 `WAITING_CONFIRMATION` 等待确认期间）；并发提交另一个任务返回 `DEVICE_BUSY` 与 `running_task_id`、`display_id`，不执行任何动作。不同 display 相互独立：主屏任务与虚拟屏任务可并行，互不阻塞。取消任务时若传入 `display`，必须与任务所属 display 一致，否则拒绝。任务结束（成功/失败/取消/异常/超时）统一在 finally 释放占用、取消标记、剩余授权并更新任务状态。
 - 防重放：同一 `task_id + plan_id + 动作序列` 的计划只能提交一次，重复提交返回 `DUPLICATE_PLAN`（重试请新 plan_id）。
 - 审计：任务目标、每步动作、确认记录、验证结果持久化在应用私有目录 `audit/` 下（JSONL），敏感参数键自动打码、长文本脱敏并记录动作摘要，`input_text` 内容默认脱敏。

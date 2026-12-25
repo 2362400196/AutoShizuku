@@ -9,7 +9,7 @@
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
 - **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入）
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，MCP 页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
-- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理
+- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理；需确认的高风险动作在手机桌面弹出悬浮确认卡片（取消 / 确认执行 + 倒计时），不依赖系统通知栏样式
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）

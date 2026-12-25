@@ -6,6 +6,17 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import org.json.JSONObject;
 
@@ -53,6 +64,8 @@ public final class AgentConfirmation {
 
     private static final Map<String, Pending> PENDING = new ConcurrentHashMap<>();
     private static final Map<String, Integer> NOTIF_IDS = new ConcurrentHashMap<>();
+    private static final Map<String, View> OVERLAYS = new ConcurrentHashMap<>();
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static int notifSeq = 0;
 
     /**
@@ -63,9 +76,11 @@ public final class AgentConfirmation {
                                String reason, String summary, long timeoutMs,
                                java.util.function.BooleanSupplier cancelled) {
         Pending p = new Pending(taskId, actionId, reason, summary, timeoutMs);
-        PENDING.put(taskId + "|" + actionId, p);
+        String key = taskId + "|" + actionId;
+        PENDING.put(key, p);
         try {
             notifyConfirmation(appContext, p);
+            showOverlay(appContext, p);
             long deadline = System.currentTimeMillis() + timeoutMs;
             while (true) {
                 if (cancelled != null && cancelled.getAsBoolean()) {
@@ -83,8 +98,9 @@ public final class AgentConfirmation {
             Thread.currentThread().interrupt();
             return "denied";
         } finally {
+            PENDING.remove(key);
             dismissNotification(appContext, p);
-            PENDING.remove(taskId + "|" + actionId);
+            dismissOverlay(key);
         }
     }
 
@@ -171,6 +187,13 @@ public final class AgentConfirmation {
                     .setOngoing(false);
             int id = NOTIF_IDS.computeIfAbsent(p.taskId + "|" + p.actionId,
                     k -> NOTIFICATION_ID_BASE + (notifSeq++ % 500));
+            try {
+                Intent open = new Intent(appContext, com.shizuku.toolbox.ui.MainActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                b.setContentIntent(PendingIntent.getActivity(appContext, id, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+            } catch (Throwable ignored) {
+            }
 
             Intent grant = new Intent(appContext, AgentConfirmReceiver.class)
                     .setAction("com.shizuku.toolbox.agent.CONFIRM")
@@ -189,6 +212,183 @@ public final class AgentConfirmation {
                     PendingIntent.getBroadcast(appContext, id, deny, flags)).build());
             nm.notify(id, b.build());
         } catch (Throwable ignored) {
+        }
+    }
+
+    // ------------------------------------------------------------ 桌面悬浮确认卡片（HyperOS 通知栏按钮易被折叠/不弹横幅时兜底）
+
+    private static int dp(Context c, int v) {
+        return Math.round(v * c.getResources().getDisplayMetrics().density);
+    }
+
+    private static TextView makeButton(Context ctx, String label, int bgColor, int textColor) {
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextSize(16);
+        tv.setTextColor(textColor);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 12));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(bgColor);
+        g.setCornerRadius(dp(ctx, 12));
+        tv.setBackground(g);
+        tv.setClickable(true);
+        return tv;
+    }
+
+    private static void showOverlay(Context appContext, final Pending p) {
+        final Context ctx = appContext.getApplicationContext();
+        final String key = p.taskId + "|" + p.actionId;
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!PENDING.containsKey(key) || OVERLAYS.containsKey(key)) {
+                        return;
+                    }
+                    final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+                    if (wm == null) {
+                        return;
+                    }
+                    LinearLayout card = new LinearLayout(ctx);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    int pad = dp(ctx, 20);
+                    card.setPadding(pad, pad, pad, pad);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(Color.WHITE);
+                    bg.setCornerRadius(dp(ctx, 20));
+                    bg.setStroke(dp(ctx, 1), 0xFFDDDDDD);
+                    card.setBackground(bg);
+                    card.setElevation(dp(ctx, 12));
+
+                    TextView head = new TextView(ctx);
+                    head.setText("AutoShizuku · 风险确认（" + p.actionId + "）");
+                    head.setTextSize(13);
+                    head.setTextColor(0xFFFF7A00);
+                    card.addView(head);
+
+                    TextView reason = new TextView(ctx);
+                    reason.setText(p.reason == null || p.reason.isEmpty()
+                            ? "高风险动作需要你的确认" : p.reason);
+                    reason.setTextSize(18);
+                    reason.setTextColor(0xFF222222);
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    rlp.topMargin = dp(ctx, 8);
+                    card.addView(reason, rlp);
+
+                    if (p.summary != null && !p.summary.isEmpty()) {
+                        TextView sum = new TextView(ctx);
+                        sum.setText(p.summary);
+                        sum.setTextSize(14);
+                        sum.setTextColor(0xFF666666);
+                        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                        slp.topMargin = dp(ctx, 6);
+                        card.addView(sum, slp);
+                    }
+
+                    final TextView count = new TextView(ctx);
+                    count.setTextSize(12);
+                    count.setTextColor(0xFF999999);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    clp.topMargin = dp(ctx, 10);
+                    card.addView(count, clp);
+
+                    LinearLayout row = new LinearLayout(ctx);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rowlp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    rowlp.topMargin = dp(ctx, 14);
+                    card.addView(row, rowlp);
+
+                    TextView deny = makeButton(ctx, "取消", 0xFFF1F1F1, 0xFF444444);
+                    TextView grant = makeButton(ctx, "确认执行", 0xFFFF7A00, Color.WHITE);
+                    LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                    b2.leftMargin = dp(ctx, 12);
+                    row.addView(deny, b1);
+                    row.addView(grant, b2);
+                    deny.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            AgentConfirmation.respond(p.taskId, p.actionId, false);
+                            dismissOverlay(key);
+                        }
+                    });
+                    grant.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            AgentConfirmation.respond(p.taskId, p.actionId, true);
+                            dismissOverlay(key);
+                        }
+                    });
+
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                                    : WindowManager.LayoutParams.TYPE_PHONE,
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT);
+                    lp.gravity = Gravity.CENTER;
+                    int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+                    lp.width = Math.min(dp(ctx, 560), (int) (screenW * 0.9));
+                    wm.addView(card, lp);
+                    OVERLAYS.put(key, card);
+
+                    final Runnable tick = new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!OVERLAYS.containsKey(key)) {
+                                return;
+                            }
+                            long left = p.timeoutMs - (System.currentTimeMillis() - p.createdAt);
+                            if (left < 0) {
+                                left = 0;
+                            }
+                            count.setText("剩余 " + ((left + 999) / 1000)
+                                    + " 秒 · 超时自动拒绝（" + p.taskId + "）");
+                            if (left > 0) {
+                                MAIN.postDelayed(this, 500);
+                            }
+                        }
+                    };
+                    tick.run();
+                } catch (Throwable ignored) {
+                    OVERLAYS.remove(key);
+                }
+            }
+        });
+    }
+
+    private static void dismissOverlay(final String key) {
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                View v = OVERLAYS.remove(key);
+                if (v != null) {
+                    try {
+                        WindowManager wm = (WindowManager) v.getContext()
+                                .getSystemService(Context.WINDOW_SERVICE);
+                        if (wm != null) {
+                            wm.removeViewImmediate(v);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            MAIN.post(r);
         }
     }
 
