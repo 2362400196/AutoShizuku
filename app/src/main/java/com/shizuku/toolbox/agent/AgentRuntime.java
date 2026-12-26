@@ -2,6 +2,8 @@ package com.shizuku.toolbox.agent;
 
 import android.content.Context;
 
+import com.shizuku.toolbox.service.TaskIsland;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -552,6 +554,8 @@ public final class AgentRuntime {
                 putQuiet(taskRec, "legacy_no_state_binding", legacyNoBinding);
             }
             ACTIVE_TASKS.put(taskId, taskRec);
+            // 顶部「灵动岛」任务胶囊：开始显示执行进度（设置关闭 / 无悬浮窗权限时静默忽略）
+            TaskIsland.taskStart(appContext, plan.goal == null ? "" : plan.goal, plan.actions.size());
             BooleanSupplier cancelled = cancelFlag::get;
             dispatcher.setCancelHook(cancelled);
 
@@ -580,6 +584,7 @@ public final class AgentRuntime {
                 }
                 AgentModels.Action a = plan.actions.get(i);
                 touchTask(taskRec, ST_RUNNING, i + 1, a.id, a.type);
+                TaskIsland.taskStep(appContext, i + 1, plan.actions.size(), a.type, RiskPolicy.summary(a));
                 TraceRecorder.Step step = new TraceRecorder.Step(a.id, a.type);
 
                 // 每步按最新前台状态重新求风险策略（目标应用变化会影响判定）
@@ -937,6 +942,7 @@ public final class AgentRuntime {
                 ACTIVE_TASKS.remove(taskId);
                 ActionGrants.revokeTask(taskId);
                 RuntimeMetrics.recordTask(finalStatus, System.currentTimeMillis() - startedAt);
+                TaskIsland.taskEnd(appContext, finalStatus, System.currentTimeMillis() - startedAt, finalError);
                 if (!("SUCCESS".equals(finalStatus) || "CANCELLED".equals(finalStatus)
                         || "TASK_CANCELLED".equals(finalStatus))) {
                     RuntimeMetrics.recordReplan();

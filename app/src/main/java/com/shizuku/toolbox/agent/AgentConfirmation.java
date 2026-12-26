@@ -18,6 +18,8 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.shizuku.toolbox.service.TaskIsland;
+
 import org.json.JSONObject;
 
 import java.util.Map;
@@ -78,6 +80,11 @@ public final class AgentConfirmation {
         Pending p = new Pending(taskId, actionId, reason, summary, timeoutMs);
         String key = taskId + "|" + actionId;
         PENDING.put(key, p);
+        // 顶部「灵动岛」胶囊：等待确认期间显示琥珀色「等待确认 · 摘要」
+        try {
+            TaskIsland.holdConfirm(appContext, reason, summary);
+        } catch (Throwable ignored) {
+        }
         try {
             notifyConfirmation(appContext, p);
             showOverlay(appContext, p);
@@ -101,6 +108,11 @@ public final class AgentConfirmation {
             PENDING.remove(key);
             dismissNotification(appContext, p);
             dismissOverlay(key);
+            // 确认结束：任务仍在执行则胶囊恢复「执行中」，否则收起
+            try {
+                TaskIsland.releaseConfirm();
+            } catch (Throwable ignored) {
+            }
         }
     }
 

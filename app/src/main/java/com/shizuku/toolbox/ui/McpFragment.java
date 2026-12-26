@@ -91,6 +91,7 @@ public class McpFragment extends Fragment {
     private MaterialButton btnCopyConfig;
     private MaterialSwitch switchDefaultVirtual;
     private MaterialSwitch switchTrustMainToken;
+    private MaterialSwitch switchTaskIsland;
     private LinearLayout llWhitelist;
     private TextView tvWhitelistEmpty;
     private MaterialButton btnWhitelistAdd;
@@ -149,6 +150,7 @@ public class McpFragment extends Fragment {
         btnRelaySave = view.findViewById(R.id.btn_relay_save);
         switchDefaultVirtual = view.findViewById(R.id.switch_default_virtual);
         switchTrustMainToken = view.findViewById(R.id.switch_trust_main_token);
+        switchTaskIsland = view.findViewById(R.id.switch_task_island);
         llWhitelist = view.findViewById(R.id.ll_whitelist_apps);
         tvWhitelistEmpty = view.findViewById(R.id.tv_whitelist_empty);
         btnWhitelistAdd = view.findViewById(R.id.btn_whitelist_add);
@@ -181,6 +183,22 @@ public class McpFragment extends Fragment {
             toast(checked
                     ? "默认令牌已信任：计划动作与直接动作工具免逐动作确认（立即生效）"
                     : "默认令牌已改回未信任：计划动作与直接动作工具需逐动作确认（立即生效）");
+        });
+
+        switchTaskIsland.setChecked(McpConfig.isTaskIslandEnabled(requireContext()));
+        switchTaskIsland.setOnCheckedChangeListener((buttonView, checked) -> {
+            McpConfig.setTaskIslandEnabled(requireContext(), checked);
+            if (!checked) {
+                com.shizuku.toolbox.service.TaskIsland.dismiss();
+            }
+            boolean overlayOk = Settings.canDrawOverlays(requireContext());
+            if (checked && !overlayOk) {
+                toast("已开启灵动岛任务胶囊，但尚未授予悬浮窗权限，授权后生效");
+            } else {
+                toast(checked
+                        ? "灵动岛任务胶囊已开启：任务执行时顶部显示进度/确认/结果"
+                        : "灵动岛任务胶囊已关闭");
+            }
         });
 
         btnToggle.setOnClickListener(v -> onToggleClick());
@@ -219,6 +237,7 @@ public class McpFragment extends Fragment {
         }
         switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(ctx));
         switchTrustMainToken.setChecked(McpConfig.isTrustMainToken(ctx));
+        switchTaskIsland.setChecked(McpConfig.isTaskIslandEnabled(ctx));
         refreshWhitelist();
         refreshCallerTokens();
         updateUi();

@@ -28,6 +28,9 @@ public final class McpConfig {
     // 主访问令牌（默认令牌）是否按受信任调用方处理（默认 true：免逐动作确认）
     private static final String KEY_TRUST_MAIN_TOKEN = "trust_main_token";
 
+    // 任务「灵动岛」顶部胶囊（执行中/等待确认/结果实时悬浮显示）
+    private static final String KEY_TASK_ISLAND = "task_island_enabled";
+
     // 云端中继
     private static final String KEY_RELAY_ENABLED = "relay_enabled";
     private static final String KEY_RELAY_URL = "relay_url";
@@ -107,6 +110,21 @@ public final class McpConfig {
 
     public static void setTrustMainToken(Context context, boolean trusted) {
         prefs(context).edit().putBoolean(KEY_TRUST_MAIN_TOKEN, trusted).apply();
+    }
+
+    // ------------------------------------------------------------ 任务灵动岛
+
+    /**
+     * 任务「灵动岛」顶部胶囊：默认开启（需悬浮窗权限）。
+     * 开启后任务执行期间在屏幕顶部中央显示黑色胶囊：执行步数/当前动作、等待确认、完成/失败结果；
+     * 胶囊带 FLAG_SECURE，不进入系统截屏、屏幕 OCR 与投屏画面。
+     */
+    public static boolean isTaskIslandEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_TASK_ISLAND, true);
+    }
+
+    public static void setTaskIslandEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_TASK_ISLAND, enabled).apply();
     }
 
     // ------------------------------------------------------------ 云端中继
