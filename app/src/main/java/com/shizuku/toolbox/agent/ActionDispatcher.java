@@ -37,12 +37,20 @@ public final class ActionDispatcher {
     public static final String S_CANCELLED = "CANCELLED";
     public static final String S_NEED_CONFIRMATION = "NEED_CONFIRMATION";
 
+    /** 动作效果核实结果（v1.24）：动作已派发但未必生效，未核实不能当成功，结果不明不重放 */
+    public static final String EFFECT_CONFIRMED = "confirmed";
+    public static final String EFFECT_UNCERTAIN = "uncertain";
+    public static final String EFFECT_NOT_CHECKED = "not_checked";
+
     /** 单步执行产物：status + 附带数据 */
     public static final class DispatchResult {
         public String status = S_SUCCESS;
         public String error;
         /** 执行说明（如输入前自动把语音输入模式切回键盘并聚焦输入框） */
         public String note;
+        /** 动作效果核实：confirmed（观察到预期变化/回读一致）/ uncertain（已派发但未核实到效果）/ not_checked（只读或无法核实） */
+        public String effectStatus = EFFECT_NOT_CHECKED;
+        public String effectDetail;
         public JSONObject resolvedTarget;
         public String imageBase64;        // capture_screen 时非空
         public String imageMime = "image/jpeg";
@@ -86,6 +94,10 @@ public final class ActionDispatcher {
     public DispatchResult dispatch(AgentModels.Action action, BooleanSupplier cancelled) {
         long t0 = android.os.SystemClock.uptimeMillis();
         DispatchResult r = new DispatchResult();
+        // 主屏且无障碍已连接时，动作后以窗口/内容变化事件（或输入框回读）核实是否真的生效
+        boolean trackEffect = display <= 0 && UiTreeService.isConnected()
+                && isEffectTracked(action.type);
+        long epochBefore = trackEffect ? UiTreeService.stateEpoch() : -1L;
         try {
             switch (action.type) {
                 case "launch_app":
@@ -145,8 +157,111 @@ public final class ActionDispatcher {
         if (cancelled.getAsBoolean() && !S_CANCELLED.equals(r.status)) {
             r.status = S_CANCELLED;
         }
+        if (trackEffect && EFFECT_NOT_CHECKED.equals(r.effectStatus) && S_SUCCESS.equals(r.status)) {
+            verifyEffect(action, r, epochBefore);
+        }
         r.durationMs = android.os.SystemClock.uptimeMillis() - t0;
         return r;
+    }
+
+    // ------------------------------------------------------------ 动作效果核实（v1.24）
+
+    /** 会改变应用状态、值得在派发后核实效果的动作类型 */
+    private static boolean isEffectTracked(String type) {
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "launch_app":
+            case "click_node":
+            case "long_click_node":
+            case "input_text":
+            case "scroll":
+            case "tap":
+            case "swipe":
+            case "press_back":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * 动作返回成功后的效果核实：
+     * - input_text 优先回读当前焦点输入框文本，与输入内容比对；
+     * - 其它动作观察无障碍窗口/内容变化事件（UiTreeService.stateEpoch）一段时间；
+     * - 观察不到变化时标记 uncertain（不判失败、不自动重放），提示上游先用 agent_get_state 核实。
+     */
+    private void verifyEffect(AgentModels.Action a, DispatchResult r, long epochBefore) {
+        String type = a.type == null ? "" : a.type;
+        if ("input_text".equals(type) && !a.argBool("submit", false)) {
+            String typed = a.argString("text", "");
+            boolean changed = waitEpochChange(epochBefore, 250);
+            String read = null;
+            try {
+                read = UiTreeService.focusedInputText(500);
+            } catch (Throwable ignored) {
+            }
+            if (read != null && !read.isEmpty()
+                    && (read.equals(typed) || read.contains(typed) || typed.contains(read))) {
+                r.effectStatus = EFFECT_CONFIRMED;
+                r.effectDetail = "回读输入框文本与输入内容一致";
+                return;
+            }
+            if (read != null && !read.isEmpty()) {
+                r.effectStatus = EFFECT_UNCERTAIN;
+                r.effectDetail = "输入后回读输入框内容不一致（回读「" + clip(read, 40)
+                        + "」，输入「" + clip(typed, 40) + "」）";
+                return;
+            }
+            if (changed) {
+                r.effectStatus = EFFECT_CONFIRMED;
+                r.effectDetail = "输入后观察到窗口/内容变化";
+                return;
+            }
+            r.effectStatus = EFFECT_UNCERTAIN;
+            r.effectDetail = "动作返回成功，但未能回读输入框内容，也未观察到窗口/内容变化；可能已输入，也可能未生效";
+            return;
+        }
+        int settleMs = "launch_app".equals(type) ? 1500 : 700;
+        boolean changed = waitEpochChange(epochBefore, settleMs);
+        if (changed) {
+            r.effectStatus = EFFECT_CONFIRMED;
+            r.effectDetail = "动作后观察到窗口/内容变化";
+            return;
+        }
+        r.effectStatus = EFFECT_UNCERTAIN;
+        r.effectDetail = "动作返回成功，但 " + settleMs + "ms 内未观察到窗口/内容变化：可能已生效但无界面变化，"
+                + "也可能未生效；请先用 agent_get_state 核实，不要直接重放（避免重复发送/支付）";
+    }
+
+    /** 等待无障碍窗口/内容变化事件（纪元变化），超时返回 false */
+    private static boolean waitEpochChange(long epochBefore, int timeoutMs) {
+        if (epochBefore < 0) {
+            return false;
+        }
+        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0, timeoutMs);
+        while (true) {
+            if (UiTreeService.stateEpoch() != epochBefore) {
+                return true;
+            }
+            if (android.os.SystemClock.uptimeMillis() >= deadline) {
+                return false;
+            }
+            try {
+                Thread.sleep(40);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private static String clip(String s, int max) {
+        if (s == null) {
+            return "";
+        }
+        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
     // ------------------------------------------------------------ 各动作实现
@@ -418,6 +533,20 @@ public final class ActionDispatcher {
             r.error = "tap 需要有效坐标";
             return;
         }
+        // 无障碍优先（v1.24）：主屏无障碍已连接时，先尝试对坐标处的可点击节点直接 performAction，
+        // 不依赖 input 注入（省一次 shell 往返）；坐标处没有可点击节点或无障碍拒绝时回退 input tap。
+        if (display <= 0 && UiTreeService.isConnected()) {
+            boolean ok = false;
+            try {
+                ok = UiTreeService.clickAt(x, y, false, 800);
+            } catch (Throwable ignored) {
+            }
+            if (ok) {
+                r.note = (r.note == null || r.note.isEmpty() ? "" : r.note + "；")
+                        + "已通过无障碍节点点击派发（坐标 " + x + "," + y + "）";
+                return;
+            }
+        }
         runInput("tap " + x + " " + y, 10, r);
     }
 
@@ -503,6 +632,7 @@ public final class ActionDispatcher {
         int timeout = Math.max(300, Math.min(60_000, a.argInt("timeout_ms", 5000)));
         int poll = Math.max(80, Math.min(1000, a.argInt("poll_interval_ms", 250)));
         long deadline = android.os.SystemClock.uptimeMillis() + timeout;
+        boolean watchEpoch = display <= 0 && UiTreeService.isConnected();
         while (true) {
             if (isCancelled()) {
                 throw new CancelledException();
@@ -517,7 +647,25 @@ public final class ActionDispatcher {
                 r.error = "等待条件超时（" + timeout + "ms）：" + m.detail;
                 return;
             }
-            Thread.sleep(poll);
+            sleepOrWake(poll, watchEpoch ? UiTreeService.stateEpoch() : -1L);
+        }
+    }
+
+    /**
+     * 事件驱动等待（v1.24）：按 poll 间隔分段睡眠，期间无障碍窗口/内容变化事件（纪元变化）
+     * 会立即唤醒重新求值条件，不必等满整个轮询间隔；无事件时行为与固定轮询一致。
+     */
+    private static void sleepOrWake(int pollMs, long epoch) throws InterruptedException {
+        long deadline = android.os.SystemClock.uptimeMillis() + pollMs;
+        while (true) {
+            long remain = deadline - android.os.SystemClock.uptimeMillis();
+            if (remain <= 0) {
+                return;
+            }
+            Thread.sleep(Math.min(40L, remain));
+            if (epoch >= 0 && UiTreeService.stateEpoch() != epoch) {
+                return;
+            }
         }
     }
 

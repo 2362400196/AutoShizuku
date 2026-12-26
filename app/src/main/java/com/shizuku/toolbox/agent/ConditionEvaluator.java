@@ -22,6 +22,11 @@ public final class ConditionEvaluator {
         this.perception = perception;
     }
 
+    /** 供动作分发器做动作后状态对比/回读使用 */
+    public PerceptionProvider perception() {
+        return perception;
+    }
+
     // ------------------------------------------------------------ 条件匹配
 
     public static final class MatchResult {
@@ -75,7 +80,7 @@ public final class ConditionEvaluator {
         }
         PerceptionProvider.Snapshot snap = c.foregroundPackage != null
                 || c.foregroundPackageNot != null || c.visibleText != null
-                || c.visibleTextContains != null || c.textGone != null
+                || c.visibleTextContains != null || c.textGone != null || c.textEquals != null
                 ? perception.snapshotLight() : null;
 
         if (c.foregroundPackage != null) {
@@ -100,6 +105,10 @@ public final class ConditionEvaluator {
         if (c.textGone != null && hasText(snap, c.textGone, true, true)) {
             return new MatchResult(false, "文本「" + c.textGone + "」仍在屏幕上");
         }
+        if (c.textEquals != null && !hasExactText(snap, c.textEquals)) {
+            return new MatchResult(false, "屏幕/输入框中没有与「" + c.textEquals + "」完全一致的文本"
+                    + exactTextDetail(snap));
+        }
         if (c.resourceId != null) {
             FindResult f = findByResourceId(c.resourceId, null);
             if (!f.found) {
@@ -113,6 +122,53 @@ public final class ConditionEvaluator {
             }
         }
         return new MatchResult(true, "");
+    }
+
+    /** 输入框内容 / 焦点节点文本 / 可见文本中是否存在与目标完全一致（trim 后）的一条 */
+    private boolean hasExactText(PerceptionProvider.Snapshot snap, String target) {
+        if (snap == null || target == null) {
+            return false;
+        }
+        String want = target.trim();
+        for (String t : snap.editableTexts) {
+            if (t != null && t.trim().equals(want)) {
+                return true;
+            }
+        }
+        if (snap.focusedNode != null) {
+            String ft = snap.focusedNode.optString("text", "").trim();
+            if (!ft.isEmpty() && ft.equals(want)) {
+                return true;
+            }
+        }
+        for (String t : snap.visibleTexts) {
+            if (t != null && t.trim().equals(want)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 失败时附上当前输入框与可见文本摘要，便于 Planner 判断差异 */
+    private static String exactTextDetail(PerceptionProvider.Snapshot snap) {
+        if (snap == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("（当前输入框内容：");
+        if (snap.editableTexts.isEmpty()) {
+            sb.append("无");
+        } else {
+            for (int i = 0; i < snap.editableTexts.size() && i < 4; i++) {
+                if (i > 0) sb.append(" / ");
+                sb.append('「').append(snap.editableTexts.get(i)).append('」');
+            }
+        }
+        sb.append("；可见文本前 6 条：");
+        for (int i = 0; i < snap.visibleTexts.size() && i < 6; i++) {
+            if (i > 0) sb.append(" / ");
+            sb.append('「').append(snap.visibleTexts.get(i)).append('」');
+        }
+        return sb.append("）").toString();
     }
 
     private boolean hasText(PerceptionProvider.Snapshot snap, String target,

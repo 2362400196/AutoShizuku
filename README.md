@@ -14,12 +14,13 @@
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
 - **安全拦截 fail-closed（v1.23）**：主访问令牌、未开启「信任」的调用方令牌与未鉴权调用方属于未受信任调用方——计划内除只读/`launch_app`/`press_back` 外的动作（含 `tap`/`swipe`/`scroll`/`click_node`/`input_text` 等中风险动作）一律返回 `NEED_CONFIRMATION` 并逐动作 `agent_confirm_action` 确认，模型自报 `risk:"high"` 会把设备端等级升级为 `high`（只升不降）；计划外直接动作工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）会弹手机确认卡片/通知并阻塞等待，45 秒未确认或用户取消返回「安全拦截」**不执行**（用户同意可点手机「确认执行」或上游 `agent_confirm_task` 放行）；受信任调用方令牌、白名单应用仍跳过逐动作确认，只读工具不受限。堵住「用坐标点击发送按钮等语义不明动作只判 medium、直接执行绕过确认门」的漏洞
+- **应用级护栏 + 动作后验（v1.24）**：`agent_app_guard` 按前台应用分三档——`user_only`（系统设置/权限管理/支付金融类默认）不自动代操作，计划返回 `NEEDS_USER` 并交还用户；`confirm` 强制每步确认（不受白名单/受信任令牌豁免）；`allow` 照常。计划动作返回后核实效果（主屏无障碍可用时输入框回读/窗口变化），动作结果带 `effect_status`（`confirmed`/`uncertain`），未核实的列入 `uncertain_actions` 且不自动重试，要求先 `agent_get_state` 核实、不要直接重放（防重复发送/支付）；点击优先走无障碍节点 `performAction`，失败回退坐标注入；`wait_until` 观察到界面变化即唤醒；计划动作支持 `optional:true`（目标缺失/无法唯一确定时记为 `SKIPPED` 继续）、条件新增 `text_equals`；成功录制的 recorded 轨迹视为技能草稿（`review_state=draft`），由用户审阅后用 `agent_skill_adopt` 收下（转长期 `taught`）或丢弃
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本；「操控」页可设**循环次数**，回放时按次数重复、可随时点「停止」中断）
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.23，共 35 个）
+## MCP 工具一览（v1.24，共 37 个）
 
 **基础操控**
 
@@ -51,13 +52,15 @@
 | `agent_confirm_action` | 动作级确认授权：绑定 task_id + plan_id + action_id + 摘要，单次消费、有效期可控 |
 | `agent_metrics` | 端到端指标：成功率、任务耗时 P50/P95、动作/等待/验证耗时、MCP 往返、截图、互斥/过期/确认/重规划次数 |
 | `agent_policy_whitelist` | 设备端信任应用白名单（仅本机配置）：白名单应用在前台时跳过逐动作风险确认，原风险等级保留审计并标 `whitelisted:true`；`request_confirmation`/`STALE_PLAN`/`DEVICE_BUSY`/防重放仍生效。`add`/`remove`/`clear` 仅主令牌或受信任调用方令牌可执行 |
+| `agent_app_guard` | 应用级操作护栏（仅本机配置）：`allow` 照常 / `confirm` 该应用前台时操作类动作强制逐动作确认（不受白名单/受信任令牌豁免）/ `user_only` 不自动代操作（计划返回 `NEEDS_USER`+`needs_user`+`handoff_hint` 交还用户）；系统设置/权限管理与支付金融类应用默认 `user_only`。`set`/`clear` 仅主令牌或受信任调用方令牌可执行 |
 | `debug_shizuku_apps` | 检查 Shizuku 授权状态 |
 
 **轨迹库（技能层）**
 
 | 工具 | 说明 |
 |---|---|
-| `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹），含版本/重放/连败/脱敏/过期信息 |
+| `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹），含版本/重放/连败/脱敏/过期与 `review_state`（recorded 为 `draft` 待审阅） |
+| `agent_skill_adopt` | 技能草稿审阅：`action=accept` 把 recorded 草稿收下转为长期 taught 技能（去 7 天保留期、版本 +1、可带 `skill_id`/`intent_desc` 改写），`action=discard` 丢弃草稿；请先向用户展示并征得同意 |
 | `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符，可配 `precondition`/`max_replays`/`max_fail_streak`/`total_timeout_ms`） |
 | `agent_skill_run` | 传参秒级重放技能；校验参数/过期/重放上限/熔断/前置条件，副作用动作重走风险确认；`auto_reset_retry` 仅对无副作用技能生效 |
 | `agent_skill_delete` / `agent_skill_cleanup` | 删除技能 / 清理过期与超量的 recorded 轨迹 |

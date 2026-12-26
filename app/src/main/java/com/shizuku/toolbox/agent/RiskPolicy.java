@@ -79,6 +79,10 @@ public final class RiskPolicy {
         public String callerName = "";
         /** 命中的敏感应用包名（可空） */
         public String foregroundPackage = "";
+        /** 应用级护栏规则（AppGuard）：allow / confirm / user_only */
+        public String appRule = AppGuard.RULE_ALLOW;
+        /** 应用被设为 user_only：操作类动作不自动执行，交还用户（NEEDS_USER） */
+        public boolean handoffToUser;
         public List<String> reasons = new ArrayList<>();
 
         public JSONObject toJson() {
@@ -106,6 +110,12 @@ public final class RiskPolicy {
                 }
                 if (foregroundPackage != null && !foregroundPackage.isEmpty()) {
                     o.put("foreground_package", foregroundPackage);
+                }
+                if (appRule != null && !appRule.isEmpty() && !AppGuard.RULE_ALLOW.equals(appRule)) {
+                    o.put("app_rule", appRule);
+                }
+                if (handoffToUser) {
+                    o.put("handoff_to_user", true);
                 }
                 if (!reasons.isEmpty()) {
                     JSONArray arr = new JSONArray();
@@ -139,7 +149,14 @@ public final class RiskPolicy {
         d.modelRisk = a.risk == null ? "" : a.risk.toLowerCase(Locale.US);
         String fg = ctx == null ? "" : ctx.optString("foreground_package", "").trim();
         d.foregroundPackage = fg;
+        d.callerName = ctx == null ? "" : ctx.optString("caller_name", "");
+        String appRule = ctx == null ? "" : ctx.optString("app_rule", "").trim().toLowerCase(Locale.US);
+        if (!AppGuard.RULE_CONFIRM.equals(appRule) && !AppGuard.RULE_USER_ONLY.equals(appRule)) {
+            appRule = AppGuard.RULE_ALLOW;
+        }
+        d.appRule = appRule;
         boolean sensitiveApp = isSensitivePackage(fg);
+        boolean operate = AppGuard.isOperateAction(d.type);
 
         switch (d.type) {
             case "request_confirmation":
@@ -224,6 +241,17 @@ public final class RiskPolicy {
                 break;
         }
 
+        // 应用级护栏 user_only：系统设置/权限/支付金融等需用户本人操作的应用，不自动代操作，
+        // 直接交还用户（NEEDS_USER），不进入确认/信任豁免流程。
+        if (operate && AppGuard.RULE_USER_ONLY.equals(appRule)) {
+            d.level = HIGH;
+            d.handoffToUser = true;
+            d.requiresConfirmation = false;
+            d.reasons.add("应用级护栏：前台应用「" + (fg.isEmpty() ? "?" : fg)
+                    + "」设为 user_only（系统设置/权限/支付金融等需用户本人操作）：设备端不自动操作，停止并交还用户");
+            return d;
+        }
+
         // 模型 risk 仅作为提示：不能降级设备端判定；模型自报 high 时按额外风险信号升级（只升不降，v1.23）
         if (!"request_confirmation".equals(d.type)
                 && HIGH.equals(d.modelRisk) && !HIGH.equals(d.level)) {
@@ -233,24 +261,28 @@ public final class RiskPolicy {
         }
         d.requiresConfirmation = HIGH.equals(d.level) && !"request_confirmation".equals(d.type);
         // 设备端信任应用白名单 + 信任调用方令牌：命中后跳过逐动作风险确认（原等级保留审计）
-        d.callerName = ctx == null ? "" : ctx.optString("caller_name", "");
         boolean trusted = ctx != null && ctx.optBoolean("trusted_package", false);
         boolean callerTrusted = ctx != null && ctx.optBoolean("trusted_caller", false);
+        boolean confirmEvery = operate && AppGuard.RULE_CONFIRM.equals(appRule);
         if (!"request_confirmation".equals(d.type)) {
             if (trusted) {
                 d.whitelisted = true;
-                if (d.requiresConfirmation) {
+                if (d.requiresConfirmation && !confirmEvery) {
                     d.reasons.add("应用在信任白名单（" + fg + "）：跳过风险确认");
                 }
-                d.requiresConfirmation = false;
+                if (!confirmEvery) {
+                    d.requiresConfirmation = false;
+                }
             }
             if (callerTrusted) {
                 d.trustedCaller = true;
-                if (d.requiresConfirmation) {
+                if (d.requiresConfirmation && !confirmEvery) {
                     String cn = d.callerName.isEmpty() ? "未知调用方" : d.callerName;
                     d.reasons.add("调用方「" + cn + "」的令牌被信任：跳过风险确认");
                 }
-                d.requiresConfirmation = false;
+                if (!confirmEvery) {
+                    d.requiresConfirmation = false;
+                }
             }
             // 未受信任调用方 fail-closed（v1.23）：中风险动作同样要逐动作确认。
             // 原漏洞：tap / swipe / scroll / 无标签 click_node / 普通 input_text 设备端判 medium 直接放行，
@@ -261,6 +293,14 @@ public final class RiskPolicy {
                 String cn = d.callerName.isEmpty() ? "当前调用方" : d.callerName;
                 d.reasons.add("调用方「" + cn + "」未受信任：设备端中风险动作（含 tap/swipe/click_node 等语义不明动作与常规输入）"
                         + "同样需要逐动作确认，防止绕过确认门");
+            }
+            // 应用级护栏 confirm（每步确认）：只能加严，白名单与受信任令牌都不能豁免
+            if (confirmEvery) {
+                if (!d.requiresConfirmation) {
+                    d.reasons.add("应用级护栏：前台应用「" + (fg.isEmpty() ? "?" : fg)
+                            + "」设为 confirm（每步确认）：操作类动作强制逐动作确认，不受白名单/受信任令牌豁免");
+                }
+                d.requiresConfirmation = true;
             }
         }
         return d;

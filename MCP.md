@@ -64,11 +64,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_get` | `name` | 读取录制的完整步骤 JSON（`actions` 格式），可修改后用 `actions` 执行。 |
 | `recording_delete` | `name` | 删除指定录制。 |
 | `agent_execute_plan` | `plan`（ActionPlan JSON，**必填 `based_on_state_version`**）、`display`（可选，按屏参数）、`save_input_text`（默认 false，是否在自动录制时保留输入原文） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。执行 SUCCESS 后自动录制**脱敏**轨迹入库（`recorded/<plan_id>`，7 天过期）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
-| `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、来源 taught/recorded、版本、参数、成功/失败统计、重放次数、连败、是否脱敏、过期时间）。 |
+| `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、来源 taught/recorded、版本、参数、成功/失败统计、重放次数、连败、是否脱敏、过期时间、`review_state`；recorded 为 `draft` 待审阅）。 |
 | `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`precondition`（重放前页面条件）、`total_timeout_ms`、`max_replays`（默认 50）、`max_fail_streak`（默认 3）、`auto_reset_retry`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
 | `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），`task_id` / `plan_id`（可选，副作用技能重放建议传新值），`confirmed`（已废弃，高风险动作仍需逐动作确认），`save_input_text`（默认 false），`display`（可选） | 按参数替换展开模板 → 校验参数完整性/过期/重放上限/熔断/前置条件/前台包名 → 走计划执行公共路径（副作用动作重走设备端 RiskPolicy）→ 回写成功/失败统计。`display="virtual"` 时整套技能在虚拟屏重放。 |
 | `agent_skill_delete` | `skill_id` | 删除一条技能。 |
 | `agent_skill_cleanup` | `keep_days`（可选，只保留最近 N 天的 recorded 轨迹；默认按 7 天过期清理） | 清理过期或超过 40 条的 recorded 自动录制轨迹；taught 技能不受影响。 |
+| `agent_skill_adopt` | `draft_id`，`action`（`accept` / `discard`），`skill_id`（可选，accept 时改名），`intent_desc`（可选，accept 时改写意图），`auto_reset_retry`（可选） | **【技能草稿审阅】（v1.24）** 自动录制的 recorded 轨迹是技能草稿（`review_state=draft`，7 天保留）：`accept` 收下并转为长期 `taught` 技能（去保留期、版本 +1、重置重放计数/熔断），`discard` 丢弃删除。请先把草稿的意图/步骤/参数展示给用户并征得同意再调用；改动写审计 `skill_draft_review`。 |
 | `agent_get_state` | `display`（可选）、`selector`、`screenshot`、`since_version` | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、`state_version`（内容不变复用、变化才递增）与动作白名单说明。规划前先调用，并用返回的 `state_version` 作为计划的 `based_on_state_version`。`display="virtual"` 时返回虚拟屏前台包名与 OCR 可见文本（`text_source=ocr`，无焦点控件/控件树）。 |
 | `agent_verify_condition` | `condition`（JSON 条件）、`display`（可选） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。`display="virtual"` 时按虚拟屏 OCR 文本与前台包名求值（`resource_id`/`focused_edit` 不可用）。 |
 | `agent_confirm_action` | `task_id`，`action_id`，`action_digest`，`plan_id`（建议与 pending 一致），`ttl_ms`（默认 120000，最大 600000） | **【风险确认】** 登记一条动作级确认授权：绑定 task_id + plan_id + action_id + 动作内容摘要，逐动作、单次消费、过期失效；参数被替换（摘要变化）即自动失效。随后把原计划原样重发即可继续。 |
@@ -78,6 +79,7 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_get_trace` | `limit`（默认 1，最多 5） | 查看最近任务的分段耗时轨迹（action/wait/verify 毫秒数、每步状态与失败原因）。 |
 | `agent_metrics` | `action`（`snapshot` 默认 / `reset`） | 端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、`DEVICE_BUSY`/`STALE_PLAN`/确认授予拒绝次数、重规划次数、技能重放次数，用于改造前后对比。 |
 | `agent_policy_whitelist` | `action`（`list` 默认 / `add` / `remove` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串） | **【风险白名单】** 管理设备端信任应用白名单（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。`add`/`remove`/`clear` 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 `list`。白名单应用处于前台时跳过逐动作风险确认（原风险等级保留审计，结果与审计标 `whitelisted=true`）；`request_confirmation`、`STALE_PLAN`、`DEVICE_BUSY`、防重放与技能重放安全校验不受影响。 |
+| `agent_app_guard` | `action`（`list` 默认 / `set` / `clear`）、`packages`（包名数组，也兼容逗号分隔字符串）、`rule`（`allow` / `confirm` / `user_only`，`set` 必填） | **【应用级护栏】（v1.24）** 按前台应用配置三档规则（SharedPreferences 持久化，仅本机配置，计划/模型不能自声明）。`allow` 照常由 RiskPolicy 判定；`confirm` 该应用前台时操作类动作（`click_node`/`long_click_node`/`input_text`/`scroll`/`tap`/`swipe`）强制逐动作确认，不受白名单与受信任调用方令牌豁免；`user_only` 设备端不自动代操作，计划预检/执行命中时返回 `NEEDS_USER`（附 `needs_user`、`handoff_hint`）交还用户。内置默认：系统设置/权限管理与支付金融类应用为 `user_only`，其余 `allow`。`set`/`clear` 仅主访问令牌或受信任调用方令牌可执行，改动写审计 `app_guard_change`。 |
 
 所有工具由 Shizuku 提供的 shell（或 root）身份执行，底层对应 `screencap -p`、`input tap/swipe/keyevent/text`、`wm size`、`dumpsys window`、`uiautomator dump`。工具调用在服务端串行执行；失败时返回 `isError: true` 和错误说明。
 
@@ -296,7 +298,11 @@ curl -s "$URL" \
 
 **状态版本绑定（P0）**：`based_on_state_version` 必填，取 `agent_get_state` 返回值；`based_on_state_hash` 可选，提供时一并校验。设备端在计划开始时对照当前屏幕状态：若版本/摘要不一致（页面已变化）→ 返回 `STALE_PLAN`，**不执行任何动作**，同时返回 `current_state` 与 `replan_hint`，Planner 必须基于最新状态重新规划。
 主屏应用屏蔽无障碍（控件树为空，如微信）时快照文本来自 OCR，OCR 逐帧识别可能抖动，因此该情况下 `state_hash`/`state_version` 只按前台包名计算（不会因 OCR 文本抖动频繁 `STALE_PLAN`）；页面是否已变化请看 `visible_texts` 或使用 `visible_text` 条件判断。正常控件树应用（如系统设置）仍按前台+可见文本计算指纹。
-每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定；自报 `high` 会升级设备端等级为 `high`，v1.23）。
+每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定；自报 `high` 会升级设备端等级为 `high`，v1.23）、`optional`（v1.24：`true` 时目标不存在 `TARGET_NOT_FOUND` 或候选无法消歧 `AMBIGUOUS_MATCH` 记为 `SKIPPED` 继续后续动作，其他错误不跳过、确认照常）。
+
+**动作效果核实（v1.24）**：主屏无障碍可用时，`launch_app`/`click_node`/`long_click_node`/`input_text`/`scroll`/`tap`/`swipe`/`press_back` 返回成功后会核实效果（`input_text` 回读输入框文本比对；其余观察窗口/内容变化；`wait_until` 观察到界面变化即提前唤醒）。动作结果带 `effect_status`：`confirmed`（核实生效，`verified=true`）、`uncertain`（返回成功但未核实到变化或输入回读不一致，`verified=false`）、`not_checked`（未开启无障碍或虚拟屏等不核实）。`uncertain` 动作列入 `uncertain_actions` 且不自动重试（附 `verification_hint`）：**必须先 `agent_get_state` 核实是否已生效，不要直接原样重放（防重复发送/支付/提交）**。`tap` 在主屏无障碍可用时优先走节点 `performAction`，失败再回退坐标注入。
+
+**应用级护栏交还用户（v1.24）**：计划涉及 `user_only` 应用（默认含系统设置/权限管理/支付金融类，可由 `agent_app_guard` 调整）的动作时，设备端不执行任何动作，直接返回 `final_status=NEEDS_USER`、`needs_user`（动作/前台包/规则/原因）与 `handoff_hint`，请交还用户在手机上手动完成，不要绕过（例如改用坐标 `tap`/`swipe` 点同一应用）；只读观察（`agent_get_state`/`agent_find_node`/截图/条件校验）不受限。
 
 ### 8.2 动作白名单
 
@@ -339,7 +345,7 @@ curl -s "$URL" \
 { "any": [{ "visible_text": "发送" }, { "resource_id": "com.tencent.mm:id/send" }] }
 ```
 
-字段：`visible_text`、`visible_text_contains`、`text_gone`、`resource_id`、`foreground_package`、`foreground_package_not`、`focused_edit`，以及嵌套 `all` / `any`。未知字段会被拒绝，防止条件拼错被静默忽略。
+字段：`visible_text`、`visible_text_contains`、`text_gone`、`text_equals`（v1.24：输入框或可见文本与目标**完全一致**，适合输入回读）、`resource_id`、`foreground_package`、`foreground_package_not`、`focused_edit`，以及嵌套 `all` / `any`。未知字段会被拒绝，防止条件拼错被静默忽略。
 
 ### 8.4 风险与确认（设备端 RiskPolicy，逐动作绑定）
 

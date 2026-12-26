@@ -37,6 +37,7 @@ public final class RuntimeMetrics {
     private static final AtomicLong CONFIRM_DENIED = new AtomicLong();
     private static final AtomicLong REPLAN_EVENTS = new AtomicLong();
     private static final AtomicLong SKILL_REPLAYS = new AtomicLong();
+    private static final AtomicLong UNCERTAIN_ACTIONS = new AtomicLong();
     private static final Deque<Long> TASK_DURATIONS = new ArrayDeque<>();
 
     private RuntimeMetrics() {
@@ -84,6 +85,11 @@ public final class RuntimeMetrics {
 
     public static void recordDeviceBusy() {
         DEVICE_BUSY.incrementAndGet();
+    }
+
+    /** 动作已派发但效果未核实（uncertain）：不判失败但需上游核实，且不自动重放 */
+    public static void recordUncertain() {
+        UNCERTAIN_ACTIONS.incrementAndGet();
     }
 
     public static void recordStalePlan() {
@@ -145,6 +151,7 @@ public final class RuntimeMetrics {
             o.put("confirm_denied", CONFIRM_DENIED.get());
             o.put("replan_events", REPLAN_EVENTS.get());
             o.put("skill_replays", SKILL_REPLAYS.get());
+            o.put("uncertain_actions", UNCERTAIN_ACTIONS.get());
             if (total > 0) {
                 o.put("success_rate", Math.round(TASKS_SUCCESS.get() * 10000.0 / total) / 10000.0);
             }
@@ -199,6 +206,7 @@ public final class RuntimeMetrics {
         CONFIRM_DENIED.set(0);
         REPLAN_EVENTS.set(0);
         SKILL_REPLAYS.set(0);
+        UNCERTAIN_ACTIONS.set(0);
         synchronized (TASK_DURATIONS) {
             TASK_DURATIONS.clear();
         }

@@ -36,6 +36,8 @@ public final class AgentRuntime {
     public static final String ST_CANCELLED = "CANCELLED";
     public static final String ST_STALE_PLAN = "STALE_PLAN";
     public static final String ST_DEVICE_BUSY = "DEVICE_BUSY";
+    /** 应用级护栏判定需用户本人操作（系统设置/权限/支付金融等）：停止并交还用户 */
+    public static final String ST_NEEDS_USER = "NEEDS_USER";
 
     private static final ConcurrentHashMap<String, AtomicBoolean> CANCEL_FLAGS =
             new ConcurrentHashMap<>();
@@ -347,6 +349,8 @@ public final class AgentRuntime {
         AtomicBoolean cancelFlag = new AtomicBoolean(false);
         JSONObject taskRec = new JSONObject();
         JSONArray pendingExpired = new JSONArray();
+        JSONArray uncertainActions = new JSONArray();
+        JSONArray handoffActions = new JSONArray();
         boolean legacyNoBinding = false;
 
         try {
@@ -369,6 +373,7 @@ public final class AgentRuntime {
             String initialFg = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
             putQuiet(ctx, "foreground_package", initialFg);
             putQuiet(ctx, "trusted_package", AgentPolicy.isTrusted(appContext, initialFg));
+            putQuiet(ctx, "app_rule", AppGuard.ruleFor(appContext, initialFg));
             putCaller(ctx);
             // ---- 2) 状态版本绑定校验（过期计划在任何动作执行前拒绝，先于确认提示）
             legacyNoBinding = plan.basedOnStateVersion < 0;
@@ -398,6 +403,7 @@ public final class AgentRuntime {
 
             // ---- 3) 设备端风险策略：逐动作预检（模型 risk 与 plan.confirmed 均不能放行）
             JSONArray pending = new JSONArray();
+            JSONArray handoff = handoffActions;
             String preFg = initialFg;
             for (int i = 0; i < plan.actions.size(); i++) {
                 AgentModels.Action a = plan.actions.get(i);
@@ -411,8 +417,22 @@ public final class AgentRuntime {
                 JSONObject preCtx = new JSONObject();
                 putQuiet(preCtx, "foreground_package", preFg);
                 putQuiet(preCtx, "trusted_package", AgentPolicy.isTrusted(appContext, preFg));
+                putQuiet(preCtx, "app_rule", AppGuard.ruleFor(appContext, preFg));
                 putCaller(preCtx);
                 RiskPolicy.Decision d = RiskPolicy.evaluate(a, preCtx);
+                if (d.handoffToUser) {
+                    JSONObject h = new JSONObject();
+                    putQuiet(h, "task_id", taskId);
+                    putQuiet(h, "plan_id", planId);
+                    putQuiet(h, "action_id", a.id);
+                    putQuiet(h, "type", a.type);
+                    putQuiet(h, "foreground_package", preFg);
+                    putQuiet(h, "app_rule", d.appRule);
+                    putQuiet(h, "reasons", new JSONArray(d.reasons));
+                    putQuiet(h, "action_summary", RiskPolicy.summary(a));
+                    handoff.put(h);
+                    continue;
+                }
                 if (!d.requiresConfirmation) {
                     continue;
                 }
@@ -441,6 +461,20 @@ public final class AgentRuntime {
                 putQuiet(p, "reason", a.reason == null ? "" : a.reason);
                 putQuiet(p, "summary", a.summary == null ? "" : a.summary);
                 pending.put(p);
+            }
+            // 应用级护栏 user_only：存在需用户本人操作的应用动作时，计划不进入执行，直接交还用户
+            if (handoff.length() > 0) {
+                finalStatus = ST_NEEDS_USER;
+                finalError = "应用级护栏判定 " + handoff.length()
+                        + " 个动作涉及需用户本人操作的应用（user_only：系统设置/权限/支付金融等），设备端不自动代操作，已交还用户";
+                AuditLog.write("needs_user", new JSONObject()
+                        .put("task_id", taskId).put("plan_id", planId)
+                        .put("actions", handoff).put("phase", "precheck"));
+                JSONObject o = planResult(taskId, plan, finalStatus, results, null, display);
+                o.put("error", finalError);
+                o.put("needs_user", handoff);
+                o.put("handoff_hint", handoffHint());
+                return o;
             }
             if (pending.length() > 0) {
                 finalStatus = "NEED_CONFIRMATION";
@@ -556,9 +590,42 @@ public final class AgentRuntime {
                 JSONObject actx = new JSONObject();
                 putQuiet(actx, "foreground_package", fgNow);
                 putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
+                putQuiet(actx, "app_rule", AppGuard.ruleFor(appContext, fgNow));
                 putCaller(actx);
                 RiskPolicy.Decision decision = RiskPolicy.evaluate(a, actx);
                 String digest = RiskPolicy.actionDigest(a);
+
+                // 应用级护栏 user_only：运行中前台落入需用户本人操作的应用（如用户刚切到系统设置/支付页），
+                // 不派发该动作，直接停止并把控制权交还用户。
+                if (decision.handoffToUser) {
+                    String msg = "应用级护栏：前台应用「" + fgNow + "」需用户本人操作（user_only），"
+                            + "设备端不自动执行 " + a.type + "，已停止并交还用户";
+                    JSONObject h = new JSONObject();
+                    putQuiet(h, "task_id", taskId);
+                    putQuiet(h, "plan_id", planId);
+                    putQuiet(h, "action_id", a.id);
+                    putQuiet(h, "type", a.type);
+                    putQuiet(h, "foreground_package", fgNow);
+                    putQuiet(h, "app_rule", decision.appRule);
+                    putQuiet(h, "reason", msg);
+                    putQuiet(h, "action_summary", RiskPolicy.summary(a));
+                    handoff.put(h);
+                    step.status = "NEEDS_USER";
+                    step.error = msg;
+                    trace.steps.add(step);
+                    JSONObject nr = AgentModels.result(taskId, a, "NEEDS_USER",
+                            System.currentTimeMillis(), 0, null, msg);
+                    putQuiet(nr, "policy_risk", decision.level);
+                    putQuiet(nr, "handoff_to_user", true);
+                    results.put(nr);
+                    finalStatus = ST_NEEDS_USER;
+                    finalError = a.id + "：" + msg;
+                    AuditLog.write("needs_user", new JSONObject()
+                            .put("task_id", taskId).put("plan_id", planId)
+                            .put("action_id", a.id).put("type", a.type)
+                            .put("foreground_package", fgNow).put("phase", "run"));
+                    break;
+                }
 
                 // request_confirmation：设备侧确认流（通知按钮 / agent_confirm_task）
                 if ("request_confirmation".equals(a.type)) {
@@ -647,11 +714,13 @@ public final class AgentRuntime {
                     }
                 }
 
-                // 执行（含重试；有副作用的动作强制不自动重试，避免重复发送/支付）
+                // 执行（含重试；有副作用的动作强制不自动重试，避免重复发送/支付；
+                // 动作效果未核实（uncertain）时同样不自动重试，避免重复产生副作用）
                 ActionDispatcher.DispatchResult dr = null;
                 int attempt = 0;
                 int maxAttempts = Math.max(1, a.retry.maxAttempts);
                 boolean retryCapped = false;
+                boolean retryBlockedUncertain = false;
                 if (decision.sideEffect && maxAttempts > 1) {
                     maxAttempts = 1;
                     retryCapped = true;
@@ -662,13 +731,30 @@ public final class AgentRuntime {
                         break;
                     }
                     dr = dispatcher.dispatch(a, cancelled);
-                    boolean retryable = "FAILED".equals(dr.status) || "TIMEOUT".equals(dr.status);
+                    boolean uncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
+                    boolean retryable = ("FAILED".equals(dr.status) || "TIMEOUT".equals(dr.status))
+                            && !uncertain;
                     if (!retryable || attempt >= maxAttempts) {
+                        if (uncertain && attempt < maxAttempts) {
+                            retryBlockedUncertain = true;
+                        }
                         break;
                     }
                     if (a.retry.backoffMs > 0) {
                         Thread.sleep(a.retry.backoffMs);
                     }
+                }
+                // 可选步骤（optional）：目标不存在或候选无法消歧时记为 SKIPPED，不使整份计划失败
+                boolean optionalSkipped = false;
+                if (dr != null && a.optional
+                        && (ActionDispatcher.S_TARGET_NOT_FOUND.equals(dr.status)
+                        || ActionDispatcher.S_AMBIGUOUS_MATCH.equals(dr.status))) {
+                    optionalSkipped = true;
+                    dr.status = "SKIPPED";
+                    dr.effectStatus = ActionDispatcher.EFFECT_NOT_CHECKED;
+                    dr.error = null;
+                    dr.note = (dr.note == null || dr.note.isEmpty() ? "" : dr.note + "；")
+                            + "可选步骤已跳过（" + (a.type == null ? "?" : a.type) + "：目标不存在或无法唯一确定）";
                 }
                 step.actionMs = dr == null ? 0 : dr.durationMs;
                 step.status = dr == null ? "CANCELLED" : dr.status;
@@ -719,6 +805,33 @@ public final class AgentRuntime {
                 if (retryCapped) {
                     putQuiet(actionResult, "retry_capped", true);
                 }
+                if (retryBlockedUncertain) {
+                    putQuiet(actionResult, "retry_blocked_uncertain", true);
+                }
+                if (optionalSkipped) {
+                    putQuiet(actionResult, "optional_skipped", true);
+                }
+                // 动作效果核实结果（v1.24）：成功 ≠ 已生效；未核实时标记 uncertain 并提示上游先核实再决定是否重规划
+                boolean effectUncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
+                if (ActionDispatcher.EFFECT_CONFIRMED.equals(dr.effectStatus)) {
+                    putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_CONFIRMED);
+                    putQuiet(actionResult, "verified", true);
+                    if (dr.effectDetail != null && !dr.effectDetail.isEmpty()) {
+                        putQuiet(actionResult, "effect_detail", dr.effectDetail);
+                    }
+                } else if (effectUncertain) {
+                    putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_UNCERTAIN);
+                    putQuiet(actionResult, "verified", false);
+                    putQuiet(actionResult, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
+                    JSONObject u = new JSONObject();
+                    putQuiet(u, "action_id", a.id);
+                    putQuiet(u, "type", a.type);
+                    putQuiet(u, "status", dr.status);
+                    putQuiet(u, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
+                    putQuiet(u, "action_summary", RiskPolicy.summary(a));
+                    uncertainActions.put(u);
+                    RuntimeMetrics.recordUncertain();
+                }
                 if (dr.note != null && !dr.note.isEmpty()) {
                     putQuiet(actionResult, "note", dr.note);
                 }
@@ -747,8 +860,14 @@ public final class AgentRuntime {
                         .put("policy_reasons", new JSONArray(decision.reasons))
                         .put("args", AuditLog.sanitizeArgs(a.args))
                         .put("retry_capped", retryCapped)
+                        .put("effect_status", dr.effectStatus == null ? "" : dr.effectStatus)
+                        .put("optional_skipped", optionalSkipped)
                         .put("error", dr.error == null ? "" : dr.error));
 
+                // 可选步骤命中缺失目标：已记 SKIPPED，继续后续动作（不触发失败策略）
+                if (optionalSkipped) {
+                    continue;
+                }
                 if (!"SUCCESS".equals(dr.status)) {
                     // 失败策略：停止并给出重规划依据
                     finalStatus = dr.status;
@@ -847,6 +966,16 @@ public final class AgentRuntime {
             out.put("confirm_hint", "执行过程中动作级确认授权失效（过期或已被使用）："
                     + "请重新调用 agent_confirm_action 后再原样重发本计划。");
         }
+        if (handoffActions.length() > 0) {
+            out.put("needs_user", handoffActions);
+            out.put("handoff_hint", handoffHint());
+        }
+        if (uncertainActions.length() > 0) {
+            out.put("uncertain_actions", uncertainActions);
+            out.put("verification_hint", "以下动作返回成功但未核实到界面变化或输入回读不一致（effect_status=uncertain）："
+                    + "请先调用 agent_get_state 核实该步是否真的生效，确认未生效再重新规划；"
+                    + "不要直接原样重发（可能重复发送/支付/提交）。");
+        }
         if (!images.isEmpty()) {
             JSONArray imgArr = new JSONArray();
             for (String img : images) {
@@ -867,11 +996,24 @@ public final class AgentRuntime {
                             + "请改用 current_state.visible_items 的 center_x/center_y 执行 tap 动作，"
                             + "并用 visible_text 条件验证；不要因控件树为空或找不到控件而停止任务。";
                 }
+                if (uncertainActions.length() > 0) {
+                    hint += "另有 " + uncertainActions.length() + " 个动作已派发但效果未核实（uncertain_actions）："
+                            + "先依据 current_state / 可见文本确认它们是否已生效，不要直接重放（可能重复发送/支付）。";
+                }
                 out.put("replan_hint", hint);
             } catch (Throwable ignored) {
             }
         }
         return out;
+    }
+
+    /** 应用级护栏 NEEDS_USER 的统一提示（交还用户，不绕过自动操作） */
+    private static String handoffHint() {
+        return "应用级护栏判定该计划涉及需用户本人操作的应用（user_only：系统设置/权限管理/支付金融等），"
+                + "设备端已停止并交还用户：请把 needs_user 中的动作/原因展示给用户，由用户在手机上自行完成这几步；"
+                + "不要继续自动操作，也不要绕过（如改用坐标 tap/swipe 点按同一应用）。"
+                + "若用户明确要求 AI 操作该应用，可在手机端调用 agent_app_guard(action=set, packages=[...], rule=confirm 或 allow) "
+                + "调整护栏后重新规划（仅主令牌或受信任调用方令牌可改）。";
     }
 
     private static JSONArray policySummaryJson(AgentModels.ActionPlan plan, JSONObject ctx,
@@ -890,6 +1032,7 @@ public final class AgentRuntime {
                     JSONObject ac = new JSONObject();
                     putQuiet(ac, "foreground_package", fg);
                     putQuiet(ac, "trusted_package", AgentPolicy.isTrusted(appContext, fg));
+                    putQuiet(ac, "app_rule", AppGuard.ruleFor(appContext, fg));
                     putCaller(ac);
                     RiskPolicy.Decision d = RiskPolicy.evaluate(a, ac);
                     JSONObject o = new JSONObject();
@@ -897,6 +1040,12 @@ public final class AgentRuntime {
                             .put("policy_risk", d.level)
                             .put("side_effect", d.sideEffect)
                             .put("requires_confirmation", d.requiresConfirmation);
+                    if (d.appRule != null && !AppGuard.RULE_ALLOW.equals(d.appRule)) {
+                        o.put("app_rule", d.appRule);
+                    }
+                    if (d.handoffToUser) {
+                        o.put("handoff_to_user", true);
+                    }
                     if (d.modelRisk != null && !d.modelRisk.isEmpty()) {
                         o.put("model_risk", d.modelRisk);
                     }

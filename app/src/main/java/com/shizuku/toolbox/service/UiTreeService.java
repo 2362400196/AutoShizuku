@@ -160,6 +160,119 @@ public class UiTreeService extends AccessibilityService {
         return best;
     }
 
+    /**
+     * 无障碍优先派发：按屏幕坐标找到包含该点的最深节点，沿父链向上找可点击（或可长按）的祖先并执行
+     * ACTION_CLICK / ACTION_LONG_CLICK。返回 true 表示无障碍已接受该动作（无需再走 input 坐标注入）；
+     * 无障碍未连接、坐标处没有可点击节点或系统拒绝时返回 false，由调用方回退 input tap/swipe。
+     */
+    public static boolean clickAt(int x, int y, boolean longClick, long timeoutMs) {
+        final UiTreeService s = instance;
+        if (s == null) {
+            return false;
+        }
+        final java.util.concurrent.atomic.AtomicBoolean ok =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final CountDownLatch latch = new CountDownLatch(1);
+        MAIN.post(() -> {
+            AccessibilityNodeInfo root = null;
+            AccessibilityNodeInfo cur = null;
+            try {
+                root = s.getRootInActiveWindow();
+                if (root == null) {
+                    return;
+                }
+                cur = findDeepest(root, x, y);
+                for (int up = 0; cur != null && up < 5; up++) {
+                    boolean target = longClick ? cur.isLongClickable() : cur.isClickable();
+                    if (!target) {
+                        break;
+                    }
+                    int action = longClick
+                            ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                            : AccessibilityNodeInfo.ACTION_CLICK;
+                    if (cur.performAction(action)) {
+                        ok.set(true);
+                        break;
+                    }
+                    // 当前节点拒绝动作：继续向上找可响应祖先
+                    AccessibilityNodeInfo parent = cur.getParent();
+                    if (parent == null || parent == root) {
+                        break;
+                    }
+                    try {
+                        cur.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                    cur = parent;
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    if (cur != null && cur != root) cur.recycle();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    if (root != null) root.recycle();
+                } catch (Throwable ignored) {
+                }
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(Math.max(100L, timeoutMs), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return ok.get();
+    }
+
+    /**
+     * 读取当前获得输入焦点的控件文本（动作后回读校验用，如 input_text 是否真的写进输入框）。
+     * 无障碍未连接、没有焦点输入框或文本为空时返回 null 或 ""；超时返回 null。
+     */
+    public static String focusedInputText(long timeoutMs) {
+        final UiTreeService s = instance;
+        if (s == null) {
+            return null;
+        }
+        final AtomicReference<String> out = new AtomicReference<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        MAIN.post(() -> {
+            AccessibilityNodeInfo root = null;
+            AccessibilityNodeInfo focus = null;
+            try {
+                root = s.getRootInActiveWindow();
+                if (root != null) {
+                    focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                    if (focus != null) {
+                        CharSequence t = focus.getText();
+                        if (t == null) {
+                            t = focus.getContentDescription();
+                        }
+                        out.set(t == null ? "" : t.toString());
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try {
+                    if (focus != null) focus.recycle();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    if (root != null) root.recycle();
+                } catch (Throwable ignored) {
+                }
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(Math.max(100L, timeoutMs), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return out.get();
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();

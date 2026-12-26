@@ -198,14 +198,21 @@ public final class PlanValidator {
                 {"capture_screen", "quality, maxWidth"},
                 {"request_confirmation", "reason, summary（确认门：暂停计划弹设备通知等用户确认）"},
                 {"_plan_fields", "based_on_state_version（来自 agent_get_state 的 state_version，过期返回 STALE_PLAN）、"
-                        + "based_on_state_hash（可选）、risk（仅提示，设备端按 RiskPolicy 独立判定，不能降级）"}
+                        + "based_on_state_hash（可选）、risk（仅提示，设备端按 RiskPolicy 独立判定，不能降级）"},
+                {"_action_fields", "id, type, args, selector?, precondition?, postcondition?, timeout_ms?, retry?, on_failure?, risk?, "
+                        + "optional（true=目标缺失或候选无法消歧时记为 SKIPPED 继续后续动作；其他错误不跳过、确认照常）"}
         };
         for (String[] row : table) {
             sb.append("· ").append(row[0]).append("：").append(row[1]).append('\n');
         }
         sb.append("风险确认（设备端 RiskPolicy）：发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high，"
                 + "逐动作确认（agent_confirm_action 绑定 task_id+plan_id+action_id+action_digest+有效期，单次有效）；"
-                + "通用 click_node / tap / swipe 至少 medium，不按低风险处理。");
+                + "通用 click_node / tap / swipe 至少 medium，不按低风险处理。\n"
+                + "动作效果核实：主屏无障碍可用时动作返回成功后会核实效果（输入框回读/窗口变化），结果带 effect_status"
+                + "（confirmed / uncertain / not_checked）；uncertain 会列入 uncertain_actions 且不自动重试——必须先 agent_get_state 核实再决定，不要直接重放。\n"
+                + "应用级护栏（AppGuard）：系统设置/权限管理与支付金融类应用默认 user_only，命中计划返回 NEEDS_USER（needs_user / handoff_hint）交还用户；"
+                + "可按包名改 confirm（每步确认，不受白名单/受信任令牌豁免）或 allow（agent_app_guard 管理）。\n"
+                + "条件额外支持 text_equals（输入框或可见文本完全一致）；成功计划自动录制为技能草稿（review_state=draft），由用户审阅后用 agent_skill_adopt 收下或丢弃。");
         JSONArray arr = new JSONArray();
         for (String t : AgentModels.ACTION_WHITELIST) arr.put(t);
         return sb.toString();

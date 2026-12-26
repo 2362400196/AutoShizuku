@@ -119,13 +119,15 @@ public final class AgentModels {
         public String foregroundPackage;
         public String foregroundPackageNot;
         public boolean focusedEdit;           // 存在获得焦点的 EditText
+        /** 与输入框/屏幕上的某条文本完全一致（trim 后相等；确认输入框回读或精确文案） */
+        public String textEquals;
         public List<Condition> all;
         public List<Condition> any;
 
         public boolean isEmpty() {
             return visibleText == null && visibleTextContains == null && textGone == null
                     && resourceId == null && foregroundPackage == null
-                    && foregroundPackageNot == null && !focusedEdit
+                    && foregroundPackageNot == null && !focusedEdit && textEquals == null
                     && (all == null || all.isEmpty()) && (any == null || any.isEmpty());
         }
 
@@ -139,6 +141,7 @@ public final class AgentModels {
                 if (foregroundPackage != null) o.put("foreground_package", foregroundPackage);
                 if (foregroundPackageNot != null) o.put("foreground_package_not", foregroundPackageNot);
                 if (focusedEdit) o.put("focused_edit", true);
+                if (textEquals != null) o.put("text_equals", textEquals);
                 if (all != null && !all.isEmpty()) {
                     JSONArray arr = new JSONArray();
                     for (Condition c : all) arr.put(c.toJson());
@@ -179,6 +182,11 @@ public final class AgentModels {
         public String risk = "low";
         public String reason;                // request_confirmation 用
         public String summary;               // request_confirmation 用
+        /**
+         * 可选步骤（v1.24）：目标不存在（TARGET_NOT_FOUND）或多个候选无法消歧（AMBIGUOUS_MATCH）时
+         * 记为 SKIPPED 并继续后续动作，不使整份计划失败；其他错误不跳过，安全确认照常生效。
+         */
+        public boolean optional;
 
         /** 序列化为动作对象（摘要/轨迹保存用，字段稳定） */
         public JSONObject toJson() {
@@ -197,6 +205,7 @@ public final class AgentModels {
                 }
                 o.put("on_failure", onFailure);
                 o.put("risk", risk);
+                if (optional) o.put("optional", true);
                 if (reason != null && !reason.isEmpty()) o.put("reason", reason);
                 if (summary != null && !summary.isEmpty()) o.put("summary", summary);
             } catch (Exception ignored) {
@@ -348,6 +357,7 @@ public final class AgentModels {
         }
         action.reason = a.optString("reason", "");
         action.summary = a.optString("summary", "");
+        action.optional = a.optBoolean("optional", false);
         return action;
     }
 
@@ -388,6 +398,7 @@ public final class AgentModels {
         c.foregroundPackage = optTrim(o, "foreground_package");
         c.foregroundPackageNot = optTrim(o, "foreground_package_not");
         c.focusedEdit = o.optBoolean("focused_edit", false);
+        c.textEquals = optTrim(o, "text_equals");
         JSONArray all = o.optJSONArray("all");
         if (all != null) {
             c.all = new ArrayList<>();
@@ -414,7 +425,7 @@ public final class AgentModels {
         List<String> known = new ArrayList<>();
         Collections.addAll(known, "visible_text", "visible_text_contains", "text_gone",
                 "resource_id", "foreground_package", "foreground_package_not",
-                "focused_edit", "all", "any");
+                "focused_edit", "text_equals", "all", "any");
         java.util.Iterator<String> keys = o.keys();
         while (keys.hasNext()) {
             String k = keys.next();

@@ -649,7 +649,10 @@ public final class TrajectoryStore {
         o.put("params", new JSONArray(c.getString(c.getColumnIndexOrThrow("params"))));
         o.put("verify", new JSONObject(c.getString(c.getColumnIndexOrThrow("verify"))));
         o.put("notes", c.getString(c.getColumnIndexOrThrow("notes")));
-        o.put("source", c.getString(c.getColumnIndexOrThrow("source")));
+        String source = c.getString(c.getColumnIndexOrThrow("source"));
+        o.put("source", source);
+        // 审阅状态：recorded 自动录制即技能草稿，待用户收下/丢弃；taught 为已采纳的长期技能
+        o.put("review_state", "recorded".equals(source) ? "draft" : "adopted");
         o.put("auto_reset_retry", c.getInt(c.getColumnIndexOrThrow("auto_reset_retry")) == 1);
         o.put("success_count", c.getInt(c.getColumnIndexOrThrow("success_count")));
         o.put("fail_count", c.getInt(c.getColumnIndexOrThrow("fail_count")));
@@ -705,6 +708,73 @@ public final class TrajectoryStore {
         } catch (Exception e) {
             return def;
         }
+    }
+
+    /**
+     * 把自动录制（source=recorded）的技能草稿转为长期 taught 技能（用户审阅收下，v1.24）：
+     * 保留 steps/params/verify/precondition，取消 7 天保留期（expires_ms=0），版本号 +1 并重置重放计数/熔断。
+     *
+     * @param draftId      草稿 skill_id（recorded/...）
+     * @param newSkillId   可选：转正后的 skill_id（为空则沿用 draftId 原 id 转正）
+     * @param intentDesc   可选：用户修订后的意图描述
+     * @param autoResetRetry 是否允许无副作用技能失败后自动冷启动重跑
+     * @return 转正后的技能摘要（含 skill_id / version / source）
+     */
+    public JSONObject adoptRecorded(String draftId, String newSkillId, String intentDesc,
+                                    boolean autoResetRetry) throws Exception {
+        JSONObject draft = getSkillWithSteps(draftId);
+        if (draft == null) {
+            throw new IllegalArgumentException("草稿不存在：" + draftId);
+        }
+        String id = newSkillId == null ? "" : newSkillId.trim();
+        if (id.isEmpty()) {
+            id = draftId;
+        }
+        if (!id.equals(draftId) && getSkill(id) != null) {
+            throw new IllegalArgumentException("目标 skill_id 已存在：" + id + "（请换一个 skill_id，或直接使用原草稿 id 转正）");
+        }
+        long now = System.currentTimeMillis();
+        JSONObject adopted = new JSONObject(draft.toString());
+        adopted.put("skill_id", id);
+        adopted.put("source", "taught");
+        adopted.put("expires_ms", 0L);
+        adopted.put("auto_reset_retry", autoResetRetry);
+        if (intentDesc != null && !intentDesc.trim().isEmpty()) {
+            adopted.put("intent_desc", intentDesc.trim());
+        }
+        String notes = draft.optString("notes", "");
+        adopted.put("notes", (notes.isEmpty() ? "" : notes + "；")
+                + "用户审阅通过（" + now + "），转为长期 taught 技能");
+        adopted.put("version", draft.optInt("version", 1));
+        adopted.put("replay_count", 0);
+        adopted.put("fail_streak", 0);
+        if (!id.equals(draftId)) {
+            upsertSkill(adopted);
+            deleteSkill(draftId);
+        } else {
+            // 同一 id：直接更新不会递增版本；手工 +1 并重置统计，视为新版本
+            ContentValues cv = new ContentValues();
+            cv.put("source", "taught");
+            cv.put("expires_ms", 0L);
+            cv.put("auto_reset_retry", autoResetRetry ? 1 : 0);
+            cv.put("intent_desc", adopted.optString("intent_desc", draft.optString("intent_desc", "")));
+            cv.put("notes", adopted.optString("notes", ""));
+            cv.put("version", draft.optInt("version", 1) + 1);
+            cv.put("replay_count", 0);
+            cv.put("fail_streak", 0);
+            cv.put("updated_ms", now);
+            helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
+        }
+        JSONObject saved = getSkill(id);
+        JSONObject out = new JSONObject();
+        out.put("skill_id", id);
+        out.put("source", "taught");
+        out.put("review_state", "adopted");
+        out.put("version", saved == null ? 1 : saved.optInt("version", 1));
+        out.put("params", adopted.optJSONArray("params") == null ? new JSONArray() : adopted.optJSONArray("params"));
+        out.put("steps", adopted.optJSONArray("steps") == null ? 0 : adopted.optJSONArray("steps").length());
+        out.put("renamed_from", id.equals(draftId) ? "" : draftId);
+        return out;
     }
 
     /** getSkill 附带 steps（列表不返回，避免大响应） */

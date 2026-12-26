@@ -19,6 +19,7 @@ import com.shizuku.toolbox.ShizukuState;
 import com.shizuku.toolbox.agent.ActionGrants;
 import com.shizuku.toolbox.agent.AgentModels;
 import com.shizuku.toolbox.agent.AgentPolicy;
+import com.shizuku.toolbox.agent.AppGuard;
 import com.shizuku.toolbox.agent.AgentRuntime;
 import com.shizuku.toolbox.agent.AuditLog;
 import com.shizuku.toolbox.agent.CallerContext;
@@ -113,6 +114,13 @@ public final class McpCore {
                     + "设备本机可用 agent_policy_whitelist 为指定应用包名配置信任白名单（仅本机持久化配置，计划与模型不能自声明）："
                     + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true（add/remove/clear 仅主令牌或受信任调用方令牌可执行，未受信任调用方只能 list）；"
                     + "request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能安全校验不受白名单影响。"
+                    + "应用级护栏（agent_app_guard）：系统设置/权限管理与支付金融类应用默认 user_only（不自动代操作），"
+                    + "计划命中时返回 NEEDS_USER（needs_user/handoff_hint）交还用户手动完成，不要绕过（如改用坐标点按）；"
+                    + "也可按包名设 confirm（该应用前台时操作类动作强制逐动作确认，不受白名单/受信任令牌豁免）或 allow。"
+                    + "动作效果核实：主屏无障碍可用时动作返回成功后会核实效果（输入框回读/窗口变化），结果带 effect_status（confirmed/uncertain）；"
+                    + "uncertain 表示已派发但未核实到变化，会列入 uncertain_actions 且不自动重试——必须先 agent_get_state 核实，不要直接重放（防重复发送/支付）。"
+                    + "计划动作可带 optional=true（目标缺失或候选无法消歧时记为 SKIPPED 继续后续动作）；条件支持 text_equals（输入框/可见文本完全一致，适合确认输入回读）。"
+                    + "计划成功自动录制的 recorded 轨迹即技能草稿（review_state=draft）：请向用户展示并询问是否收下——收下用 agent_skill_adopt(draft_id, action=accept)（可带改写后的 intent_desc/skill_id），用户不要则用 agent_skill_adopt(draft_id, action=discard) 丢弃；未征得用户同意不要自动转正。"
                     + "另外 MCP 连接按访问令牌区分调用方：App「设置」页可创建多个「调用方令牌」（如模型A、模型B）并分别设置信任开关；"
                     + "使用受信任令牌的请求跳过逐动作风险确认（动作结果/审计标记 trusted_caller=true、caller=名称）；"
                     + "主令牌与未受信任令牌/未鉴权调用方 fail-closed：计划内除 low（只读/launch_app/press_back）外的动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION 需逐动作确认；"
@@ -388,13 +396,13 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/all/any)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 逐动作确认后原样重发（模型自报 risk=high 会被设备端升级为 high）；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。动作可带 optional=true：目标不存在或候选无法唯一消歧时记为 SKIPPED 并继续后续动作（其他错误不跳过，高风险/中风险确认照常生效）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/text_equals/all/any；text_equals 表示输入框内容或可见文本中存在完全一致的一条，适合确认输入回读)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。动作结果带 effect_status：主屏无障碍可用时派发后会自动核实效果（输入框回读/窗口变化=confirmed；返回成功但未观察到变化=uncertain，并列入 uncertain_actions 且不自动重试，请先 agent_get_state 核实再决定是否重规划，不要直接重放）。应用级护栏（agent_app_guard）命中 user_only 的应用（系统设置/权限/支付金融等）时计划不执行并返回 NEEDS_USER（needs_user/handoff_hint），交还用户手动操作；confirm 应用的操作类动作强制逐动作确认。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 逐动作确认后原样重发（模型自报 risk=high 会被设备端升级为 high）；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"plan\": {"
             + "        \"type\": \"object\","
-            + "        \"description\": \"ActionPlan JSON：{protocol_version:'1.0', task_id, plan_id, goal, based_on_state_version, based_on_state_hash?, actions:[{id,type,args,selector?,precondition?,postcondition?,timeout_ms?,retry?,on_failure?,risk?}], completion?}\","
+            + "        \"description\": \"ActionPlan JSON：{protocol_version:'1.0', task_id, plan_id, goal, based_on_state_version, based_on_state_hash?, actions:[{id,type,args,selector?,precondition?,postcondition?,timeout_ms?,retry?,on_failure?,risk?,optional?}], completion?}\","
             + "        \"properties\": {"
             + "          \"protocol_version\": {\"type\": \"string\", \"const\": \"1.0\"},"
             + "          \"task_id\": {\"type\": \"string\"},"
@@ -487,6 +495,21 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_skill_adopt\","
+            + "  \"description\": \"【技能草稿审阅】把自动录制的技能草稿（recorded，review_state=draft）按用户意愿处理：action=accept 收下并转为长期 taught 技能（去掉 7 天保留期、版本 +1、重置重放计数与熔断）；action=discard 不要并删除草稿。请先向用户展示草稿的意图/步骤/参数并征得同意再调用；用户要求修改时可用 intent_desc 改写意图或改用 agent_skill_save 教入修订版。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"draft_id\": {\"type\": \"string\", \"description\": \"草稿 id（recording.skill_id，形如 recorded/<plan_id>）\"},"
+            + "      \"action\": {\"type\": \"string\", \"enum\": [\"accept\", \"discard\"], \"description\": \"accept=收下转正；discard=丢弃删除\"},"
+            + "      \"skill_id\": {\"type\": \"string\", \"description\": \"可选：accept 时改用的新 skill_id（默认沿用草稿 id 转正）\"},"
+            + "      \"intent_desc\": {\"type\": \"string\", \"description\": \"可选：accept 时用户修订后的意图描述\"},"
+            + "      \"auto_reset_retry\": {\"type\": \"boolean\", \"description\": \"可选：收下后是否允许失败自动冷启动重跑一次（含副作用动作的技能仍不会自动重跑）\"}"
+            + "    },"
+            + "    \"required\": [\"draft_id\", \"action\"]"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_get_state\","
             + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、state_version（状态版本，内容不变则复用同一版本，内容变化才递增）、state_hash（内容指纹）与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，并把 state_version 原样填入计划的 based_on_state_version。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；主屏应用屏蔽无障碍时（如微信，控件树只有空节点）自动改用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y）、text_source=ocr、a11y_tree_empty=true 与 hint——这只是控件树不可读，不代表页面空白，可用 visible_items 坐标 tap 或 visible_text 条件继续规划；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
@@ -536,8 +559,20 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_app_guard\","
+            + "  \"description\": \"【应用级操作护栏】按应用包名配置三档规则（SharedPreferences 持久化，仅本机配置）：allow=照常按 RiskPolicy 判定；confirm=该应用处于前台时所有操作类动作（点击/长按/输入/滚动/点按/滑动）强制逐动作确认，不受信任白名单/受信任调用方令牌豁免；user_only=不自动代操作，计划直接返回 NEEDS_USER 交还用户（适用于系统设置/权限管理/支付金融等）。内置默认：系统设置/权限控制器/安全中心与支付金融类应用为 user_only；可由用户显式覆盖。action=list 查看（默认）；set 需配合 packages 与 rule；clear 清除指定包名覆盖或（不传 packages 时）全部覆盖。set/clear 仅主访问令牌或受信任调用方令牌可执行。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"action\": {\"type\": \"string\", \"enum\": [\"list\", \"set\", \"clear\"], \"description\": \"默认 list 查看；set 设置规则；clear 清除显式覆盖\"},"
+            + "      \"packages\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"应用包名列表（也兼容逗号分隔字符串）；set 必填，clear 省略表示清除全部显式覆盖\"},"
+            + "      \"rule\": {\"type\": \"string\", \"enum\": [\"allow\", \"confirm\", \"user_only\"], \"description\": \"set 时必填：目标规则\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_verify_condition\","
-            + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / all / any。用于确认上一步操作是否真的生效。支持 display 参数（virtual=虚拟屏：可用 visible_text/foreground_package，文本来自 OCR；resource_id/focused_edit 不可用）。\","
+            + "  \"description\": \"本地验证一个状态条件（不执行任何操作、不调模型）：condition 支持 visible_text / visible_text_contains / text_gone / resource_id / foreground_package / foreground_package_not / focused_edit / text_equals（输入框或可见文本完全一致）/ all / any。用于确认上一步操作是否真的生效。支持 display 参数（virtual=虚拟屏：可用 visible_text/foreground_package，文本来自 OCR；resource_id/focused_edit 不可用）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -692,6 +727,8 @@ public final class McpCore {
                     content = toolAgentMetrics(args);
                 } else if ("agent_policy_whitelist".equals(name)) {
                     content = toolAgentPolicyWhitelist(args);
+                } else if ("agent_app_guard".equals(name)) {
+                    content = toolAgentAppGuard(args);
                 } else if ("agent_task_status".equals(name)) {
                     content = toolAgentTaskStatus(args);
                 } else if ("agent_get_trace".equals(name)) {
@@ -708,6 +745,8 @@ public final class McpCore {
                     content = toolAgentSkillDelete(args);
                 } else if ("agent_skill_cleanup".equals(name)) {
                     content = toolAgentSkillCleanup(args);
+                } else if ("agent_skill_adopt".equals(name)) {
+                    content = toolAgentSkillAdopt(args);
                 } else {
                     throw new ToolFailure("未知工具：" + name);
                 }
@@ -1362,8 +1401,16 @@ public final class McpCore {
                     if (rec.has("params")) brief.put("params", rec.optJSONArray("params"));
                     if (rec.has("expires_ms")) brief.put("expires_ms", rec.optLong("expires_ms", 0));
                     if (rec.has("note")) brief.put("note", rec.optString("note"));
+                    brief.put("review_state", "draft");
                     if (rec.has("error")) brief.put("error", rec.optString("error"));
                     out.put("recording", brief);
+                    if (rec.optBoolean("saved", false)) {
+                        String sid = rec.optString("skill_id", "");
+                        out.put("draft_hint", "本次成功计划已自动录制为技能草稿 " + sid
+                                + "（review_state=draft，7 天内可审阅）：请向用户展示其意图/步骤/参数并征得同意——"
+                                + "收下用 agent_skill_adopt(draft_id=\"" + sid + "\", action=accept)（可带改写后的 intent_desc/skill_id），"
+                                + "用户不要则用 agent_skill_adopt(draft_id=\"" + sid + "\", action=discard) 丢弃；未征得用户同意不要自动转正。");
+                    }
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "recordRun failed", t);
@@ -1676,6 +1723,9 @@ public final class McpCore {
                     .append("/失败").append(s.optInt("fail_count", 0))
                     .append(" 重放").append(s.optInt("replay_count", 0)).append('/').append(maxR)
                     .append(" 连败").append(s.optInt("fail_streak", 0)).append('/').append(maxF);
+            if ("draft".equals(s.optString("review_state", ""))) {
+                sb.append(" 草稿待审阅");
+            }
             if (s.optBoolean("redacted", false)) {
                 sb.append(" 已脱敏");
             }
@@ -1694,7 +1744,9 @@ public final class McpCore {
             sb.append('\n');
         }
         sb.append("用 agent_skill_run 执行（需 params），agent_skill_save 教入/覆盖，agent_skill_delete 删除，");
-        sb.append("agent_skill_cleanup 清理过期/超量的 recorded 轨迹。");
+        sb.append("agent_skill_cleanup 清理过期/超量的 recorded 轨迹。\n");
+        sb.append("recorded 轨迹是技能草稿（review_state=draft，7 天后过期）：先向用户展示意图/步骤/参数并征得同意，");
+        sb.append("再用 agent_skill_adopt(draft_id, action=accept) 收下转为长期 taught 技能（可带改写的 intent_desc/skill_id），或 action=discard 丢弃。");
         content.put(textObject(sb.toString()));
         return content;
     }
@@ -1778,6 +1830,27 @@ public final class McpCore {
             }
             if ("NEED_CONFIRMATION".equals(fs)) {
                 sb.append("\n若为 agent_skill_run：确认后请用相同 skill_id、params 与本次返回的 task_id/plan_id 重新调用。");
+            }
+        }
+        if (out.has("draft_hint")) {
+            sb.append("\n技能草稿：").append(out.optString("draft_hint"));
+        }
+        if (out.has("needs_user")) {
+            JSONArray nu = out.optJSONArray("needs_user");
+            sb.append("\n需用户本人操作（应用级护栏 user_only，已停止且未执行这些动作；请把下面内容展示给用户由其在手机上完成，不要绕过）：\n")
+                    .append(nu == null ? "[]" : nu.toString(2));
+            String hh = out.optString("handoff_hint", "");
+            if (!hh.isEmpty()) {
+                sb.append('\n').append(hh);
+            }
+        }
+        if (out.has("uncertain_actions")) {
+            JSONArray ua = out.optJSONArray("uncertain_actions");
+            sb.append("\n未核实生效的动作（effect_status=uncertain）：\n")
+                    .append(ua == null ? "[]" : ua.toString(2));
+            String vh = out.optString("verification_hint", "");
+            if (!vh.isEmpty()) {
+                sb.append('\n').append(vh);
             }
         }
         if (out.has("replan_hint")) {
@@ -1890,6 +1963,8 @@ public final class McpCore {
         sb.append("\n信任应用白名单（agent_policy_whitelist 管理）：")
                 .append(trustedPkgs.isEmpty() ? "（空，全部应用均按 RiskPolicy 逐动作确认）" : trustedPkgs.toString())
                 .append("；白名单应用在前台时跳过逐动作风险确认（原风险等级保留审计，仍保留 request_confirmation / STALE_PLAN / DEVICE_BUSY / 防重放）。");
+        sb.append("\n应用级操作护栏（agent_app_guard 管理）：").append(AppGuard.describeSummary(appContext))
+                .append("；user_only 应用不自动代操作（返回 NEEDS_USER 交还用户），confirm 应用的操作类动作强制逐动作确认（不受白名单/受信任令牌豁免）。");
         CallerContext.Caller curCaller = CallerContext.get();
         if (curCaller != null) {
             sb.append("\n当前调用方：").append(curCaller.name)
@@ -1897,11 +1972,15 @@ public final class McpCore {
                     .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认" : "，未信任：计划内非只读动作（含 tap/swipe/click_node/input_text 等中风险动作）都需逐动作确认，直接动作工具会弹手机确认卡片/通知并经用户确认后才执行")
                     .append("）。");
         }
-        sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / resource_id / ");
+        sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / text_equals / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
         sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，需逐动作 agent_confirm_action 后原样重发。");
-        sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。");
+        sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。\n");
+        sb.append("补充：动作可设 optional=true（目标不存在/无法唯一确定时跳过继续，其余错误不跳过、确认照常）；");
+        sb.append("动作结果带 effect_status（confirmed=观察到界面变化或输入回读一致；uncertain=返回成功但未核实生效）——");
+        sb.append("uncertain 动作列在 uncertain_actions，必须先用 agent_get_state 核实是否已生效，不要直接重放；");
+        sb.append("命中应用级护栏 user_only 会返回 NEEDS_USER（needs_user/handoff_hint），请交还用户手动完成。");
         content.put(textObject(sb.toString()));
         return content;
     }
@@ -2135,6 +2214,146 @@ public final class McpCore {
                 .append("原风险等级仍保留并在动作结果/审计中标记 whitelisted=true。\n")
                 .append("不受白名单影响：request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放（DUPLICATE_PLAN）、技能重放安全校验与轨迹脱敏。\n")
                 .append("白名单只能通过本工具在本机配置（计划/模型不能自声明），改动已写入审计日志 policy_whitelist_change。");
+        return textContent(sb.toString());
+    }
+
+    /** 应用级操作护栏：按前台应用配置 allow / confirm / user_only（仅本机配置，系统设置/权限/支付金融默认 user_only） */
+    private JSONArray toolAgentAppGuard(JSONObject args) throws Exception {
+        String action = args == null ? "" : args.optString("action", "list").trim().toLowerCase(Locale.US);
+        if (action.isEmpty()) {
+            action = "list";
+        }
+        List<String> packages = parsePackageList(args == null ? null : args.opt("packages"));
+        // 与信任白名单同一权限门：修改护栏只允许主令牌 / 受信任调用方 / 未启用鉴权模式
+        if (!"list".equals(action)) {
+            CallerContext.Caller c = CallerContext.get();
+            boolean allowed = c != null && ("main".equals(c.kind) || "anonymous".equals(c.kind) || c.trusted);
+            if (!allowed) {
+                String who = c == null ? "未知调用方" : c.name;
+                throw new IllegalArgumentException("权限不足：调用方「" + who
+                        + "」的令牌未受信任，只能 list 查看应用级护栏；set / clear 仅允许主访问令牌或受信任调用方令牌执行"
+                        + "（如需调整请在手机 App「设置」页的调用方令牌中开启信任，或使用主访问令牌）。");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        if ("list".equals(action)) {
+            sb.append("应用级操作护栏（AppGuard）当前配置：\n");
+        } else if ("set".equals(action)) {
+            if (packages.isEmpty()) {
+                throw new IllegalArgumentException("缺少参数 packages：请传要设置规则的应用包名数组或逗号分隔字符串，例如 [\"com.android.settings\"]");
+            }
+            String rawRule = args.optString("rule", "");
+            String rule = AppGuard.normalizeRule(rawRule);
+            if (rule == null) {
+                throw new IllegalArgumentException("缺少或非法参数 rule：" + rawRule
+                        + "（支持 allow / confirm / user_only；confirm=每步确认，user_only=交还用户）");
+            }
+            List<String> valid = new ArrayList<>();
+            List<String> invalid = new ArrayList<>();
+            for (String p : packages) {
+                if (AgentPolicy.isValidPackage(p)) {
+                    valid.add(p);
+                } else {
+                    invalid.add(p);
+                }
+            }
+            if (valid.isEmpty()) {
+                throw new IllegalArgumentException("packages 中没有合法的应用包名（忽略无效包名：" + invalid + "）");
+            }
+            List<String> changed = AppGuard.setRule(appContext, valid, rule);
+            sb.append("已设置应用级护栏规则 ").append(rule).append("：有效包名 ").append(valid.size())
+                    .append(" 个，实际生效变化 ").append(changed.size()).append(" 个");
+            if (!changed.isEmpty()) {
+                sb.append(" ").append(changed);
+            }
+            if (!invalid.isEmpty()) {
+                sb.append("（忽略无效包名：").append(invalid).append("）");
+            }
+            sb.append("。\n");
+            AuditLog.write("app_guard_change", new JSONObject()
+                    .put("action", "set")
+                    .put("rule", rule)
+                    .put("changed", new JSONArray(changed))
+                    .put("invalid", new JSONArray(invalid))
+                    .put("overrides", AppGuard.describe(appContext).optJSONObject("overrides")));
+        } else if ("clear".equals(action)) {
+            List<String> removed = AppGuard.clearOverride(appContext, packages);
+            sb.append("已清除应用级护栏的显式覆盖 ").append(removed.size()).append(" 个");
+            if (!removed.isEmpty()) {
+                sb.append("：").append(removed);
+            }
+            sb.append("（回到内置默认规则）。\n");
+            AuditLog.write("app_guard_change", new JSONObject()
+                    .put("action", "clear")
+                    .put("removed", new JSONArray(removed))
+                    .put("overrides", AppGuard.describe(appContext).optJSONObject("overrides")));
+        } else {
+            throw new IllegalArgumentException("未知 action：" + action + "（支持 list / set / clear）");
+        }
+        sb.append("当前显式覆盖：").append(AppGuard.overrides(appContext)).append("\n")
+                .append("默认规则：系统设置/权限管理与支付金融类应用为 user_only（需用户本人操作）；其余应用为 allow。\n")
+                .append("三档含义：allow=由 RiskPolicy 正常判定；confirm=该应用前台时操作类动作（点击/长按/输入/滚动/坐标点按/滑动）强制逐动作确认，")
+                .append("不受信任白名单与受信任调用方令牌豁免；user_only=设备端不自动代操作，计划预检与执行时直接返回 NEEDS_USER 交还用户。\n")
+                .append("命中 user_only 时应把 needs_user / handoff_hint 展示给用户、由用户在手机上手动完成，不要绕过（如改用坐标 tap/swipe 点同一应用）；")
+                .append("只读观察（agent_get_state / agent_find_node / 截图 / 条件校验）不受护栏限制。\n")
+                .append("规则只能通过本工具在本机配置（计划/模型不能自声明），改动已写入审计日志 app_guard_change。\n")
+                .append(AppGuard.describe(appContext).toString(2));
+        return textContent(sb.toString());
+    }
+
+    /** 轨迹草稿审阅：把 recorded 草稿转正为长期 taught 技能（accept）或丢弃（discard） */
+    private JSONArray toolAgentSkillAdopt(JSONObject args) throws Exception {
+        String draftId = args == null ? "" : args.optString("draft_id", "").trim();
+        if (draftId.isEmpty() && args != null) {
+            draftId = args.optString("skill_id", "").trim();
+        }
+        if (draftId.isEmpty()) {
+            throw new IllegalArgumentException("缺少 draft_id：请传要审阅的 recorded 草稿的 skill_id"
+                    + "（可用 agent_skill_list 查看 review_state=draft 的条目）");
+        }
+        String action = args == null ? "" : args.optString("action", "").trim().toLowerCase(Locale.US);
+        if (!"accept".equals(action) && !"discard".equals(action)) {
+            throw new IllegalArgumentException("缺少或非法参数 action：" + action + "（支持 accept / discard）");
+        }
+        TrajectoryStore store = TrajectoryStore.get();
+        JSONObject draft = store.getSkill(draftId);
+        if (draft == null) {
+            throw new IllegalArgumentException("草稿不存在：" + draftId + "（用 agent_skill_list 查看现有技能与草稿）");
+        }
+        String source = draft.optString("source", "");
+        if (!"recorded".equals(source)) {
+            throw new IllegalArgumentException("技能 " + draftId + " 的 source=" + source
+                    + "，不是 recorded 草稿，无需审阅：可直接用 agent_skill_run 执行，或 agent_skill_delete 删除。");
+        }
+        StringBuilder sb = new StringBuilder();
+        if ("discard".equals(action)) {
+            store.deleteSkill(draftId);
+            sb.append("已丢弃轨迹草稿：").append(draftId).append("（不再保留，也不再出现在 agent_skill_list 中）。");
+            AuditLog.write("skill_draft_review", new JSONObject()
+                    .put("action", "discard").put("skill_id", draftId));
+        } else {
+            String newId = args.optString("skill_id", "").trim();
+            String intent = args.has("intent_desc") ? args.optString("intent_desc", "") : null;
+            boolean autoReset = args.optBoolean("auto_reset_retry", false);
+            JSONObject adopted = store.adoptRecorded(draftId, newId, intent, autoReset);
+            String finalId = adopted.optString("skill_id", newId.isEmpty() ? draftId : newId);
+            sb.append("草稿已收下并转为长期技能：").append(finalId)
+                    .append("（source=taught，review_state=adopted，v").append(adopted.optInt("version", 1));
+            if (!newId.isEmpty() && !newId.equals(draftId)) {
+                sb.append("，由草稿 ").append(draftId).append(" 改名而来");
+            }
+            sb.append("）。\n")
+                    .append("后续可直接用 agent_skill_run(skill_id, params, task_id, plan_id) 重放；不再受 7 天保留期与 recorded 超量清理影响")
+                    .append(autoReset
+                            ? "；已允许无副作用技能失败后自动冷启动重跑（含副作用动作的技能仍不会自动重跑）。"
+                            : "；失败后不会自动冷启动重跑（如需开启可重新保存技能并设置 auto_reset_retry）。");
+            AuditLog.write("skill_draft_review", new JSONObject()
+                    .put("action", "accept")
+                    .put("draft_id", draftId)
+                    .put("skill_id", finalId)
+                    .put("version", adopted.optInt("version", 1))
+                    .put("auto_reset_retry", autoReset));
+        }
         return textContent(sb.toString());
     }
 
