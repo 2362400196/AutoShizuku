@@ -94,9 +94,9 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 
 **按屏参数 `display`**：`screenshot` / `tap` / `swipe` / `long_press` / `key` / `text_input` / `ocr_find` / `open_app` / `actions` 以及 Agent 工具（`agent_execute_plan` / `agent_skill_run` / `agent_get_state` / `agent_verify_condition`）均支持可选 `display`：省略 = App「设置」页「默认目标屏」设置（默认主屏；设为虚拟屏且虚拟屏运行中时解析为虚拟屏 displayId，虚拟屏未开启或关闭后自动回落主屏）；`main` / `0` = 主屏；`virtual` = 当前离屏虚拟屏；也可直接传数字 displayId。`actions` 可整组指定，也可在 steps 的某一步单独覆盖。
 
-### 任务灵动岛胶囊（v1.27，手机顶部实时进度）
+### 任务灵动岛胶囊（v1.27.2，手机顶部实时进度）
 
-AI / MCP 在手机上执行任务时，屏幕顶部正中（状态栏 / 挖孔区，与系统超级岛同位）会出现一个黑色圆角胶囊（本应用自绘的悬浮窗，**不是小米超级岛 / 系统焦点通知**），用户不用看日志就知道 AI 正在做什么。无障碍服务在线时用 `TYPE_ACCESSIBILITY_OVERLAY` 挂载（窗口层级在状态栏 / 通知栏 / 系统超级岛之上，无需悬浮窗权限）；无障碍未连接时退回 `TYPE_APPLICATION_OVERLAY`（位于状态栏下方，需悬浮窗权限）：
+AI / MCP 在手机上执行任务时，屏幕顶部正中、状态栏正下方 6dp（不与时间、信号、电量等状态栏图标重叠）会出现一个黑色圆角胶囊（本应用自绘的悬浮窗，**不是小米超级岛 / 系统焦点通知**），用户不用看日志就知道 AI 正在做什么。无障碍服务在线时用 `TYPE_ACCESSIBILITY_OVERLAY` 从屏幕顶部定位挂载（窗口层级在状态栏 / 通知栏 / 系统超级岛之上，无需悬浮窗权限）；无障碍未连接时退回 `TYPE_APPLICATION_OVERLAY`（同样在状态栏正下方，需悬浮窗权限）：
 
 - **执行中**：蓝色呼吸点 +「正在执行 2/5」+ 当前动作（如「点击控件「网吧」」「滑动」「等待页面」），目标太长时自动截断；
 - **等待确认**：琥珀色点 +「等待确认」+ 确认摘要与事项（计划内 `request_confirmation`、未受信任调用方的动作级确认、直接动作工具的安全拦截都会触发）；

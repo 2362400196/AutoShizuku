@@ -28,7 +28,8 @@ import java.util.regex.Pattern;
 
 /**
  * 任务「灵动岛」顶部胶囊（本应用自绘悬浮窗，不依赖 Service 生命周期；并非小米超级岛/焦点通知）：
- * 贴在屏幕顶部正中（状态栏 / 挖孔区域，FLAG_LAYOUT_IN_SCREEN + fitInsetsTypes(0)），以 iOS 灵动岛风格的黑色圆角胶囊实时显示当前正在做的事——
+ * 贴在屏幕顶部正中、状态栏正下方 6dp（无障碍悬浮层用 FLAG_LAYOUT_IN_SCREEN + fitInsetsTypes(0) 从屏幕顶定位，
+ * 避开状态栏时间/信号/电量图标，不与它们重叠），以 iOS 灵动岛风格的黑色圆角胶囊实时显示当前正在做的事——
  *  - 执行中：蓝色呼吸点 + 「正在执行 2/5」+ 当前动作描述；
  *  - 等待确认：琥珀色点 + 「等待确认」+ 确认摘要（计划 request_confirmation / 动作级确认 / 直接动作拦截均在此显示）；
  *  - 完成/失败/取消：绿/红/灰点显示结果，约 3.6 秒后自动收起；
@@ -338,11 +339,12 @@ public final class TaskIsland {
                     lp.layoutInDisplayCutoutMode =
                             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
                 }
-                // 状态栏带内垂直居中：折叠态高约 34dp（本机状态栏 152px≈47dp → 顶部留 ~6dp）
-                lp.y = Math.max(dp(4), Math.round((statusBarHeight() - dp(34)) / 2.0f));
+                // 贴在状态栏正下方 6dp（时间/信号/电量等状态栏内容由系统统一排版，
+                // 第三方悬浮层放进状态栏带必然与它们重叠——要么盖住图标、要么被图标压字）
+                lp.y = statusBarHeight() + dp(6);
             } else {
-                // 普通应用悬浮窗的父区域从状态栏底边开始，再留 4dp 即可
-                lp.y = dp(4);
+                // 普通应用悬浮窗的父区域从状态栏底边开始，再留 6dp 即可
+                lp.y = dp(6);
             }
             useWm.addView(root, lp);
             wm = useWm;
