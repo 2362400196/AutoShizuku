@@ -48,7 +48,7 @@
 | 工具 | 说明 |
 |---|---|
 | `agent_execute_plan` | 提交 ActionPlan（须带 `based_on_state_version`，selector 定位、wait_until 验证、失败即停），手机端本地连续执行；同屏互斥、状态过期返回 `STALE_PLAN`、高风险动作逐动作授权；支持 `display="virtual"`（虚拟屏感知走 dumpsys+OCR，动作走按屏 input/am start） |
-| `agent_get_state` | 当前前台应用 + 可见文本 + `state_version`（内容不变复用、变化才递增）+ 动作白名单（AI 规划依据） |
+| `agent_get_state` | 当前前台应用 + 可见文本 + `state_version`（内容不变复用、结构变化才递增；计数/时间/弹幕/按钮态/长文案等动态内容已从指纹剔除，抖音等信息流页不会频繁过期）+ 动作白名单（AI 规划依据） |
 | `agent_get_trace` | 查看历史执行轨迹（每步状态/分段耗时），失败定位 |
 | `agent_task_status` / `agent_cancel_task` | 并发查询执行进度/占用/待确认 / 取消执行中的计划（可校验 display） |
 | `agent_confirm_action` | 动作级确认授权：绑定 task_id + plan_id + action_id + 摘要，单次消费、有效期可控 |

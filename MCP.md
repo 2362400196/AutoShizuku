@@ -301,7 +301,7 @@ curl -s "$URL" \
 ```
 
 **状态版本绑定（P0）**：`based_on_state_version` 必填，取 `agent_get_state` 返回值；`based_on_state_hash` 可选，提供时一并校验。设备端在计划开始时对照当前屏幕状态：若版本/摘要不一致（页面已变化）→ 返回 `STALE_PLAN`，**不执行任何动作**，同时返回 `current_state` 与 `replan_hint`，Planner 必须基于最新状态重新规划。
-主屏应用屏蔽无障碍（控件树为空，如微信）时快照文本来自 OCR，OCR 逐帧识别可能抖动，因此该情况下 `state_hash`/`state_version` 只按前台包名计算（不会因 OCR 文本抖动频繁 `STALE_PLAN`）；页面是否已变化请看 `visible_texts` 或使用 `visible_text` 条件判断。正常控件树应用（如系统设置）仍按前台+可见文本计算指纹。
+主屏应用屏蔽无障碍（控件树为空，如微信）时快照文本来自 OCR，OCR 逐帧识别可能抖动，因此该情况下 `state_hash`/`state_version` 只按前台包名计算（不会因 OCR 文本抖动频繁 `STALE_PLAN`）；页面是否已变化请看 `visible_texts` 或使用 `visible_text` 条件判断。正常控件树应用（如系统设置）按前台 + 可见文本的**归一化集合**计算指纹（v1.26.1 起）：数字归一为 `#`，剔除控件状态描述与计数（`未点赞，喜欢N，按钮`、`已售N+`、`N人使用`）、相对时间（`N小时前`）、播放/直播态（`播放视频`、`直播中`、`弹幕`、`倍速` 等）、`@账号` 与超长文案（>24 字，属动态内容）；剩下的短文本去重排序后参与 MD5。这样抖音等信息流页面上自动轮播的视频、计数跳动不会让 `state_version` 每 1~2 秒递增（实测修复前 5 次采样 37→40），真正的换页/换应用/弹窗/输入变化仍会过期。
 每个动作支持：`precondition`（前置条件，不满足立即停止）、`postcondition`（后置条件，本地轮询验证）、`timeout_ms`（500–90000）、`retry: {max_attempts, backoff_ms}`（最多 3 次重试，仅 FAILED/TIMEOUT 可重试；副作用动作强制最多 1 次并返回 `retry_capped`）、`on_failure`（replan/stop/continue，默认 replan）、`risk`（low/medium/high，**仅作模型侧提示**，不能降低设备端判定；自报 `high` 会升级设备端等级为 `high`，v1.23）、`optional`（v1.24：`true` 时目标不存在 `TARGET_NOT_FOUND` 或候选无法消歧 `AMBIGUOUS_MATCH` 记为 `SKIPPED` 继续后续动作，其他错误不跳过、确认照常）。
 
 **动作效果核实（v1.24）**：主屏无障碍可用时，`launch_app`/`click_node`/`long_click_node`/`input_text`/`scroll`/`tap`/`swipe`/`press_back` 返回成功后会核实效果（`input_text` 回读输入框文本比对；其余观察窗口/内容变化；`wait_until` 观察到界面变化即提前唤醒）。动作结果带 `effect_status`：`confirmed`（核实生效，`verified=true`）、`uncertain`（返回成功但未核实到变化或输入回读不一致，`verified=false`）、`not_checked`（未开启无障碍或虚拟屏等不核实）。`uncertain` 动作列入 `uncertain_actions` 且不自动重试（附 `verification_hint`）：**必须先 `agent_get_state` 核实是否已生效，不要直接原样重放（防重复发送/支付/提交）**。`tap` 在主屏无障碍可用时优先走节点 `performAction`，失败再回退坐标注入。
@@ -381,7 +381,7 @@ curl -s "$URL" \
 
 任一步失败（`TARGET_NOT_FOUND` / `AMBIGUOUS_MATCH` / `TIMEOUT` / `POSTCONDITION_FAILED` / `PRECONDITION_FAILED` / `CANCELLED` 等）→ 后续动作不会执行；返回体带 `error`、完整每步 `results`，以及 `current_state`（停止时刻的前台应用、可见文本与 state_version）+ `replan_hint`。Planner 应基于 `current_state` 重新规划，而不是沿用旧计划继续盲跑。
 
-`agent_get_state` 的 `state_version` 按屏维护：快照内容不变时复用版本号，内容变化才递增（缓存命中返回副本，不污染缓存）；`since_version` 可判断自某版本以来是否变化。
+`agent_get_state` 的 `state_version` 按屏维护：快照归一化内容不变时复用版本号，页面结构/稳定文本变化才递增（缓存命中返回副本，不污染缓存）；`since_version` 可判断自某版本以来是否变化。动态内容（计数、时间、弹幕、轮播文案）不参与主屏指纹。
 
 ### 8.6 典型用法（给 MCP 客户端的提示）
 

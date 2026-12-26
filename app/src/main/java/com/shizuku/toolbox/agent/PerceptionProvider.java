@@ -578,7 +578,64 @@ public final class PerceptionProvider {
         return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
-    /** 页面指纹：前台包名 + 可见文本拼接哈希 */
+    /** 页面指纹使用的最长文本（超过视为动态内容：视频文案/话题/评论/聊天消息，不代表页面跳转） */
+    private static final int HASH_TEXT_MAX_LEN = 24;
+    /** 数字归一化：计数、价格、时间、距离、评分等只保留「这里有数字」这一事实 */
+    private static final java.util.regex.Pattern HASH_NUMBER =
+            java.util.regex.Pattern.compile("\\d+(?:\\.\\d+)?");
+    /**
+     * 易变语义（在数字归一化后的文本上匹配）：控件状态描述（「未点赞，喜欢#，按钮」）、销量/人数、
+     * 相对时间、播放/直播态、弹幕与倍速等——随内容轮播或动画跳动，不代表页面跳转。
+     */
+    private static final java.util.regex.Pattern HASH_VOLATILE = java.util.regex.Pattern.compile(
+            "按钮|已售|销量|人使用|人看过|人想买|人在线|在线观看|人观看|人次|小时前|分钟前|天前|周前|刚刚"
+                    + "|点击进入|进入直播间|直播中|正在直播|直播结束|未点赞|已点赞|未选中|已选中|未关注|已关注"
+                    + "|已收藏|未收藏|已安装|未安装|已下载|播放视频|暂停|弹幕|倍速|清晰度|点击查看|查看全部"
+                    // 点赞/收藏/投币/粉丝等计数行与「N 人正在看」类热度行（B 站等）
+                    + "|个点赞|个收藏|个分享|个投币|个评论|个转发|个粉丝|条评论|人在看|人正在看|一起观看|观看直播|正在观看"
+                    + "|人推荐|热度第|进度条|未读|播放量|阅读量|首歌曲|首歌|#年#月#日"
+                    // 感叹号/问号多为视频标题、直播标题、营销文案与评论内容（动态）
+                    + "|！|？");
+    /** 归一化后只剩数字与计量单位（「#万」「#折」「¥#」等）：不构成文本锚点 */
+    private static final java.util.regex.Pattern HASH_PURE_UNIT = java.util.regex.Pattern.compile(
+            "^(?:[#\\s.,:：/%+×xX*~～·•\\-—¥￥$]|万|千|百|亿|折|元|块|角|分|秒|分钟|小时|天|周|月|年|日|号|人|个"
+                    + "|次|条|单|份|件|米|m|km|cm|g|kg|w|k|度|页|集|章|楼|层|间|点)+$");
+    /** 后面紧跟的文本属于动态内容（如「相关搜索」下面的搜索词随视频变化） */
+    private static final java.util.Set<String> HASH_SKIP_NEXT = new java.util.HashSet<>(
+            java.util.Arrays.asList("相关搜索"));
+
+    /**
+     * 把一条可见文本归一化成「指纹用稳定文本」；返回 null 表示该文本不参与指纹。
+     * 设计目标（2026-12-27 修复抖音等动态页 STALE_PLAN 频发）：state_hash 只反映「页面结构是否变了」，
+     * 不反映「页面上正在轮播/计数/动画跳动的动态内容」。真正的导航变化（换页/换 App/弹窗/键盘/输入内容）
+     * 仍会改变剩余文本的集合，从而递增 state_version。
+     */
+    static String stableTextForHash(String raw) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        if (t.isEmpty()) return null;
+        // 账号/提及（@作者、@好友）属于动态内容
+        if (t.startsWith("@")) return null;
+        String norm = HASH_NUMBER.matcher(t).replaceAll("#").replaceAll("\\s+", " ").trim();
+        // 1) 纯数字/符号/单位（"#"、"¥#"、"#.#折"、"#:#" 等）：不含汉字与字母 → 不参与指纹
+        if (HASH_PURE_UNIT.matcher(norm).matches()) return null;
+        boolean hasWordChar = false;
+        for (int i = 0; i < norm.length(); i++) {
+            char ch = norm.charAt(i);
+            if ((ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+                hasWordChar = true;
+                break;
+            }
+        }
+        if (!hasWordChar) return null;
+        // 2) 易变语义（控件状态/销量人数/相对时间/播放态）→ 不参与指纹
+        if (HASH_VOLATILE.matcher(norm).find()) return null;
+        // 3) 长文本是动态内容（视频文案/话题/评论/聊天消息）→ 不参与指纹
+        if (norm.length() > HASH_TEXT_MAX_LEN) return null;
+        return norm;
+    }
+
+    /** 页面指纹：前台包名 + 归一化后的可见文本集合哈希（动态内容不参与，见 stableTextForHash） */
     private static String stateHash(Snapshot s) {
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
@@ -599,6 +656,24 @@ public final class PerceptionProvider {
                 for (ScreenOcr.Item it : s.ocrItems) {
                     if (it.centerY < topBand) continue;
                     if (!hashTexts.contains(it.text)) hashTexts.add(it.text);
+                }
+                java.util.Collections.sort(hashTexts);
+            } else {
+                // 主屏无障碍：逐条归一化 + 去重 + 排序（忽略遍历顺序抖动），只保留页面结构锚点文本
+                hashTexts = new ArrayList<>();
+                boolean skipNext = false;
+                for (String raw : s.visibleTexts) {
+                    if (skipNext) {
+                        skipNext = false;
+                        continue;
+                    }
+                    String tr = raw == null ? "" : raw.trim();
+                    if (HASH_SKIP_NEXT.contains(tr)) {
+                        skipNext = true;
+                        continue;
+                    }
+                    String st = stableTextForHash(tr);
+                    if (st != null && !hashTexts.contains(st)) hashTexts.add(st);
                 }
                 java.util.Collections.sort(hashTexts);
             }
