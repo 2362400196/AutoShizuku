@@ -333,6 +333,52 @@
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="11sp" />
 
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_legacy_plans"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="允许旧协议计划（缺少 based_on_state_version，仅低风险动作）"
+                    android:textColor="@color/onSurface"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="默认关闭：新协议要求每份 AI 计划都必须携带 based_on_state_version（取自 agent_get_state），缺失/非整数/过期一律拒绝执行。仅当需要兼容尚未升级的旧客户端时才开启；开启后旧计划也只能执行纯低风险动作（只读/启动应用/返回等），任何中高风险或有副作用的动作仍会被拒绝。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="11sp" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_raw_input_consent"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="允许轨迹保存输入原文（设备端授权，最长 24 小时）"
+                    android:textColor="@color/onSurface"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="默认关闭：轨迹、审计日志、Trace 与任务目标一律脱敏（短文本也不保留原文）。开启后仅在授权期限内，AI 计划执行成功录制进轨迹库时才保存 input_text 原文用于回放；AI 传入 save_input_text=true 只是请求、不能自行授权。到期自动恢复脱敏。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="11sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btn_revoke_all_trust"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="44dp"
+                    android:layout_marginTop="12dp"
+                    android:text="一键撤销：会话信任 / 动作授权 / 待确认 / 应用白名单"
+                    android:textSize="13sp"
+                    app:cornerRadius="14dp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -415,7 +461,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="白名单内的应用在前台时，AI 执行发送、删除、支付、输入密码等高风险动作不再逐动作要求确认（原风险等级仍记录审计）。只能在本机设置；计划内显式的「请求确认」步骤、状态过期、同屏互斥与防重放保护仍然生效。MCP 客户端也可用 agent_policy_whitelist 管理同一份名单。"
+                    android:text="白名单内的应用在前台时，AI 执行中低风险动作（如滚动、点击导航、普通输入）不再逐动作要求确认，原风险等级仍记录审计（whitelisted=true）。发送、删除、支付、输入密码等高风险/有副作用动作永不豁免，仍需你在手机上确认；「请求确认」步骤、状态过期、同屏互斥与防重放保护也照常生效。白名单按「包名 + 应用签名」绑定，应用被重装/换签后自动失效。只能在本机设置；MCP 客户端也可用 agent_policy_whitelist 管理同一份名单。"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 

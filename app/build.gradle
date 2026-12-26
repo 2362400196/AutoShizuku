@@ -11,8 +11,8 @@ android {
         applicationId 'com.shizuku.toolbox'
         minSdk 26
         targetSdk 33
-        versionCode 50
-        versionName "1.27.2"
+        versionCode 51
+        versionName "1.28.0"
     }
 
     buildFeatures {
@@ -33,6 +33,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
     }
+
+    testOptions {
+        unitTests {
+            // 纯 JVM 单测：android.jar 桩方法返回默认值（不抛 "not mocked"）
+            returnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -45,4 +52,8 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     // OCR 走独立插件 App（:ocr），主包只依赖 AIDL 契约，模型体积不进主 APK
     implementation project(':ocr-api')
+
+    // 第三轮安全与稳定性改造：纯 JVM 自动化测试
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
 }

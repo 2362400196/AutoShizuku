@@ -46,6 +46,7 @@ public final class TrajectoryStore {
     public static final int DEFAULT_MAX_FAIL_STREAK = 3;
 
     private static volatile TrajectoryStore sInstance;
+    private final Context appContext;
 
     public static TrajectoryStore init(Context appContext) {
         if (sInstance == null) {
@@ -130,6 +131,7 @@ public final class TrajectoryStore {
     private final SQLiteOpenHelper helper;
 
     private TrajectoryStore(Context appContext) {
+        this.appContext = appContext;
         this.helper = new SQLiteOpenHelper(appContext, DB_NAME, null, DB_VERSION) {
             @Override
             public void onCreate(SQLiteDatabase db) {
@@ -405,11 +407,18 @@ public final class TrajectoryStore {
             if (planId.isEmpty()) {
                 return summary;
             }
+            // 模型参数 save_input_text=true 不构成授权（第三轮改造 Stage 2）：
+            // 只有设备端显式授权（PrivacyConsent，带范围/用途/期限）时才允许保存输入原文，否则一律脱敏。
+            boolean deviceConsent = PrivacyConsent.isRawInputAllowed(appContext);
+            boolean rawAllowed = saveInputText && deviceConsent;
+            if (saveInputText && !deviceConsent) {
+                AuditLog.write("raw_text_save_denied", PrivacyConsent.describe(appContext));
+            }
             String skillId = "recorded/" + planId;
             JSONArray params = new JSONArray();
             JSONArray maskedInputs = new JSONArray();
             JSONArray keptInputs = new JSONArray();
-            JSONArray steps = sanitizeSteps(planJson.optJSONArray("actions"), saveInputText,
+            JSONArray steps = sanitizeSteps(planJson.optJSONArray("actions"), rawAllowed,
                     params, maskedInputs, keptInputs);
             String appPkg = guessForegroundPackage(steps);
             long now = System.currentTimeMillis();
@@ -417,7 +426,8 @@ public final class TrajectoryStore {
             // 保存前展示将被保存的内容（审计日志只写脱敏预览）
             JSONObject preview = new JSONObject();
             preview.put("skill_id", skillId)
-                    .put("save_input_text", saveInputText)
+                    .put("save_input_text", rawAllowed)
+                    .put("raw_text_authorized", deviceConsent)
                     .put("steps", steps.length())
                     .put("params", params)
                     .put("input_text_masked_preview", maskedInputs);
@@ -426,29 +436,31 @@ public final class TrajectoryStore {
             JSONObject skill = new JSONObject()
                     .put("skill_id", skillId)
                     .put("app_package", appPkg)
-                    .put("intent_desc", planJson.optString("goal", ""))
+                    // 意图描述（自然语言目标）统一脱敏：只保留长度 + 不可逆摘要
+                    .put("intent_desc", PrivacySanitizer.goalSummary(planJson.optString("goal", "")))
                     .put("params", params)
                     .put("steps", steps)
                     .put("verify", planJson.optJSONObject("completion") == null
                             ? new JSONObject() : planJson.optJSONObject("completion"))
                     .put("notes", "自动录制于 " + now
-                            + (saveInputText ? "（含用户同意保存的输入原文）" : "（已脱敏，输入原文未保存）"))
+                            + (rawAllowed ? "（设备端已授权保存输入原文）" : "（已脱敏，输入原文未保存）"))
                     .put("source", "recorded")
-                    .put("redacted", !saveInputText)
+                    .put("redacted", !rawAllowed)
                     .put("expires_ms", now + RECORDED_TTL_MS);
             upsertSkill(skill);
             cleanupExpired();
 
             summary.put("skill_id", skillId).put("saved", true)
-                    .put("save_input_text", saveInputText)
-                    .put("redacted", !saveInputText)
+                    .put("save_input_text", rawAllowed)
+                    .put("raw_text_authorized", deviceConsent)
+                    .put("redacted", !rawAllowed)
                     .put("params", params)
                     .put("expires_ms", now + RECORDED_TTL_MS);
-            if (!saveInputText && maskedInputs.length() > 0) {
+            if (!rawAllowed && maskedInputs.length() > 0) {
                 summary.put("note", "input_text 原文未落库，已替换为占位符 {" + joinParams(params) + "}；"
-                        + "如需保存原文请在调用时显式传 save_input_text=true");
+                        + "保存输入原文需用户在手机端设备授权（带范围与期限），模型参数 save_input_text=true 不构成授权");
             }
-            if (saveInputText && keptInputs.length() > 0) {
+            if (rawAllowed && keptInputs.length() > 0) {
                 summary.put("saved_input_text_preview", keptInputs);
             }
         } catch (Exception e) {

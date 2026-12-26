@@ -9,12 +9,19 @@
 - **Shizuku shell 工具箱**：以 shell 身份执行命令、截屏、读写系统属性
 - **UI 自动化**：tap / swipe / long_press / key / text_input（支持中文，剪贴板注入；输入前自动检测语音输入模式「按住 说话」并切回键盘聚焦，避免点输入框不弹键盘导致静默失败）
 - **MCP 服务器**：Streamable HTTP + 旧版 SSE 双传输，Bearer 令牌鉴权，端口/令牌可配；**云端中继**可穿透内网远程访问，支持息屏保活（省电策略「无限制」/ 忽略电池优化 + 唤醒锁，「设置」页有状态提示与一键跳转）与断线自愈（网络切换 / 看门狗巡检立即重连）
-- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理；需确认的高风险动作在手机桌面弹出悬浮确认卡片（取消 / 确认执行 + 倒计时），不依赖系统通知栏样式
+- **Agent Runtime**：`agent_execute_plan` 提交受约束的动作计划，手机端本地连续执行、逐步验证（wait_until/postcondition）、失败即停并返回真实设备状态；执行期间可并发查询进度、随时取消；设备端 RiskPolicy 独立判定风险、逐动作确认绑定（task+plan+action+摘要，单次消费）、display 级互斥与 `state_version` 绑定防过期执行、统一任务生命周期清理；需确认的高风险动作在手机桌面弹出悬浮确认卡片（取消 / 允许一次 + 倒计时），不依赖系统通知栏样式
+- **第三轮安全与稳定性改造（v1.28）**：模型只能提出动作与风险提示，**设备端决定能否执行**：
+  - **授权闭环**：只有用户在手机确认卡片/通知上点『允许一次』，设备端才构造含随机 nonce 的 `DeviceApproval` 并签发一次性授权（绑定 task_id+plan_id+action_id+动作摘要，默认 120 秒）；`agent_confirm_action` 已废弃、`agent_confirm_task(grant=true)` 被拒绝（只能取消）；`remember`/`remember_ms`/`ttl_ms` 等 MCP 参数不能再创建或扩大信任；新增 `agent_get_pending_confirmation` / `agent_cancel_confirmation`
+  - **任务身份唯一**：同一 `task_id` 全局唯一，并发/重复返回 `TASK_ALREADY_RUNNING`；计划防重放改为原子 `claim`（`PlanReplayGuard`）
+  - **版本强校验 + 动作级状态校验**：新协议计划必须带整数 `based_on_state_version`（缺失/非整数/负数 → `INVALID_PLAN`；过期 → `STALE_PLAN`）；执行中前台应用偏离计划预期立即停止剩余动作并返回 `REPLAN_REQUIRED`；旧协议兼容开关在设置页（默认关闭，开启后也仅允许纯低风险动作）
+  - **信任分级 L0/L1/L2**：L1 应用白名单（按「包名 + 应用签名 SHA-256」绑定，重装/换签自动失效）、L2 受信任调用方令牌都**只能豁免中低风险**；发送/删除/支付/发布/授权/敏感输入/回车提交等不可逆高风险动作永不豁免（`matched_rule=high_risk_never_exempt`）；应用护栏 `confirm` 覆盖一切信任
+  - **隐私统一**：审计 / 轨迹 / Trace / 目标摘要统一经 `PrivacySanitizer` 白名单 + 不可逆摘要，短文本（如「明天见」）也不留原文；轨迹保存输入原文必须由设备端用户在设置页授权（最长 24 小时），审计保留 14 天 / 上限 8MB
+  - **设备端设置页新入口**：允许旧协议计划（仅低风险）、允许轨迹保存输入原文（最长 24h）、一键撤销（会话信任/动作授权/待确认/应用白名单）；新增 45 个纯 JVM 单元测试（`./gradlew :app:testDebugUnitTest`）覆盖授权闭环、隐私、任务隔离、版本绑定与信任分级
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
-- **安全拦截 fail-closed（v1.23；v1.26 主令牌默认受信任）**：未受信任调用方（关闭「信任默认令牌」时的主访问令牌、未开启「信任」的调用方令牌、未鉴权调用方）——计划内除只读/`launch_app`/`press_back` 外的动作（含 `tap`/`swipe`/`scroll`/`click_node`/`input_text` 等中风险动作）一律返回 `NEED_CONFIRMATION` 并逐动作 `agent_confirm_action` 确认，模型自报 `risk:"high"` 会把设备端等级升级为 `high`（只升不降）；计划外直接动作工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）会弹手机确认卡片/通知并阻塞等待，45 秒未确认或用户取消返回「安全拦截」**不执行**（用户同意可点手机「确认执行」或上游 `agent_confirm_task` 放行）；受信任调用方（受信任令牌、默认受信任的主令牌、会话信任有效期内）、白名单应用跳过逐动作确认，只读工具不受限。堵住「用坐标点击发送按钮等语义不明动作只判 medium、直接执行绕过确认门」的漏洞
-- **默认令牌免逐动作确认 + 会话信任（v1.26）**：主访问令牌（默认令牌）默认按受信任调用方处理——App「设置」页新增「信任默认令牌（主访问令牌免逐动作确认）」开关（默认开启，关闭后主令牌恢复逐动作校验，即时生效）；未受信任调用方每次确认太繁琐时，用户同意后可在 `agent_confirm_task` / `agent_confirm_action` 附 `remember=true` 或 `remember_ms`（默认 10 分钟、最长 30 分钟，仅内存会话）记住本次会话信任，有效期内同一调用方后续动作免逐动作确认；`agent_get_state` 会显示当前调用方是否受信任/会话信任剩余时间。只影响动作确认，不改白名单/护栏等管理权限，`request_confirmation`、状态过期、同屏互斥、防重放与技能安全校验不变
+- **安全拦截 fail-closed（v1.23；v1.26 主令牌默认受信任；v1.28 确认闭环）**：未受信任调用方（关闭「信任默认令牌」时的主访问令牌、未开启「信任」的调用方令牌、未鉴权调用方）——计划内除只读/`launch_app`/`press_back` 外的动作（含 `tap`/`swipe`/`scroll`/`click_node`/`input_text` 等中风险动作）一律返回 `NEED_CONFIRMATION`，设备端同时弹确认卡片/通知，由用户在手机上点『允许一次』后原样重发（远程工具不能签发或放行授权）；模型自报 `risk:"high"` 会把设备端等级升级为 `high`（只升不降）；计划外直接动作工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）会弹手机确认卡片/通知并阻塞等待，45 秒未确认或用户取消返回「安全拦截」**不执行**；受信任调用方（受信任令牌、默认受信任的主令牌）与白名单应用仅跳过**中低风险**动作的逐动作确认，高风险/副作用动作永不豁免；只读工具不受限。堵住「用坐标点击发送按钮等语义不明动作只判 medium、直接执行绕过确认门」的漏洞
+- **调用方令牌（v1.20/v1.26；v1.28 收紧）**：主访问令牌（默认令牌）默认按受信任调用方处理——App「设置」页「信任默认令牌（主访问令牌免逐动作确认）」开关（默认开启，关闭后主令牌恢复逐动作校验，即时生效）；可为每个模型创建独立调用方令牌并分别设置「信任」开关。受信任调用方仅豁免中低风险动作的逐动作确认（`trust_level=L2`，高风险永不豁免）；v1.28 起 `remember`/`remember_ms` 会话信任已禁用，调用方是否受信任只由设备端令牌「信任」开关决定；`agent_get_state` 会显示当前调用方是否受信任。只影响动作确认，不改白名单/护栏等管理权限，`request_confirmation`、状态过期、同屏互斥、防重放与技能安全校验不变
 - **任务灵动岛顶部胶囊（v1.27；1.27.1/1.27.2 贴近状态栏正下方）**：AI / MCP 执行任务期间，屏幕顶部正中、状态栏正下方 6dp（不与时间、信号、电量等状态栏图标重叠）显示黑色圆角胶囊——执行中蓝色呼吸点 +「正在执行 2/5」+ 当前动作（如「点击控件「网吧」」）；等待用户确认时变琥珀色「等待确认」+ 确认摘要（覆盖计划 `request_confirmation`、动作级确认与直接动作安全拦截）；结束显示绿/红/灰点结果（任务完成 / 执行失败 / 任务已取消 / 计划已过期）与耗时，约 3.6 秒后自动收起；点胶囊可展开任务目标与用时。**本胶囊是本应用自绘的悬浮窗（模仿灵动岛样式），并非小米超级岛 / 系统焦点通知**：无障碍服务在线时用 `TYPE_ACCESSIBILITY_OVERLAY` 从屏幕顶部定位并位于窗口最顶层（无需悬浮窗权限），未连接无障碍时退回普通应用悬浮窗（需悬浮窗权限）；带 `FLAG_SECURE`，**不进入系统截屏、屏幕 OCR、capture_screen 与投屏预览**，不遮挡识别也不污染画面；App「设置」页有「灵动岛任务胶囊（顶部实时显示任务进度）」开关（默认开启）
 - **应用级护栏 + 动作后验（v1.24）**：`agent_app_guard` 按前台应用分三档——`user_only`（系统设置/权限管理/支付金融类默认）不自动代操作，计划返回 `NEEDS_USER` 并交还用户；`confirm` 强制每步确认（不受白名单/受信任令牌豁免）；`allow` 照常。计划动作返回后核实效果（主屏无障碍可用时输入框回读/窗口变化），动作结果带 `effect_status`（`confirmed`/`uncertain`），未核实的列入 `uncertain_actions` 且不自动重试，要求先 `agent_get_state` 核实、不要直接重放（防重复发送/支付）；点击优先走无障碍节点 `performAction`，失败回退坐标注入；`wait_until` 观察到界面变化即唤醒；计划动作支持 `optional:true`（目标缺失/无法唯一确定时记为 `SKIPPED` 继续）、条件新增 `text_equals`；成功录制的 recorded 轨迹视为技能草稿（`review_state=draft`），由用户审阅后用 `agent_skill_adopt` 收下（转长期 `taught`）或丢弃
 - **无障碍自愈守护（v1.25）**：MIUI / HyperOS 常把第三方无障碍从系统「已启用无障碍服务」列表里移除（force-stop、清理、升级安装、系统自动关闭都会），导致 `find_element` / `ui_dump` 失效。本应用一旦开启过无障碍就记住并低频巡检（15 秒）：列表里被移除 → 用 Shizuku shell（或经 Shizuku 一次性 `pm grant WRITE_SECURE_SETTINGS` 后本进程直写）合并原列表只把本服务补回并打开总开关；已登记但 10 秒未绑定 → 「摘除 → 间隔 1.2 秒 → 重新登记」触发重绑；连接稳定 60 秒重置指数退避（5 秒起、上限 10 分钟、连续 8 次封顶）；只增删本应用条目、不动其它应用的无障碍，从未开启过不会擅自替用户开启。开机 / 应用更新 / 回到前台 / 无障碍连接时都会检查，「概览」页无障碍卡片显示守护状态并带「被系统关闭后自动恢复（自愈守护）」开关可随时暂停
@@ -23,7 +30,7 @@
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.24，共 37 个）
+## MCP 工具一览（v1.28，共 39 个）
 
 **基础操控**
 
@@ -51,10 +58,12 @@
 | `agent_execute_plan` | 提交 ActionPlan（须带 `based_on_state_version`，selector 定位、wait_until 验证、失败即停），手机端本地连续执行；同屏互斥、状态过期返回 `STALE_PLAN`、高风险动作逐动作授权；支持 `display="virtual"`（虚拟屏感知走 dumpsys+OCR，动作走按屏 input/am start） |
 | `agent_get_state` | 当前前台应用 + 可见文本 + `state_version`（内容不变复用、结构变化才递增；计数/时间/弹幕/按钮态/长文案等动态内容已从指纹剔除，抖音等信息流页不会频繁过期）+ 动作白名单（AI 规划依据） |
 | `agent_get_trace` | 查看历史执行轨迹（每步状态/分段耗时），失败定位 |
-| `agent_task_status` / `agent_cancel_task` | 并发查询执行进度/占用/待确认 / 取消执行中的计划（可校验 display） |
-| `agent_confirm_action` | 动作级确认授权：绑定 task_id + plan_id + action_id + 摘要，单次消费、有效期可控 |
+| `agent_task_status` / `agent_cancel_task` | 并发查询执行进度/占用/待确认/待用户点击的动作级确认（`pending_approvals`、`device_approval_required`）/有效授权（`active_grants`） / 取消执行中的计划（可校验 display） |
+| `agent_confirm_action` | **【已废弃·仅兼容】** 远程不能签发动作授权：调用只返回废弃说明并写审计；需用户在手机确认卡片/通知上点『允许一次』，随后原样重发计划 |
+| `agent_get_pending_confirmation` / `agent_cancel_confirmation` | 查询等待确认的动作与确认门（不含 nonce）/ 远程取消待确认项并回收授权（远程只能取消，不能放行） |
+| `agent_confirm_task` | 仅 `grant=false` 有效（按拒绝取消 `request_confirmation` 或直接动作安全拦截）；`grant=true` 被拒绝并写审计 |
 | `agent_metrics` | 端到端指标：成功率、任务耗时 P50/P95、动作/等待/验证耗时、MCP 往返、截图、互斥/过期/确认/重规划次数 |
-| `agent_policy_whitelist` | 设备端信任应用白名单（仅本机配置）：白名单应用在前台时跳过逐动作风险确认，原风险等级保留审计并标 `whitelisted:true`；`request_confirmation`/`STALE_PLAN`/`DEVICE_BUSY`/防重放仍生效。`add`/`remove`/`clear` 仅主令牌或受信任调用方令牌可执行 |
+| `agent_policy_whitelist` | 设备端信任应用白名单（仅本机配置）：按「包名+应用签名」绑定，重装/换签自动失效；白名单在前台时**仅豁免中低风险动作**的逐动作确认（原风险等级保留审计，标 `whitelisted:true`、`trust_level:L1`），高风险永不豁免；`request_confirmation`/`STALE_PLAN`/`DEVICE_BUSY`/防重放仍生效。`add`/`remove`/`clear` 仅主令牌或受信任调用方令牌可执行 |
 | `agent_app_guard` | 应用级操作护栏（仅本机配置）：`allow` 照常 / `confirm` 该应用前台时操作类动作强制逐动作确认（不受白名单/受信任令牌豁免）/ `user_only` 不自动代操作（计划返回 `NEEDS_USER`+`needs_user`+`handoff_hint` 交还用户）；系统设置/权限管理与支付金融类应用默认 `user_only`。`set`/`clear` 仅主令牌或受信任调用方令牌可执行 |
 | `debug_shizuku_apps` | 检查 Shizuku 授权状态 |
 
@@ -99,14 +108,16 @@
 - 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）；开启过一次后 v1.25 自愈守护会在系统把它从启用列表移除或掉线时自动恢复（只补回本应用条目，需 Shizuku 运行；「概览」页可查看状态或暂停）
 - 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`；`agent_get_state`/`ui_dump`/`find_element` 在控件树为空时也会自动用 OCR 兜底，不需要因为「控件树没有」而停止任务
 - 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`（Agent 计划同样支持）；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏），点「悬浮小窗」则把虚拟屏画面缩小叠加到主屏任意界面（可拖动 / 调整大小，便于切到桌面或其他应用时继续观察），或在 App「设置」页打开「默认目标屏：虚拟屏（AI / MCP）」让所有未指定 display 的调用默认走虚拟屏
-- 需要某应用完全免逐动作风险确认时，在手机本机配置信任白名单：`agent_policy_whitelist(action="add", packages=["com.android.settings"])`（仅本机持久化，计划/模型不能自声明；`request_confirmation`、状态过期、同屏互斥与防重放保护不受影响）
-- 需要按模型 / 客户端区分权限（如「模型A 免确认、模型B 需确认」）时，在 App「设置」页的「调用方令牌」卡片为每个客户端新建令牌并设置「信任」开关，把对应令牌填到该客户端的 `Authorization: Bearer <令牌>` 即可；受信任令牌与默认受信任的主令牌免逐动作风险确认（结果/审计标 `trusted_caller:true`）；若在「设置」页关闭「信任默认令牌」或使用未受信任令牌，则计划内除低风险外的中/高风险动作都要 `NEED_CONFIRMATION`，直接动作工具会弹手机确认卡片/通知等待确认，超时或取消即返回「安全拦截」不执行——用户同意后可用 `remember=true`/`remember_ms` 记住本次会话信任（默认 10 分钟、最长 30 分钟）免去后续逐动作确认；令牌只能本机配置、删除立即 401，且 `request_confirmation`、状态过期、同屏互斥与防重放保护同样不受影响
+- 需要某应用免逐动作风险确认时，在手机本机配置信任白名单：`agent_policy_whitelist(action="add", packages=["com.example.app"])`（仅本机持久化，按包名+应用签名绑定；计划/模型不能自声明；只豁免中低风险动作，高风险永不豁免；`request_confirmation`、状态过期、同屏互斥与防重放保护不受影响）
+- 需要按模型 / 客户端区分权限（如「模型A 免确认、模型B 需确认」）时，在 App「设置」页的「调用方令牌」卡片为每个客户端新建令牌并设置「信任」开关，把对应令牌填到该客户端的 `Authorization: Bearer <令牌>` 即可；受信任令牌与默认受信任的主令牌仅豁免**中低风险**动作（结果/审计标 `trusted_caller:true`、`trust_level:L2`），发送/删除/支付等高风险动作仍需用户在手机确认卡片/通知上点『允许一次』（远程工具不能放行）；「信任默认令牌」关闭或使用未受信任令牌时，计划内除低风险外的中/高风险动作都返回 `NEED_CONFIRMATION`，直接动作工具会弹手机确认卡片/通知等待确认，超时或取消即返回「安全拦截」不执行；`remember`/`remember_ms` 等 MCP 参数自 v1.28 起不能创建或扩大信任；令牌只能本机配置、删除立即 401，且 `request_confirmation`、状态过期、同屏互斥与防重放保护同样不受影响
 - 在可信局域网内使用，不要把服务端口暴露到公网
 
 ## 构建
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
+# 纯 JVM 单元测试（第三轮安全与稳定性改造：授权闭环 / 隐私 / 任务隔离 / 版本绑定 / 信任分级，共 45 例）
+./gradlew :app:testDebugUnitTest
 ```
 
 要求：Android Studio / JDK 17，compileSdk 33，minSdk 26。

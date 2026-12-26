@@ -28,6 +28,7 @@ import com.shizuku.toolbox.agent.RuntimeMetrics;
 import com.shizuku.toolbox.agent.AgentConfirmation;
 import com.shizuku.toolbox.agent.ConditionEvaluator;
 import com.shizuku.toolbox.agent.PerceptionProvider;
+import com.shizuku.toolbox.agent.PlanApproval;
 import com.shizuku.toolbox.agent.PlanValidator;
 import com.shizuku.toolbox.agent.ScreenOcr;
 import com.shizuku.toolbox.agent.TraceRecorder;
@@ -108,11 +109,11 @@ public final class McpCore {
                     + "③ 用 wait_until(condition) 等待页面加载，不要固定 sleep；优先用 click_node(selector) 操作控件，tap 坐标只作视觉兜底；"
                     + "④ 用 agent_verify_condition 或计划 completion 确认任务真的完成；"
                     + "⑤ 风险确认由设备端 RiskPolicy 独立判定（发送/删除/支付/转账/发布/授权/敏感输入/回车提交等判为 high；模型 risk 字段只是提示，不能降级，模型自报 high 会升级为 high；通用 click_node/tap/swipe 至少 medium）；"
-                    + "返回 NEED_CONFIRMATION 时向用户逐条展示 pending_confirmations 的 action_summary，取得同意后逐个调用 agent_confirm_action(task_id, plan_id, action_id, action_digest) 登记授权（绑定动作摘要、默认 120 秒有效、单次消费），"
-                    + "再原样重发同一计划（相同 task_id 与 plan_id）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
-                    + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status 可查进度，agent_confirm_task 可代答）。"
-                    + "设备本机可用 agent_policy_whitelist 为指定应用包名配置信任白名单（仅本机持久化配置，计划与模型不能自声明）："
-                    + "白名单应用在前台时跳过逐动作风险确认，原风险等级仍保留并在结果/审计中标记 whitelisted=true（add/remove/clear 仅主令牌或受信任调用方令牌可执行，未受信任调用方只能 list）；"
+                    + "返回 NEED_CONFIRMATION 时设备端已自动在手机弹出确认卡片/通知：向用户逐条展示 pending_confirmations 的 action_summary 并请用户在手机确认卡片/通知上点『允许一次』（远程工具不能签发授权或放行，agent_confirm_action 已废弃）；"
+                    + "用户允许后原样重发同一计划（相同 task_id 与 plan_id），设备端校验并一次性消费该动作的授权（绑定动作摘要、默认 120 秒有效、单次消费）。一个动作的确认不能授权整份计划或其他动作；plan.confirmed 不能单独放行。"
+                    + "计划内也可放 request_confirmation 动作让手机弹通知等用户点确认（agent_task_status / agent_get_pending_confirmation 可查进度，agent_cancel_confirmation 可取消；远程不能代答放行）。"
+                    + "设备本机可用 agent_policy_whitelist 为指定应用包名配置信任白名单（仅本机持久化配置，计划与模型不能自声明；按「包名+应用签名」绑定，应用重装/换签自动失效）："
+                    + "白名单应用在前台时仅豁免中低风险动作的逐动作确认（原风险等级仍保留并在结果/审计中标记 whitelisted=true、trust_level=L1），发送/删除/支付/输入密码等高风险或有副作用动作永不豁免（matched_rule=high_risk_never_exempt）；受信任调用方（trust_level=L2）同样只豁免中低风险动作（add/remove/clear 仅主令牌或受信任调用方令牌可执行，未受信任调用方只能 list）；"
                     + "request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能安全校验不受白名单影响。"
                     + "应用级护栏（agent_app_guard）：系统设置/权限管理与支付金融类应用默认 user_only（不自动代操作），"
                     + "计划命中时返回 NEEDS_USER（needs_user/handoff_hint）交还用户手动完成，不要绕过（如改用坐标点按）；"
@@ -126,15 +127,16 @@ public final class McpCore {
                     + "受信任调用方（受信任令牌 / 默认信任的主令牌）的计划内动作与直接动作工具免逐动作确认（动作结果/审计标记 trusted_caller=true、caller=名称）；"
                     + "若关闭「信任默认令牌」或使用未受信任令牌/未鉴权调用方，则 fail-closed：计划内除 low（只读/launch_app/press_back）外的动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION 需逐动作确认；"
                     + "直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play/recording_delete）也会在手机弹出确认卡片/通知阻塞等待用户点「确认执行」（45 秒超时拦截），"
-                    + "或在用户同意后由上游调用 agent_confirm_task(task_id, action_id, grant=true) 放行（等待期间 agent_task_status 可查 pending 的 task_id/action_id），取消/超时返回“安全拦截”错误且不执行；"
-                    + "用户明确同意本会话不再重复询问时，可在 agent_confirm_task 或 agent_confirm_action 附 remember=true / remember_ms（默认 10 分钟、最长 30 分钟，仅本机内存会话）记住本次会话信任，有效期内该调用方后续动作免逐动作确认；"
-                    + "调用方令牌只能在本机 App「设置」页配置，模型无法创建或自我提权。"
+                    + "取消/超时返回“安全拦截”错误且不执行；远程 MCP 工具不能放行任何确认或签发动作授权（agent_confirm_task 只能取消，grant=true 会被拒绝；agent_confirm_action 已废弃），"
+                    + "调用方令牌、信任白名单、应用白名单与原文保存授权只能在本机 App「设置」页由真实用户配置，模型无法创建或自我提权；remember / remember_ms / ttl_ms / save_input_text 等 MCP 参数不能创建或扩大信任/授权。"
                     + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
+                    + "同一 task_id 全局唯一（并发/重复使用同一 task_id 会返回 TASK_ALREADY_RUNNING）；执行中前台应用与计划预期不一致会停止剩余动作并返回 REPLAN_REQUIRED。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
                     + "【可靠性铁律】① 打开应用后必须先 wait_until 该页面的特征文本再操作，绝不假设已落在目标页（热启动常停留在上次页面，可用 launch_app 的 force_stop=true 强制冷启动获得确定状态）；"
                     + "② 技能/计划失败时严禁直接报告放弃：返回体自带 current_state（真实前台与可见文本），必须基于它重新规划续作，一次失败不等于任务失败；"
                     + "③ 声明 auto_reset_retry 的技能失败后会自动强杀应用冷启动重跑；但含发送/删除/支付/发布等副作用动作的技能不会自动重放，必须逐动作确认。"
-                    + "④ 轨迹库：recorded 轨迹默认脱敏（input_text 原文替换为 {text} 占位符，不落库；保留 7 天，超出自动清理）；保存输入原文需显式传 save_input_text=true；"
+                    + "④ 轨迹库：recorded 轨迹默认脱敏（input_text 原文替换为 {text} 占位符，不落库；保留 7 天，超出自动清理）；"
+                    + "审计 / 轨迹 / Trace / goal 一律脱敏不保留原文（短文本也不留原文）；保存输入原文必须由用户在手机端设备授权（带范围与期限），save_input_text=true 只是请求、不构成授权；"
                     + "agent_skill_run 重放前会校验参数完整性、页面前置条件（precondition）与所属应用，不匹配返回 SKILL_PRECONDITION_FAILED；"
                     + "连续失败过多会熔断（SKILL_CIRCUIT_OPEN），重放次数超限返回 SKILL_REPLAY_LIMIT；用 agent_skill_cleanup 清理过期 recorded 轨迹，agent_metrics 查看端到端指标。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
@@ -398,7 +400,7 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。动作可带 optional=true：目标不存在或候选无法唯一消歧时记为 SKIPPED 并继续后续动作（其他错误不跳过，高风险/中风险确认照常生效）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/text_equals/all/any；text_equals 表示输入框内容或可见文本中存在完全一致的一条，适合确认输入回读)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。动作结果带 effect_status：主屏无障碍可用时派发后会自动核实效果（输入框回读/窗口变化=confirmed；返回成功但未观察到变化=uncertain，并列入 uncertain_actions 且不自动重试，请先 agent_get_state 核实再决定是否重规划，不要直接重放）。应用级护栏（agent_app_guard）命中 user_only 的应用（系统设置/权限/支付金融等）时计划不执行并返回 NEEDS_USER（needs_user/handoff_hint），交还用户手动操作；confirm 应用的操作类动作强制逐动作确认。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（关闭「信任默认令牌」时的主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 确认后原样重发（用户同意后附 remember=true 或 remember_ms 可为当前调用方记住本次会话信任，默认 10 分钟、最长 30 分钟，其余动作免再确认；模型自报 risk=high 会被设备端升级为 high）；主访问令牌默认受信任（App「设置」页可关闭），受信任调用方的动作免逐动作确认；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。动作可带 optional=true：目标不存在或候选无法唯一消歧时记为 SKIPPED 并继续后续动作（其他错误不跳过，高风险/中风险确认照常生效）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/text_equals/all/any；text_equals 表示输入框内容或可见文本中存在完全一致的一条，适合确认输入回读)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。动作结果带 effect_status：主屏无障碍可用时派发后会自动核实效果（输入框回读/窗口变化=confirmed；返回成功但未观察到变化=uncertain，并列入 uncertain_actions 且不自动重试，请先 agent_get_state 核实再决定是否重规划，不要直接重放）。应用级护栏（agent_app_guard）命中 user_only 的应用（系统设置/权限/支付金融等）时计划不执行并返回 NEEDS_USER（needs_user/handoff_hint），交还用户手动操作；confirm 应用的操作类动作强制逐动作确认。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（关闭「信任默认令牌」时的主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons、device_approval_required=true），同时设备端已在手机弹出确认卡片/通知：由用户在手机上点『允许一次』后原样重发（相同 task_id/plan_id），设备端本地签发并一次性消费授权（远程 agent_confirm_action 已废弃、agent_confirm_task 仅能取消，均不能放行；remember/ttl 参数无效）；模型自报 risk=high 会被设备端升级为 high；白名单/受信任调用方仅豁免中低风险，高风险与有副作用动作永不豁免；同一 task_id 全局唯一（并发返回 TASK_ALREADY_RUNNING），执行中前台应用变化会返回 REPLAN_REQUIRED；主访问令牌默认受信任（App「设置」页可关闭），受信任调用方的动作免逐动作确认；执行成功自动录制脱敏轨迹（原文保存需设备端授权，save_input_text=true 仅请求）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -410,15 +412,15 @@ public final class McpCore {
             + "          \"task_id\": {\"type\": \"string\"},"
             + "          \"plan_id\": {\"type\": \"string\"},"
             + "          \"goal\": {\"type\": \"string\"},"
-            + "          \"based_on_state_version\": {\"type\": \"integer\", \"description\": \"必填：计划所基于的 state_version（agent_get_state 返回值）；与当前不一致返回 STALE_PLAN\"},"
+            + "          \"based_on_state_version\": {\"type\": \"integer\", \"description\": \"必填整数：计划所基于的 state_version（agent_get_state 返回值）；缺失/非整数/负数返回 INVALID_PLAN，与当前不一致返回 STALE_PLAN，均不执行任何动作\"},"
             + "          \"based_on_state_hash\": {\"type\": \"string\", \"description\": \"可选：计划所基于的 state_hash，提供时一并校验\"},"
-            + "          \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃的弱标记：不能放行任何高风险动作，必须逐动作 agent_confirm_action\"},"
+            + "          \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃：不能放行任何动作；授权必须来自设备端用户在确认卡片/通知上的点击\"},"
             + "          \"actions\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
             + "          \"completion\": {\"type\": \"object\", \"description\": \"整段计划的完成条件（JSON 条件）\"}"
             + "        },"
             + "        \"required\": [\"actions\", \"based_on_state_version\"]"
             + "      },"
-            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false，自动录制的轨迹会把 input_text 原文替换为 {text} 占位符；仅当用户明确同意保存输入原文时才传 true\"},"
+            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false；仅作为保存输入原文的请求，实际保存必须由用户在手机端设备授权（带范围与期限）；未授权时轨迹一律脱敏\"},"
             + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId。虚拟屏无控件树：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，click_node/find_node 不可用\"}"
             + "    },"
             + "    \"required\": [\"plan\"]"
@@ -460,7 +462,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_run\","
-            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数完整性/前置条件/重放上限校验 → 参数替换 → 走计划执行公共路径 → 回写统计。前置不匹配返回 SKILL_PRECONDITION_FAILED，连续失败熔断返回 SKILL_CIRCUIT_OPEN，超重放次数返回 SKILL_REPLAY_LIMIT。高风险/副作用动作需先用 agent_confirm_action 逐动作授权（默认确定性 task_id/plan_id，便于授权后原样重发）。支持 display 参数。\","
+            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数完整性/前置条件/重放上限校验 → 参数替换 → 走计划执行公共路径 → 回写统计。前置不匹配返回 SKILL_PRECONDITION_FAILED，连续失败熔断返回 SKILL_CIRCUIT_OPEN，超重放次数返回 SKILL_REPLAY_LIMIT。必须传 based_on_state_version（取自 agent_get_state，缺失返回 INVALID_PLAN）；高风险/副作用动作返回 NEED_CONFIRMATION 后由用户在手机确认卡片/通知点『允许一次』，再用相同 skill_id/params/task_id/plan_id 原样重发（远程 agent_confirm_action 不能签发授权）。支持 display 参数。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -468,11 +470,12 @@ public final class McpCore {
             + "      \"params\": {\"type\": \"object\", \"description\": \"参数值，键对应 steps 中的 {param} 占位符；数值可直接替换为坐标等；技能声明的 params 必须齐全\"},"
             + "      \"task_id\": {\"type\": \"string\", \"description\": \"可选：指定 task_id（重复执行副作用技能时传新的 task_id/plan_id 以触发新的确认流程）\"},"
             + "      \"plan_id\": {\"type\": \"string\", \"description\": \"可选：指定 plan_id\"},"
-            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃的弱标记：不能放行高风险动作，需逐动作 agent_confirm_action\"},"
-            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false，自动录制脱敏（input_text 不保存原文）\"},"
+            + "      \"based_on_state_version\": {\"type\": \"integer\", \"description\": \"必填：技能执行所基于的 state_version（agent_get_state 返回值）；缺失/非整数返回 INVALID_PLAN，与当前不一致返回 STALE_PLAN\"},"
+            + "      \"confirmed\": {\"type\": \"boolean\", \"description\": \"已废弃：不能放行任何动作；授权必须来自设备端确认卡片/通知的点击\"},"
+            + "      \"save_input_text\": {\"type\": \"boolean\", \"description\": \"可选：默认 false，仅作为保存原文的请求，实际需设备端授权；未授权时自动录制脱敏（input_text 不保存原文）\"},"
             + "      \"display\": {\"type\": \"string\", \"description\": \"可选：目标屏。省略=App「默认目标屏」设置（默认主屏）；main/0=主屏；virtual=当前虚拟屏；也可传数字 displayId\"}"
             + "    },"
-            + "    \"required\": [\"skill_id\"]"
+            + "    \"required\": [\"skill_id\", \"based_on_state_version\"]"
             + "  }"
             + "},"
             + "{"
@@ -526,19 +529,37 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_action\","
-            + "  \"description\": \"【风险确认】登记一条动作级确认授权（第二轮改造）：用户同意后才可调用。必须绑定 task_id、plan_id、action_id 与动作内容摘要 action_digest（全部来自 NEED_CONFIRMATION 返回的 pending_confirmations）；授权默认 120 秒有效（最长 600 秒）、单次消费、只对该动作生效，动作参数被替换后摘要变化即失效。确认后原样重发同一计划（相同 task_id/plan_id）即可执行该动作。可选 remember=true 或 remember_ms（毫秒）：用户同意后为当前调用方记住本次会话信任（默认 10 分钟、最长 30 分钟，仅本机内存会话），有效期内本计划其余动作与后续动作免逐动作确认，不必每个动作都问一次。\","
+            + "  \"description\": \"【已废弃·仅兼容】第三轮改造起远程 MCP 不能再签发任何动作级授权：调用本工具不会产生 Grant，只会被拒绝并记审计。需要确认的动作在 agent_execute_plan 返回 NEED_CONFIRMATION 时已由设备端自动弹出手机确认卡片/通知；请让真实用户在手机上点『允许一次』，设备端会在本地绑定 task_id + plan_id + action_id + 动作摘要签发一次性授权（默认 120 秒有效），随后原样重发同一计划即可执行。可用 agent_get_pending_confirmation 查看状态、agent_cancel_confirmation 取消。ttl_ms / note / remember / remember_ms 参数均已失效。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
-            + "      \"task_id\": {\"type\": \"string\", \"description\": \"待确认任务的 task_id\"},"
-            + "      \"plan_id\": {\"type\": \"string\", \"description\": \"待确认计划的 plan_id\"},"
-            + "      \"action_id\": {\"type\": \"string\", \"description\": \"要放行的动作 id\"},"
-            + "      \"action_digest\": {\"type\": \"string\", \"description\": \"该动作的内容摘要（pending_confirmations[].action_digest）\"},"
-            + "      \"ttl_ms\": {\"type\": \"integer\", \"description\": \"可选：授权有效期（毫秒），默认 120000，最大 600000\"},"
-            + "      \"remember\": {\"type\": \"boolean\", \"description\": \"可选：用户同意后记住当前调用方的会话信任（默认 10 分钟，最多 30 分钟），本次会话后续动作免逐动作确认\"},"
-            + "      \"remember_ms\": {\"type\": \"integer\", \"description\": \"可选：会话信任有效期（毫秒），大于 0 时生效；默认 10 分钟、最大 30 分钟\"}"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"仅用于审计记录\"},"
+            + "      \"plan_id\": {\"type\": \"string\", \"description\": \"仅用于审计记录\"},"
+            + "      \"action_id\": {\"type\": \"string\", \"description\": \"仅用于审计记录\"},"
+            + "      \"action_digest\": {\"type\": \"string\", \"description\": \"仅用于审计记录\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_get_pending_confirmation\","
+            + "  \"description\": \"查询设备端待确认项（只读）：pending_approvals=计划动作级待确认（等待用户在手机确认卡片/通知点『允许一次』，含 action_summary / policy_risk / action_digest / state / remaining_ms，不含任何可伪造授权的凭据）；pending_confirmations=request_confirmation 或未受信任调用方直接动作的等待中确认。可传 task_id 过滤。备注：远程工具只能查询或取消（agent_cancel_confirmation），不能放行。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"可选：只返回该任务的待确认项\"}"
+            + "    }"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_cancel_confirmation\","
+            + "  \"description\": \"取消设备端待确认项（远程只能取消，不能放行）：撤销该任务的待确认动作并回收未消费授权，等待中的确认门按用户拒绝处理。可传 action_id 只取消单个动作。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"task_id\": {\"type\": \"string\", \"description\": \"目标任务 task_id\"},"
+            + "      \"action_id\": {\"type\": \"string\", \"description\": \"可选：只取消该动作；省略则取消该任务全部待确认项\"}"
             + "    },"
-            + "    \"required\": [\"task_id\", \"action_id\", \"action_digest\"]"
+            + "    \"required\": [\"task_id\"]"
             + "  }"
             + "},"
             + "{"
@@ -553,7 +574,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_policy_whitelist\","
-            + "  \"description\": \"【风险白名单】管理设备端信任应用白名单（按应用包名，SharedPreferences 持久化，仅本机配置，计划/模型不能自行声明）：action=list 查看当前白名单（默认）；add 加入包名；remove 移除；clear 清空。add/remove/clear 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 list。白名单应用处于前台时，设备端 RiskPolicy 跳过逐动作风险确认（发送/删除/支付/输入密码等高风险动作直接执行），原风险等级仍保留用于审计并在动作结果与审计中标记 whitelisted=true；但 request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能重放安全校验不受影响。\","
+            + "  \"description\": \"【风险白名单】管理设备端信任应用白名单（按「应用包名 + 应用签名摘要」绑定并持久化，仅本机配置，计划/模型不能自行声明；应用重装/换签后自动失效）：action=list 查看当前白名单（默认）；add 加入包名（需已安装且能解析签名，未安装不入）；remove 移除；clear 清空。add/remove/clear 仅主访问令牌或受信任调用方令牌可执行，未受信任调用方只能 list。白名单应用处于前台时，设备端 RiskPolicy 仅豁免中低风险动作的逐动作确认（trust_level=L1、exempted=true，原风险等级仍保留用于审计并在动作结果与审计中标记 whitelisted=true）；发送/删除/支付/输入密码等高风险或有副作用动作永不豁免（仍需用户在手机确认卡片/通知点『允许一次』，matched_rule=high_risk_never_exempt）；request_confirmation 确认门、STALE_PLAN、DEVICE_BUSY、防重放与技能重放安全校验不受影响。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -600,23 +621,21 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_task\","
-            + "  \"description\": \"应答设备端等待中的确认：用于 request_confirmation 动作（暂停计划并弹手机通知/悬浮卡片）以及未受信任调用方直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play 等）触发的逐动作确认拦截。grant=true 放行，grant=false 拒绝。用户也可直接在手机确认卡片/通知上点「确认执行/取消」。直接工具的确认 task_id 形如 direct-<tool>-<序号>、action_id=<tool>，可在 agent_task_status 的 pending 确认中查到，或等待 45 秒超时自动拒绝。可选 remember=true 或 remember_ms（毫秒）：放行后为当前调用方记住本次会话信任（默认 10 分钟、最长 30 分钟，仅本机内存会话），有效期内该调用方的后续动作免逐动作确认，避免每个动作都询问用户；仅影响动作确认，不影响 request_confirmation 确认门、管理类工具权限、状态过期、同屏互斥与防重放。不能授权计划内其他动作（计划动作需 agent_confirm_action）。\","
+            + "  \"description\": \"应答设备端等待中的确认（第三轮改造后已降权）：远程只能取消，不能放行。grant=true 一律拒绝并记审计；grant=false 取消等待中的确认（request_confirmation 动作或未受信任调用方直接动作工具的确认拦截，按拒绝处理）。直接工具的确认 task_id 形如 direct-<tool>-<序号>、action_id=<tool>，可在 agent_task_status / agent_get_pending_confirmation 查到，或等待 45 秒超时自动拒绝。放行只能由真实用户在手机确认卡片/通知上点「允许/确认执行」；remember / remember_ms 参数已失效（不能创建或扩大信任）。计划动作的授权需用户在手机确认卡片/通知点『允许一次』（agent_confirm_action 已废弃）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"task_id\": {\"type\": \"string\"},"
-            + "      \"action_id\": {\"type\": \"string\", \"description\": \"可省略：省略时仅当该任务只有一个等待中的确认才应答\"},"
-            + "      \"grant\": {\"type\": \"boolean\"},"
-            + "      \"remember\": {\"type\": \"boolean\", \"description\": \"可选：用户同意本次并希望本次会话不再重复询问时传 true，放行后记住当前调用方的会话信任（默认 10 分钟，最多 30 分钟）\"},"
-            + "      \"remember_ms\": {\"type\": \"integer\", \"description\": \"可选：会话信任有效期（毫秒），大于 0 时生效；默认 10 分钟、最大 30 分钟\"}"
+            + "      \"action_id\": {\"type\": \"string\", \"description\": \"可省略：省略时仅当该任务只有一个等待中的确认才处理\"},"
+            + "      \"grant\": {\"type\": \"boolean\", \"description\": \"已弃用：传 true 会被拒绝；仅 false（取消）生效\"}"
             + "    },"
-            + "    \"required\": [\"task_id\", \"grant\"]"
+            + "    \"required\": [\"task_id\"]"
             + "  }"
             + "},"
             + "{"
             + "  \"name\": \"agent_task_status\","
-            + "  \"description\": \"查询 Agent 任务状态：全部运行中任务（task_id、display_id、goal、第几步、当前动作、状态 RUNNING/WAITING_CONFIRMATION、可取消性、开始时间），各 display 占用情况，等待中的设备确认与有效确认授权。\","
-            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {}}"
+            + "  \"description\": \"查询 Agent 任务状态：全部运行中任务（task_id、task_instance_id、display_id、第几步、当前动作、状态 RUNNING/WAITING_CONFIRMATION、可取消性、开始时间），各 display 占用情况，等待中的确认（request_confirmation）、待用户确认的计划动作（pending_approvals）与有效动作授权（仅设备端确认签发）。\","
+            + "  \"inputSchema\": {\"type\": \"object\", \"properties\": {\"task_id\": {\"type\": \"string\", \"description\": \"可选：查询指定任务（含最近完成）\"}}}"
             + "},"
             + "{"
             + "  \"name\": \"agent_get_trace\","
@@ -729,6 +748,10 @@ public final class McpCore {
                     content = toolAgentConfirmTask(args);
                 } else if ("agent_confirm_action".equals(name)) {
                     content = toolAgentConfirmAction(args);
+                } else if ("agent_get_pending_confirmation".equals(name)) {
+                    content = toolAgentGetPendingConfirmation(args);
+                } else if ("agent_cancel_confirmation".equals(name)) {
+                    content = toolAgentCancelConfirmation(args);
                 } else if ("agent_metrics".equals(name)) {
                     content = toolAgentMetrics(args);
                 } else if ("agent_policy_whitelist".equals(name)) {
@@ -866,8 +889,8 @@ public final class McpCore {
      * 未受信任调用方的直接动作工具必须经设备端逐动作确认（fail-closed）：
      * 未受信任调用方（关闭了「信任默认令牌」时的主令牌、未受信任调用方令牌、未鉴权调用方）调用
      * tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play/recording_delete 时，
-     * 手机弹出确认卡片/通知并阻塞等待；用户在手机点「确认执行」（或上游在用户同意后调用 agent_confirm_task，
-     * 传 remember_ms 可记住本次会话信任）才放行，取消/超时抛 ToolFailure 拦截。
+     * 手机弹出确认卡片/通知并阻塞等待；只有用户在手机确认卡片/通知上点「允许/确认执行」才放行
+     * （第三轮改造 Stage 1：远程 MCP 工具不能放行任何确认项，只能查询或取消），取消/超时抛 ToolFailure 拦截。
      * 受信任调用方令牌、开启「信任默认令牌」的主令牌、会话信任有效期内的调用方与非 MCP 线程（本机 UI）直接放行；
      * 只读工具不受影响。
      */
@@ -899,10 +922,10 @@ public final class McpCore {
         String why = "timeout".equals(verdict) ? "45 秒内未确认，已超时拦截" : "用户已取消";
         throw new ToolFailure("安全拦截（" + why + "）：未执行 " + tool + "（" + summary + "）。"
                 + "未受信任调用方「" + callerName + "」不能直接执行会改变手机状态的动作工具，必须逐动作确认。"
-                + "请在手机确认卡片/通知上点「确认执行」后重试；等待期间上游可查询 agent_task_status 的 pending_confirmations"
-                + "（本次 task_id=" + taskId + "、action_id=" + tool + "，已结束失效），由用户同意后调用 "
-                + "agent_confirm_task(task_id, action_id, grant=true) 放行（附 remember_ms 可记住本次会话信任，后续动作免再确认）；"
-                + "或改用 agent_execute_plan（返回 NEED_CONFIRMATION，agent_confirm_action 授权后原样重发，附 remember_ms 可记住本次会话信任）；"
+                + "请让用户在手机确认卡片/通知上点「允许/确认执行」后重试（本次 task_id=" + taskId
+                + "、action_id=" + tool + "，已结束失效）；等待期间可用 agent_get_pending_confirmation 查询待确认状态，"
+                + "或用 agent_cancel_confirmation 取消（远程工具不能放行）。"
+                + "或改用 agent_execute_plan（返回 NEED_CONFIRMATION，由用户在手机确认卡片/通知上点『允许一次』后原样重发）；"
                 + "也可在 App「设置」页打开「信任默认令牌」、改用受信任调用方令牌，或把当前应用加入信任应用白名单。"
                 + "只读工具（screenshot/agent_get_state/ui_dump/find_element/ocr_find(不点击) 等）不受限。");
     }
@@ -1405,7 +1428,8 @@ public final class McpCore {
                     brief.put("skill_id", rec.optString("skill_id", ""));
                     brief.put("saved", rec.optBoolean("saved", false));
                     brief.put("redacted", rec.optBoolean("redacted", true));
-                    brief.put("save_input_text", saveInputText);
+                    brief.put("save_input_text", rec.optBoolean("save_input_text", false));
+                    brief.put("raw_text_authorized", rec.optBoolean("raw_text_authorized", false));
                     if (rec.has("params")) brief.put("params", rec.optJSONArray("params"));
                     if (rec.has("expires_ms")) brief.put("expires_ms", rec.optLong("expires_ms", 0));
                     if (rec.has("note")) brief.put("note", rec.optString("note"));
@@ -1551,9 +1575,9 @@ public final class McpCore {
                 .put("plan_id", planId)
                 .put("goal", skill.optString("intent_desc", id))
                 .put("actions", actions);
-        long basedVer = args.optLong("based_on_state_version", -1L);
-        if (basedVer >= 0) {
-            planJson.put("based_on_state_version", basedVer);
+        // 新协议（Stage 4）：based_on_state_version 必填（取自 agent_get_state），缺失由设备端 INVALID_PLAN 拒绝
+        if (args.has("based_on_state_version") && !args.isNull("based_on_state_version")) {
+            planJson.put("based_on_state_version", args.opt("based_on_state_version"));
         }
 
         // 副作用技能保护：含发送/删除/支付/发布等动作的技能禁止冷启动自动重放
@@ -1585,6 +1609,9 @@ public final class McpCore {
                     .put("plan_id", planId + "-reset" + ts2)
                     .put("goal", skill.optString("intent_desc", id))
                     .put("actions", actions2);
+            if (planJson.has("based_on_state_version")) {
+                planJson2.put("based_on_state_version", planJson.opt("based_on_state_version"));
+            }
             JSONObject out2 = executePlanJson(planJson2, display, false);
             if ("SUCCESS".equals(out2.optString("final_status"))) {
                 out = out2.put("auto_reset_retry", true);
@@ -1830,7 +1857,7 @@ public final class McpCore {
         }
         if (out.has("pending_confirmations")) {
             JSONArray pc = out.optJSONArray("pending_confirmations");
-            sb.append("\n待确认动作（设备端 RiskPolicy 判定，需逐动作 agent_confirm_action 授权）：\n")
+            sb.append("\n待确认动作（设备端 RiskPolicy 判定；需用户在手机确认卡片/通知上点『允许一次』，远程工具不能授权/放行）：\n")
                     .append(pc == null ? "[]" : pc.toString(2));
             String hint = out.optString("confirm_hint", "");
             if (!hint.isEmpty()) {
@@ -1970,7 +1997,7 @@ public final class McpCore {
         List<String> trustedPkgs = AgentPolicy.list(appContext);
         sb.append("\n信任应用白名单（agent_policy_whitelist 管理）：")
                 .append(trustedPkgs.isEmpty() ? "（空，全部应用均按 RiskPolicy 逐动作确认）" : trustedPkgs.toString())
-                .append("；白名单应用在前台时跳过逐动作风险确认（原风险等级保留审计，仍保留 request_confirmation / STALE_PLAN / DEVICE_BUSY / 防重放）。");
+                .append("；白名单应用在前台时仅豁免中低风险动作的逐动作确认（trust_level=L1，原风险等级保留审计，高风险/有副作用动作永不豁免；仍保留 request_confirmation / STALE_PLAN / DEVICE_BUSY / 防重放）。");
         sb.append("\n应用级操作护栏（agent_app_guard 管理）：").append(AppGuard.describeSummary(appContext))
                 .append("；user_only 应用不自动代操作（返回 NEEDS_USER 交还用户），confirm 应用的操作类动作强制逐动作确认（不受白名单/受信任令牌豁免）。");
         CallerContext.Caller curCaller = CallerContext.get();
@@ -1986,8 +2013,8 @@ public final class McpCore {
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / text_equals / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
-        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，需 agent_confirm_action 确认后原样重发；");
-        sb.append("用户同意后可在 agent_confirm_action 附 remember=true / remember_ms 记住本次会话信任（默认 10 分钟、最长 30 分钟），本计划其余动作与后续动作免再逐动作确认。");
+        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，同时设备端已在手机弹出确认卡片/通知：请让用户在手机上点『允许一次』后原样重发本计划；");
+        sb.append("远程工具（agent_confirm_action 已废弃、agent_confirm_task 仅能取消）不能签发授权或放行，remember / remember_ms 参数也不能创建会话信任（信任只能在手机 App「设置」页配置）。");
         sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。\n");
         sb.append("补充：动作可设 optional=true（目标不存在/无法唯一确定时跳过继续，其余错误不跳过、确认照常）；");
         sb.append("动作结果带 effect_status（confirmed=观察到界面变化或输入回读一致；uncertain=返回成功但未核实生效）——");
@@ -1997,7 +2024,11 @@ public final class McpCore {
         return content;
     }
 
-    /** 应答设备侧风险确认 */
+    /**
+     * 应答设备侧风险确认（第三轮改造 Stage 1 降权）：
+     * 远程 MCP 工具不能放行任何确认（放行只能来自设备端用户在确认卡片/通知上的真实点击）；
+     * grant=true → 明确拒绝并记审计；grant=false → 只能取消等待中的确认。
+     */
     private JSONArray toolAgentConfirmTask(JSONObject args) throws Exception {
         String taskId = args.optString("task_id", "").trim();
         boolean grant = args.optBoolean("grant", false);
@@ -2005,47 +2036,27 @@ public final class McpCore {
         if (taskId.isEmpty()) {
             throw new IllegalArgumentException("缺少参数 task_id");
         }
-        boolean ok = actionId.isEmpty()
-                ? com.shizuku.toolbox.agent.AgentConfirmation.respond(taskId, null, grant)
-                : com.shizuku.toolbox.agent.AgentConfirmation.respond(taskId, actionId, grant);
-        StringBuilder sb = new StringBuilder(ok
-                ? ("已向任务 " + taskId + (actionId.isEmpty() ? "" : " 动作 " + actionId)
-                + (grant ? " 放行确认" : " 传达取消确认"))
-                : ("任务 " + taskId + " 当前没有等待中的确认请求"));
-        if (ok && grant) {
-            appendSessionTrustIfRequested(sb, args);
+        if (grant) {
+            AuditLog.write("agent_confirm_task_rejected", new JSONObject()
+                    .put("task_id", taskId).put("action_id", actionId)
+                    .put("reason", "remote_grant_forbidden"));
+            return textContent("已拒绝：远程工具不能放行任何确认（grant=true 不再有效）。"
+                    + "设备端确权必须由真实用户在手机确认卡片/通知上点击『允许一次/确认执行』完成；"
+                    + "remember / remember_ms / ttl_ms 等参数不能创建或扩大信任。"
+                    + "请让用户在手机上点击，或用 agent_cancel_confirmation 取消待确认项；"
+                    + "可用 agent_get_pending_confirmation 查询待确认状态。");
         }
-        return textContent(sb.toString());
-    }
-
-    /**
-     * 用户已同意本次动作后，可选地把「本次会话信任」记在当前调用方名下
-     * （remember=true 或 remember_ms&gt;0；默认 10 分钟、最长 30 分钟；仅本机内存会话，重启/过期失效），
-     * 有效期内同一调用方的后续动作免逐动作确认，避免每个动作都问一次用户。
-     */
-    private void appendSessionTrustIfRequested(StringBuilder sb, JSONObject args) {
-        long rememberMs = args == null ? 0 : args.optLong("remember_ms", 0);
-        boolean remember = args != null && args.optBoolean("remember", false);
-        if (rememberMs <= 0 && !remember) {
-            return;
+        String verdict = AgentConfirmation.cancelRemote(taskId, actionId.isEmpty() ? null : actionId);
+        String msg;
+        if ("denied".equals(verdict)) {
+            msg = "已取消任务 " + taskId + (actionId.isEmpty() ? "" : " 动作 " + actionId)
+                    + " 的等待中确认（按用户拒绝处理）";
+        } else if ("already_resolved".equals(verdict)) {
+            msg = "任务 " + taskId + " 的确认已被处理（可能已由用户在手机上点击或已超时）";
+        } else {
+            msg = "任务 " + taskId + " 当前没有等待中的确认请求";
         }
-        CallerContext.Caller cur = CallerContext.get();
-        long ttl = CallerContext.grantSessionTrust(cur, rememberMs > 0
-                ? rememberMs : CallerContext.SESSION_TRUST_DEFAULT_MS);
-        if (ttl <= 0) {
-            return;
-        }
-        String name = cur.name == null || cur.name.isEmpty() ? "当前调用方" : cur.name;
-        sb.append("\n已记住本次会话信任：调用方「").append(name).append("」在 ")
-                .append(ttl / 1000).append(" 秒内免逐动作确认（仅本机内存会话，重启/过期后恢复逐动作确认）。");
-        JSONObject audit = new JSONObject();
-        try {
-            audit.put("caller", name);
-            audit.put("caller_key", CallerContext.keyOf(cur));
-            audit.put("ttl_ms", ttl);
-        } catch (Exception ignored) {
-        }
-        AuditLog.write("session_trust_granted", audit);
+        return textContent(msg + "\n远程工具只能取消确认，不能放行；放行仅由设备端用户点击确认卡片/通知完成。");
     }
 
     /** 当前任务状态：全部活跃任务、display 占用、等待中的设备确认、有效动作授权；传 task_id 返回指定任务（含最近完成） */
@@ -2067,11 +2078,14 @@ public final class McpCore {
         JSONArray running = AgentRuntime.runningTasks();
         JSONObject owners = AgentRuntime.displayOwners();
         JSONObject pending = AgentConfirmation.pendingList();
+        JSONArray approvals = PlanApproval.pendingList();
         JSONArray grants = ActionGrants.activeGrants();
         JSONObject out = new JSONObject();
         out.put("running_tasks", running);
         out.put("display_owners", owners);
         out.put("pending_confirmations", pending);
+        out.put("pending_approvals", approvals);
+        out.put("device_approval_required", approvals.length() > 0);
         out.put("active_grants", grants);
         StringBuilder sb = new StringBuilder();
         if (running.length() == 0) {
@@ -2096,11 +2110,17 @@ public final class McpCore {
             sb.append("\n屏幕占用（display→task_id）：").append(owners.toString());
         }
         if (pending.length() > 0) {
-            sb.append("\n等待设备侧风险确认：\n").append(pending.toString(2))
-                    .append("\n用 agent_confirm_task（grant=true/false，可附 remember=true/remember_ms 记住本次会话信任）应答 request_confirmation 或未受信任调用方直接动作工具的确认，或让用户在手机确认卡片/通知上点按钮。");
+            sb.append("\n等待设备侧风险确认（request_confirmation / 未受信任直接动作）：\n").append(pending.toString(2))
+                    .append("\n放行只能由用户在手机确认卡片/通知上点按钮；远程工具（agent_confirm_task / agent_confirm_action）不能放行，")
+                    .append("只能用 agent_cancel_confirmation 取消。");
+        }
+        if (approvals.length() > 0) {
+            sb.append("\n待用户在手机确认的动作（设备端 RiskPolicy 判定，等待卡片/通知点击『允许一次』）：\n")
+                    .append(approvals.toString(2))
+                    .append("\n确认后原样重发计划即可执行该动作；远程工具不能签发授权（agent_confirm_action 已废弃）。");
         }
         if (grants.length() > 0) {
-            sb.append("\n有效动作授权（动作级、绑定摘要、单次消费）：\n").append(grants.toString(2));
+            sb.append("\n有效动作授权（仅由设备端用户确认签发、绑定摘要、单次消费）：\n").append(grants.toString(2));
         }
         sb.append("\n").append(out.toString(2));
         return textContent(sb.toString());
@@ -2156,32 +2176,66 @@ public final class McpCore {
         return textContent(sb.toString());
     }
 
-    /** 登记动作级确认授权：绑定 task_id + plan_id + action_id + 动作摘要，单次消费，默认 120s（最长 600s） */
+    /**
+     * 【已废弃】登记动作级确认授权：第三轮改造 Stage 1 起，远程 MCP 不能签发任何 Grant。
+     * 动作级授权只能由设备端用户在确认卡片/通知点击「允许一次」后，由设备端本地确认流程
+     * （PlanApproval.respondLocal → ActionGrants.grant）签发；此处一律拒绝并记审计。
+     */
     private JSONArray toolAgentConfirmAction(JSONObject args) throws Exception {
         String taskId = args.optString("task_id", "").trim();
         String planId = args.optString("plan_id", "").trim();
         String actionId = args.optString("action_id", "").trim();
-        String digest = args.optString("action_digest", "").trim();
-        if (taskId.isEmpty() || actionId.isEmpty() || digest.isEmpty()) {
-            throw new IllegalArgumentException("缺少参数 task_id / action_id / action_digest"
-                    + "（均来自 NEED_CONFIRMATION 返回的 pending_confirmations）");
-        }
-        long ttl = args.optLong("ttl_ms", ActionGrants.DEFAULT_TTL_MS);
-        JSONObject g = ActionGrants.grant(taskId, planId, actionId, digest, ttl, args.optString("note", ""));
-        AuditLog.write("action_grant_created", new JSONObject()
+        AuditLog.write("agent_confirm_action_rejected", new JSONObject()
                 .put("task_id", taskId).put("plan_id", planId).put("action_id", actionId)
-                .put("action_digest", RiskPolicy.shortDigest(digest))
-                .put("ttl_ms", g.optLong("ttl_ms", ttl)));
-        StringBuilder sb = new StringBuilder();
-        sb.append("已登记动作级确认授权：task_id=").append(taskId)
-                .append(" plan_id=").append(planId)
-                .append(" action_id=").append(actionId)
-                .append(" 有效期=").append(g.optLong("ttl_ms", ttl)).append("ms（单次消费）\n")
-                .append("请立即原样重发本计划（agent_execute_plan 同一 plan JSON，或 agent_skill_run 相同 skill_id/params/task_id/plan_id）；")
-                .append("执行该动作时设备会再次校验动作摘要，摘要变化（参数被替换/动作被替换）或过期即失效，且只放行该动作。\n")
-                .append(g.toString(2));
-        appendSessionTrustIfRequested(sb, args);
-        return textContent(sb.toString());
+                .put("has_ttl", args.has("ttl_ms")).put("has_remember", args.has("remember")));
+        return textContent("已废弃且不会生效：agent_confirm_action 不能再签发动作授权（设备端已移除远程签发能力）。"
+                + "需要确认的动作在 NEED_CONFIRMATION 时已由设备端弹出手机确认卡片/通知："
+                + "请让用户在手机上点『允许一次』，设备端会在本地绑定 task_id + plan_id + action_id + 动作摘要并签发单次授权"
+                + "（默认 120 秒有效），随后原样重发同一计划即可执行该动作。"
+                + "可用 agent_get_pending_confirmation 查看待确认项与状态，agent_cancel_confirmation 取消。"
+                + "ttl_ms / note / remember / remember_ms 参数均已失效，不能创建或扩大信任。");
+    }
+
+    /** 查询设备端待确认项：计划动作确认（PlanApproval）+ 等待中的确认门（AgentConfirmation）；只读、不返回 nonce */
+    private JSONArray toolAgentGetPendingConfirmation(JSONObject args) throws Exception {
+        String taskId = args == null ? "" : args.optString("task_id", "").trim();
+        JSONArray approvals = PlanApproval.pendingList();
+        JSONArray scoped = taskId.isEmpty() ? approvals : PlanApproval.pendingForTask(taskId);
+        JSONObject waiting = AgentConfirmation.pendingList();
+        JSONObject out = new JSONObject();
+        out.put("pending_approvals", scoped);
+        out.put("pending_confirmations", waiting);
+        out.put("device_approval_required", approvals.length() > 0);
+        out.put("note", "待确认项只能在手机确认卡片/通知上由用户点击『允许一次/确认执行』放行；"
+                + "远程工具只能查询或取消（agent_confirm_task / agent_confirm_action 已不能放行或签发授权）。");
+        return textContent(out.toString(2));
+    }
+
+    /** 取消设备端待确认项（远程只能取消，不能放行）；可传 action_id 只取消单个动作 */
+    private JSONArray toolAgentCancelConfirmation(JSONObject args) throws Exception {
+        String taskId = args == null ? "" : args.optString("task_id", "").trim();
+        String actionId = args == null ? "" : args.optString("action_id", "").trim();
+        if (taskId.isEmpty()) {
+            throw new IllegalArgumentException("缺少参数 task_id");
+        }
+        int cancelledApprovals;
+        String confirmVerdict;
+        if (actionId.isEmpty()) {
+            cancelledApprovals = PlanApproval.pendingForTask(taskId).length();
+            PlanApproval.revokeTask(taskId);
+            AgentConfirmation.cancelAllForTask(taskId);
+            confirmVerdict = "cancelled";
+        } else {
+            cancelledApprovals = PlanApproval.revokeAction(taskId, actionId);
+            confirmVerdict = AgentConfirmation.cancelRemote(taskId, actionId);
+        }
+        AuditLog.write("confirmation_remote_cancel", new JSONObject()
+                .put("task_id", taskId).put("action_id", actionId)
+                .put("cancelled_approvals", cancelledApprovals)
+                .put("confirm_verdict", confirmVerdict == null ? "" : confirmVerdict));
+        return textContent("已取消任务 " + taskId + (actionId.isEmpty() ? " 的全部待确认动作" : " 动作 " + actionId)
+                + "：待确认动作 " + cancelledApprovals + " 条已撤销，确认门结果=" + confirmVerdict
+                + "。远程只能取消，不能放行；放行仅由设备端用户点击确认卡片/通知完成。");
     }
 
     /** 端到端运行指标：任务成功率、耗时 P50/P95、MCP 往返、截图/验证/等待、DEVICE_BUSY/STALE_PLAN/确认等 */

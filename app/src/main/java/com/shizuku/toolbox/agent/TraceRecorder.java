@@ -47,7 +47,8 @@ public final class TraceRecorder {
                 o.put("status", status);
                 o.put("attempts", attempts);
                 if (error != null && !error.isEmpty()) {
-                    o.put("error", error);
+                    // 错误信息可能回显输入内容/目标文本：统一脱敏后才保留
+                    o.put("error", PrivacySanitizer.redactFreeText(error));
                 }
             } catch (Exception ignored) {
             }
@@ -67,7 +68,8 @@ public final class TraceRecorder {
 
         TaskTrace(String taskId, String goal) {
             this.taskId = taskId;
-            this.goal = goal;
+            // 任务目标（自然语言）不落原文：只保留长度 + 不可逆摘要
+            this.goal = PrivacySanitizer.goalSummary(goal);
         }
 
         public JSONObject toJson() {
@@ -84,7 +86,7 @@ public final class TraceRecorder {
                 for (Step s : steps) arr.put(s.toJson());
                 o.put("steps", arr);
                 if (!summary.isEmpty()) {
-                    o.put("summary", summary);
+                    o.put("summary", PrivacySanitizer.redactFreeText(summary));
                 }
             } catch (Exception ignored) {
             }

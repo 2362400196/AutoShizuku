@@ -26,29 +26,33 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 设备侧风险确认（Phase 6 完整版）：
- * request_confirmation 动作触发高优先级通知（确认 / 取消按钮），
- * 用户点按钮，或上游通过 agent_confirm_task 应答；
- * 都没有则按 timeout 拒绝并停止计划（方案第十一章：副作用动作默认确认）。
+ * 设备侧风险确认（第三轮改造 P0 授权闭环）：
+ * request_confirmation 动作触发通知 / 桌面悬浮确认卡片（「确认执行 / 取消」按钮），
+ * 只有设备端真实点击才会放行（一次性状态迁移 PENDING → GRANTED / DENIED / EXPIRED，CAS 只接受第一次）；
+ * 远程 MCP 工具（agent_confirm_task）不再能提交允许，只能查询或取消（拒绝）；
+ * 超时/取消/任务取消立即结束等待并返回安全结果。
  */
 public final class AgentConfirmation {
 
     private static final String CHANNEL_ID = "agent_confirmation";
     private static final int NOTIFICATION_ID_BASE = 3000;
 
-    /** 一个等待中的确认请求 */
+    /** 一个等待中的确认请求（一次性：只有第一次状态迁移生效，后续应答返回 ALREADY_RESOLVED） */
     public static final class Pending {
         public final String taskId;
         public final String actionId;
         public final String reason;
         public final String summary;
+        public final String nonce;
         public final long createdAt = System.currentTimeMillis();
         public final long timeoutMs;
         final CountDownLatch latch = new CountDownLatch(1);
-        final AtomicBoolean granted = new AtomicBoolean(false);
+        /** PENDING / GRANTED / DENIED / EXPIRED —— CAS 一次性迁移 */
+        final AtomicReference<String> state = new AtomicReference<>("PENDING");
+        volatile boolean granted;
 
         Pending(String taskId, String actionId, String reason, String summary, long timeoutMs) {
             this.taskId = taskId;
@@ -56,11 +60,35 @@ public final class AgentConfirmation {
             this.reason = reason;
             this.summary = summary;
             this.timeoutMs = timeoutMs;
+            this.nonce = ActionGrants.newNonce();
         }
 
-        void respond(boolean grant) {
-            granted.set(grant);
-            latch.countDown();
+        /** 一次性迁移 PENDING → GRANTED/DENIED；仅第一次成功（并发应答只有一个生效） */
+        boolean resolve(boolean allow) {
+            if (state.compareAndSet("PENDING", allow ? "GRANTED" : "DENIED")) {
+                granted = allow;
+                latch.countDown();
+                return true;
+            }
+            return false;
+        }
+
+        /** PENDING → EXPIRED（超时/取消/任务结束）；不影响已决议结果 */
+        boolean expire() {
+            if (state.compareAndSet("PENDING", "EXPIRED")) {
+                granted = false;
+                latch.countDown();
+                return true;
+            }
+            return false;
+        }
+
+        public String stateName() {
+            return state.get();
+        }
+
+        public boolean isPending() {
+            return "PENDING".equals(state.get());
         }
     }
 
@@ -91,21 +119,33 @@ public final class AgentConfirmation {
             long deadline = System.currentTimeMillis() + timeoutMs;
             while (true) {
                 if (cancelled != null && cancelled.getAsBoolean()) {
+                    p.expire();
                     return "denied";
                 }
                 long remain = deadline - System.currentTimeMillis();
                 if (remain <= 0) {
+                    p.expire();
                     return "timeout";
                 }
                 if (p.latch.await(Math.min(remain, 500), TimeUnit.MILLISECONDS)) {
-                    return p.granted.get() ? "granted" : "denied";
+                    String st = p.stateName();
+                    if ("GRANTED".equals(st)) {
+                        return "granted";
+                    }
+                    if ("EXPIRED".equals(st)) {
+                        // 任务取消/主动撤销导致过期：按超时还是拒绝区分没有意义，统一安全拒绝
+                        return "denied";
+                    }
+                    return "denied";
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            p.expire();
             return "denied";
         } finally {
-            PENDING.remove(key);
+            p.expire();   // 仍是 PENDING 则置 EXPIRED（已决议的不受影响）
+            PENDING.remove(key, p);
             dismissNotification(appContext, p);
             dismissOverlay(key);
             // 确认结束：任务仍在执行则胶囊恢复「执行中」，否则收起
@@ -116,28 +156,78 @@ public final class AgentConfirmation {
         }
     }
 
-    /** agent_confirm_task / 通知按钮应答入口（幂等） */
-    public static boolean respond(String taskId, String actionId, boolean grant) {
-        Pending p = PENDING.get(taskId + "|" + actionId);
+    /**
+     * 设备端本地确认入口（第三轮改造 P0）：通知按钮 / 悬浮确认卡片点击时调用。
+     * 校验 taskId + actionId + nonce，只有匹配的等待中请求会被一次性迁移；
+     * 远程 MCP 工具没有任何路径能调用到 allow=true 的分支。
+     * 返回：granted / denied / already_resolved / not_found
+     */
+    public static String respondLocal(String taskId, String actionId, boolean allow, String nonce) {
+        Pending p = find(taskId, actionId);
         if (p == null) {
-            // 只给 taskId（上游可能不知道 actionId）：仅当该任务只有一个等待中的确认时允许，
-            // 避免一个应答误放行同任务的多个不同动作
-            Pending only = null;
-            int count = 0;
-            for (Pending q : PENDING.values()) {
-                if (q.taskId.equals(taskId)) {
-                    only = q;
-                    count++;
-                }
-            }
-            if (count == 1) {
-                only.respond(grant);
-                return true;
-            }
-            return false;
+            return "not_found";
         }
-        p.respond(grant);
-        return true;
+        if (nonce == null || !nonce.equals(p.nonce)) {
+            // 非本次设备端 UI 发出的凭据：拒绝，且不影响原等待项
+            return "bad_nonce";
+        }
+        boolean first = p.resolve(allow);
+        try {
+            JSONObject audit = new JSONObject();
+            audit.put("task_id", p.taskId).put("action_id", p.actionId)
+                    .put("decision", allow ? "allow" : "deny")
+                    .put("first", first)
+                    .put("state", p.stateName());
+            AuditLog.write("confirmation_local_ui", audit);
+        } catch (Throwable ignored) {
+        }
+        return first ? (allow ? "granted" : "denied") : "already_resolved";
+    }
+
+    /**
+     * 远程取消（agent_cancel_confirmation / agent_confirm_task(grant=false)）：
+     * 远端只能取消（变为 DENIED），永远不能放行。
+     */
+    public static String cancelRemote(String taskId, String actionId) {
+        Pending p = find(taskId, actionId);
+        if (p == null) {
+            return "not_found";
+        }
+        boolean first = p.resolve(false);
+        try {
+            JSONObject audit = new JSONObject();
+            audit.put("task_id", p.taskId).put("action_id", p.actionId)
+                    .put("first", first).put("state", p.stateName());
+            AuditLog.write("confirmation_remote_cancel", audit);
+        } catch (Throwable ignored) {
+        }
+        return first ? "denied" : "already_resolved";
+    }
+
+    /** 兼容包内旧调用（仅用于安全拒绝/过期，不放行） */
+    static void denyPending(Pending p) {
+        if (p != null) {
+            p.resolve(false);
+        }
+    }
+
+    private static Pending find(String taskId, String actionId) {
+        if (taskId == null || taskId.isEmpty()) {
+            return null;
+        }
+        if (actionId != null && !actionId.isEmpty()) {
+            return PENDING.get(taskId + "|" + actionId);
+        }
+        // 只给 taskId：仅当该任务只有一个等待中的确认时允许（避免误放行/误取消同任务的多个不同动作）
+        Pending only = null;
+        int count = 0;
+        for (Pending q : PENDING.values()) {
+            if (q.taskId.equals(taskId)) {
+                only = q;
+                count++;
+            }
+        }
+        return count == 1 ? only : null;
     }
 
     /** 当前是否有等待中的确认 */
@@ -155,6 +245,7 @@ public final class AgentConfirmation {
                 item.put("action_id", p.actionId);
                 item.put("reason", p.reason);
                 item.put("summary", p.summary);
+                item.put("state", p.stateName());
                 item.put("timeout_ms", p.timeoutMs);
                 item.put("elapsed_ms", System.currentTimeMillis() - p.createdAt);
                 o.put(e.getKey(), item);
@@ -164,12 +255,22 @@ public final class AgentConfirmation {
         return o;
     }
 
-    /** 任务取消时清理其所有等待中的确认 */
+    /** 任务取消时清理其所有等待中的确认（一次性置为拒绝） */
     public static void cancelAllForTask(String taskId) {
-        for (Map.Entry<String, Pending> e : PENDING.entrySet()) {
-            if (e.getValue().taskId.equals(taskId)) {
-                e.getValue().respond(false);
+        if (taskId == null) {
+            return;
+        }
+        for (Pending p : PENDING.values()) {
+            if (p.taskId.equals(taskId)) {
+                p.resolve(false);
             }
+        }
+    }
+
+    /** 一键撤销全部等待中的确认（设备端设置页「撤销信任」）：一律按拒绝处理，远程无法放行 */
+    public static void cancelAll() {
+        for (Pending p : PENDING.values()) {
+            p.resolve(false);
         }
     }
 
@@ -210,11 +311,13 @@ public final class AgentConfirmation {
             Intent grant = new Intent(appContext, AgentConfirmReceiver.class)
                     .setAction("com.shizuku.toolbox.agent.CONFIRM")
                     .putExtra("task_id", p.taskId)
-                    .putExtra("action_id", p.actionId);
+                    .putExtra("action_id", p.actionId)
+                    .putExtra("nonce", p.nonce);
             Intent deny = new Intent(appContext, AgentConfirmReceiver.class)
                     .setAction("com.shizuku.toolbox.agent.DENY")
                     .putExtra("task_id", p.taskId)
-                    .putExtra("action_id", p.actionId);
+                    .putExtra("action_id", p.actionId)
+                    .putExtra("nonce", p.nonce);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
             android.graphics.drawable.Icon icon = android.graphics.drawable.Icon.createWithResource(
                     appContext, android.R.drawable.ic_lock_idle_lock);
@@ -327,14 +430,14 @@ public final class AgentConfirmation {
                     deny.setOnClickListener(new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            AgentConfirmation.respond(p.taskId, p.actionId, false);
+                            respondLocal(p.taskId, p.actionId, false, p.nonce);
                             dismissOverlay(key);
                         }
                     });
                     grant.setOnClickListener(new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            AgentConfirmation.respond(p.taskId, p.actionId, true);
+                            respondLocal(p.taskId, p.actionId, true, p.nonce);
                             dismissOverlay(key);
                         }
                     });

@@ -210,8 +210,10 @@ public final class ActionDispatcher {
             }
             if (read != null && !read.isEmpty()) {
                 r.effectStatus = EFFECT_UNCERTAIN;
-                r.effectDetail = "输入后回读输入框内容不一致（回读「" + clip(read, 40)
-                        + "」，输入「" + clip(typed, 40) + "」）";
+                // 不回显回读/输入文本原文（可能被写入动作结果、Trace 与审计）：只给长度与摘要
+                r.effectDetail = "输入后回读输入框内容不一致（回读 " + read.length() + " 字 "
+                        + PrivacySanitizer.shortHash(read) + "，输入 " + typed.length() + " 字 "
+                        + PrivacySanitizer.shortHash(typed) + "）";
                 return;
             }
             if (changed) {

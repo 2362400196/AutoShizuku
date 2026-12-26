@@ -252,9 +252,14 @@ public final class AgentModels {
         public boolean confirmed;
         /**
          * 计划基于的状态版本（来自 agent_get_state 的 state_version）。
-         * -1 表示调用方未提供（旧版计划，按兼容路径执行并记录缺失提示）。
+         * 新协议必填整数；缺失/负数/类型错误时 stateBindingError 非空，运行时默认返回 INVALID_PLAN
+         * （仅当设备端显式开启 legacy 兼容开关时才允许无绑定执行，且限低风险动作）。
          */
         public long basedOnStateVersion = -1L;
+        /** 解析阶段发现的状态绑定错误（字段路径 + 原因）；空串表示合法 */
+        public String stateBindingError = "";
+        /** 是否提供了 based_on_state_version 字段 */
+        public boolean stateVersionProvided = false;
         /** 可选：计划基于的状态指纹（state_hash），提供时与版本一并校验 */
         public String basedOnStateHash = "";
 
@@ -284,10 +289,25 @@ public final class AgentModels {
         plan.planId = root.optString("plan_id", "");
         plan.goal = root.optString("goal", "");
         plan.confirmed = root.optBoolean("confirmed", false);
-        plan.basedOnStateVersion = root.has("based_on_state_version")
-                ? root.optLong("based_on_state_version", -1L) : -1L;
-        if (plan.basedOnStateVersion < -1L) {
-            plan.basedOnStateVersion = -1L;
+        // 状态版本绑定（第三轮改造 Stage 4）：必填整数，缺失/负数/类型错误不在解析阶段静默转 -1，
+        // 而是记录明确字段错误，由运行时返回 INVALID_PLAN（除非设备端显式开启 legacy 兼容且限低风险动作）。
+        plan.stateVersionProvided = root.has("based_on_state_version");
+        Object bv = root.opt("based_on_state_version");
+        plan.basedOnStateVersion = -1L;
+        plan.stateBindingError = "";
+        if (!plan.stateVersionProvided || bv == null || bv == JSONObject.NULL) {
+            plan.stateBindingError = "缺少必填字段 $.based_on_state_version（整数，取自 agent_get_state 的 state_version；"
+                    + "旧计划不能静默放行，请重新观察后基于最新 state_version 规划）";
+        } else if (!(bv instanceof Integer || bv instanceof Long || bv instanceof Short || bv instanceof Byte)) {
+            plan.stateBindingError = "$.based_on_state_version 必须是整数（当前值类型："
+                    + bv.getClass().getSimpleName() + "）";
+        } else {
+            long v = ((Number) bv).longValue();
+            if (v < 0) {
+                plan.stateBindingError = "$.based_on_state_version 不能为负数（当前值 " + v + "）";
+            } else {
+                plan.basedOnStateVersion = v;
+            }
         }
         plan.basedOnStateHash = root.optString("based_on_state_hash", "").trim();
         JSONArray actions = root.optJSONArray("actions");

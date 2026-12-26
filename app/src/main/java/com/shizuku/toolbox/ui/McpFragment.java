@@ -92,6 +92,9 @@ public class McpFragment extends Fragment {
     private MaterialSwitch switchDefaultVirtual;
     private MaterialSwitch switchTrustMainToken;
     private MaterialSwitch switchTaskIsland;
+    private MaterialSwitch switchLegacyPlans;
+    private MaterialSwitch switchRawInputConsent;
+    private com.google.android.material.button.MaterialButton btnRevokeAllTrust;
     private LinearLayout llWhitelist;
     private TextView tvWhitelistEmpty;
     private MaterialButton btnWhitelistAdd;
@@ -151,6 +154,9 @@ public class McpFragment extends Fragment {
         switchDefaultVirtual = view.findViewById(R.id.switch_default_virtual);
         switchTrustMainToken = view.findViewById(R.id.switch_trust_main_token);
         switchTaskIsland = view.findViewById(R.id.switch_task_island);
+        switchLegacyPlans = view.findViewById(R.id.switch_legacy_plans);
+        switchRawInputConsent = view.findViewById(R.id.switch_raw_input_consent);
+        btnRevokeAllTrust = view.findViewById(R.id.btn_revoke_all_trust);
         llWhitelist = view.findViewById(R.id.ll_whitelist_apps);
         tvWhitelistEmpty = view.findViewById(R.id.tv_whitelist_empty);
         btnWhitelistAdd = view.findViewById(R.id.btn_whitelist_add);
@@ -201,6 +207,34 @@ public class McpFragment extends Fragment {
             }
         });
 
+        switchLegacyPlans.setChecked(McpConfig.isLegacyPlanAllowed(requireContext()));
+        switchLegacyPlans.setOnCheckedChangeListener((buttonView, checked) -> {
+            McpConfig.setLegacyPlanAllowed(requireContext(), checked);
+            toast(checked
+                    ? "已允许旧协议计划（仅低风险动作；中高风险仍拒绝或需手机确认）"
+                    : "已关闭旧协议计划：缺少 based_on_state_version 的计划一律拒绝");
+        });
+
+        switchRawInputConsent.setChecked(
+                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(requireContext()));
+        switchRawInputConsent.setOnCheckedChangeListener((buttonView, checked) -> {
+            com.shizuku.toolbox.agent.PrivacyConsent.setRawInputConsent(requireContext(), checked,
+                    "trajectory_input_text", 24L * 3600 * 1000);
+            toast(checked
+                    ? "已授权 24 小时内轨迹可保存输入原文（到期自动恢复脱敏）"
+                    : "已关闭：轨迹/审计/Trace 一律脱敏");
+        });
+
+        btnRevokeAllTrust.setOnClickListener(v -> {
+            com.shizuku.toolbox.agent.CallerContext.clearAllSessionTrust();
+            com.shizuku.toolbox.agent.PlanApproval.revokeAll();
+            com.shizuku.toolbox.agent.ActionGrants.revokeAll();
+            com.shizuku.toolbox.agent.AgentConfirmation.cancelAll();
+            com.shizuku.toolbox.agent.AgentPolicy.clear(requireContext());
+            refreshWhitelist();
+            toast("已撤销全部会话信任、动作授权、待确认项与信任应用白名单");
+        });
+
         btnToggle.setOnClickListener(v -> onToggleClick());
         btnSave.setOnClickListener(v -> onSaveClick());
         btnCopyToken.setOnClickListener(v -> {
@@ -238,6 +272,9 @@ public class McpFragment extends Fragment {
         switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(ctx));
         switchTrustMainToken.setChecked(McpConfig.isTrustMainToken(ctx));
         switchTaskIsland.setChecked(McpConfig.isTaskIslandEnabled(ctx));
+        switchLegacyPlans.setChecked(McpConfig.isLegacyPlanAllowed(ctx));
+        switchRawInputConsent.setChecked(
+                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(ctx));
         refreshWhitelist();
         refreshCallerTokens();
         updateUi();

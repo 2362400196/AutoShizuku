@@ -31,6 +31,9 @@ public final class McpConfig {
     // 任务「灵动岛」顶部胶囊（执行中/等待确认/结果实时悬浮显示）
     private static final String KEY_TASK_ISLAND = "task_island_enabled";
 
+    // 旧协议兼容：允许缺失 based_on_state_version 的计划执行（仅低风险动作；默认关闭）
+    private static final String KEY_ALLOW_LEGACY_PLANS = "allow_legacy_plans";
+
     // 云端中继
     private static final String KEY_RELAY_ENABLED = "relay_enabled";
     private static final String KEY_RELAY_URL = "relay_url";
@@ -125,6 +128,21 @@ public final class McpConfig {
 
     public static void setTaskIslandEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_TASK_ISLAND, enabled).apply();
+    }
+
+    // ------------------------------------------------------------ 旧协议兼容（默认关闭）
+
+    /**
+     * 是否允许缺失 based_on_state_version 的旧版计划：默认 false。
+     * 即使开启也只允许低风险动作（launch_app / 只读 / press_back 等），中高风险动作仍要求
+     * 新协议显式绑定 state_version；此开关只能由设备端设置修改，模型参数不能打开。
+     */
+    public static boolean isLegacyPlanAllowed(Context context) {
+        return prefs(context).getBoolean(KEY_ALLOW_LEGACY_PLANS, false);
+    }
+
+    public static void setLegacyPlanAllowed(Context context, boolean allowed) {
+        prefs(context).edit().putBoolean(KEY_ALLOW_LEGACY_PLANS, allowed).apply();
     }
 
     // ------------------------------------------------------------ 云端中继

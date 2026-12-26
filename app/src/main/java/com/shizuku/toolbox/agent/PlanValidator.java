@@ -31,8 +31,20 @@ public final class PlanValidator {
      * args 校验放在这里而不是执行器——非法参数永远不该到达执行器。
      */
     public static void validate(AgentModels.ActionPlan plan) throws ValidationException {
+        validate(plan, false);
+    }
+
+    /**
+     * @param allowLegacyNoBinding 设备端显式开启的旧协议兼容（仅限低风险动作，由运行时再收敛）；
+     *                             默认 false：缺失/非法 based_on_state_version 一律 INVALID_PLAN。
+     */
+    public static void validate(AgentModels.ActionPlan plan, boolean allowLegacyNoBinding)
+            throws ValidationException {
         if (plan == null) {
             throw new ValidationException("计划为空");
+        }
+        if (!allowLegacyNoBinding && plan.stateBindingError != null && !plan.stateBindingError.isEmpty()) {
+            throw new ValidationException("INVALID_PLAN：" + plan.stateBindingError);
         }
         if (plan.actions.size() == 0) {
             throw new ValidationException("计划没有任何动作");
