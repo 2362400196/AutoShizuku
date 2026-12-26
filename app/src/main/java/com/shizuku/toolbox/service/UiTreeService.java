@@ -57,6 +57,15 @@ public class UiTreeService extends AccessibilityService {
         return instance != null;
     }
 
+    /**
+     * 已连接的无障碍服务实例（未连接返回 null）。供任务灵动岛等无障碍悬浮窗借它的
+     * WindowManager 创建 TYPE_ACCESSIBILITY_OVERLAY 窗口——这类窗口能盖在状态栏/挖孔区之上，
+     * 普通 TYPE_APPLICATION_OVERLAY 则永远在状态栏下面。
+     */
+    public static UiTreeService connectedInstance() {
+        return instance;
+    }
+
     /** 当前窗口/内容变化纪元（感知层缓存失效依据） */
     public static long stateEpoch() {
         return STATE_EPOCH.get();

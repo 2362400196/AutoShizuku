@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -26,8 +27,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 任务「灵动岛」顶部胶囊（悬浮窗，不依赖 Service 生命周期）：
- * 在屏幕顶部中央以 iOS 灵动岛风格的黑色圆角胶囊实时显示当前正在做的事——
+ * 任务「灵动岛」顶部胶囊（本应用自绘悬浮窗，不依赖 Service 生命周期；并非小米超级岛/焦点通知）：
+ * 贴在屏幕顶部正中（状态栏 / 挖孔区域，FLAG_LAYOUT_IN_SCREEN + fitInsetsTypes(0)），以 iOS 灵动岛风格的黑色圆角胶囊实时显示当前正在做的事——
  *  - 执行中：蓝色呼吸点 + 「正在执行 2/5」+ 当前动作描述；
  *  - 等待确认：琥珀色点 + 「等待确认」+ 确认摘要（计划 request_confirmation / 动作级确认 / 直接动作拦截均在此显示）；
  *  - 完成/失败/取消：绿/红/灰点显示结果，约 3.6 秒后自动收起；
@@ -214,7 +215,9 @@ public final class TaskIsland {
 
     private static boolean enabled(Context ctx) {
         try {
-            return McpConfig.isTaskIslandEnabled(ctx) && Settings.canDrawOverlays(ctx);
+            // 无障碍在线时用无障碍悬浮窗（可贴状态栏/挖孔区，无需悬浮窗权限）；否则退回普通应用悬浮窗（需悬浮窗权限）
+            return McpConfig.isTaskIslandEnabled(ctx)
+                    && (UiTreeService.isConnected() || Settings.canDrawOverlays(ctx));
         } catch (Throwable t) {
             return false;
         }
@@ -253,35 +256,102 @@ public final class TaskIsland {
 
     private static void ensureAttached() {
         try {
-            if (attached && root != null) {
+            if (attached && root != null && root.isAttachedToWindow()) {
                 return;
             }
-            if (app == null || !Settings.canDrawOverlays(app)) {
+            if (app == null) {
                 return;
             }
-            if (wm == null) {
-                wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
+            // 旧窗口已失效（例如无障碍服务断连导致无障碍悬浮窗被系统移除）→ 清理后重建
+            if (root != null) {
+                try {
+                    if (attached && wm != null) {
+                        wm.removeView(root);
+                    }
+                } catch (Throwable ignored) {
+                }
             }
-            if (wm == null) {
-                return;
-            }
+            attached = false;
+            root = null;
             buildViews();
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            // 系统截屏/投屏不包含胶囊：不影响屏幕 OCR、capture_screen 与实时推流画面
-                            | WindowManager.LayoutParams.FLAG_SECURE,
-                    PixelFormat.TRANSLUCENT);
-            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.y = statusBarHeight() + dp(6);
-            wm.addView(root, lp);
-            attached = true;
+            if (addOverlay(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)) {
+                attached = true;
+                return;
+            }
+            // 无障碍未连接：退回普通应用悬浮窗（会被系统排到状态栏下方，y 相对状态栏底边）
+            if (!Settings.canDrawOverlays(app)) {
+                root = null;
+                return;
+            }
+            if (addOverlay(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)) {
+                attached = true;
+            } else {
+                root = null;
+            }
         } catch (Throwable t) {
             attached = false;
             root = null;
+        }
+    }
+
+    /**
+     * 挂载胶囊窗口。无障碍悬浮窗（TYPE_ACCESSIBILITY_OVERLAY）位于状态栏 / 通知栏之上，
+     * 可以像系统灵动岛一样贴在屏幕顶部正中（覆盖挖孔区）；普通应用悬浮窗只能落在状态栏下方。
+     */
+    private static boolean addOverlay(int type) {
+        try {
+            boolean a11y = type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
+            WindowManager useWm;
+            if (a11y) {
+                UiTreeService svc = UiTreeService.connectedInstance();
+                if (svc == null) {
+                    return false;
+                }
+                useWm = (WindowManager) svc.getSystemService(Context.WINDOW_SERVICE);
+            } else {
+                useWm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
+            }
+            if (useWm == null || root == null) {
+                return false;
+            }
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    // 系统截屏/投屏不包含胶囊：不影响屏幕 OCR、capture_screen 与实时推流画面
+                    | WindowManager.LayoutParams.FLAG_SECURE;
+            if (a11y) {
+                flags |= WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            }
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    type,
+                    flags,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            if (a11y) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    // 不按状态栏/挖孔/IME 内边距挪动窗口，贴合屏幕顶部（系统 0~152px 状态栏带）
+                    lp.setFitInsetsTypes(0);
+                    lp.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                } else if (Build.VERSION.SDK_INT >= 28) {
+                    lp.layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                }
+                // 状态栏带内垂直居中：折叠态高约 34dp（本机状态栏 152px≈47dp → 顶部留 ~6dp）
+                lp.y = Math.max(dp(4), Math.round((statusBarHeight() - dp(34)) / 2.0f));
+            } else {
+                // 普通应用悬浮窗的父区域从状态栏底边开始，再留 4dp 即可
+                lp.y = dp(4);
+            }
+            useWm.addView(root, lp);
+            wm = useWm;
+            Log.d(TAG, "attached type=" + (a11y ? "accessibility" : "application")
+                    + " y=" + lp.y + " flags=0x" + Integer.toHexString(flags));
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "addOverlay failed type=" + type + ": " + t);
+            return false;
         }
     }
 
