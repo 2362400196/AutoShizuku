@@ -148,6 +148,10 @@ public class McpServerService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        try {
+            AccessibilityGuard.kick(this, "mcp_service_start");
+        } catch (Throwable ignored) {
+        }
         return START_STICKY;
     }
 

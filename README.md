@@ -15,6 +15,7 @@
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
 - **安全拦截 fail-closed（v1.23）**：主访问令牌、未开启「信任」的调用方令牌与未鉴权调用方属于未受信任调用方——计划内除只读/`launch_app`/`press_back` 外的动作（含 `tap`/`swipe`/`scroll`/`click_node`/`input_text` 等中风险动作）一律返回 `NEED_CONFIRMATION` 并逐动作 `agent_confirm_action` 确认，模型自报 `risk:"high"` 会把设备端等级升级为 `high`（只升不降）；计划外直接动作工具（`tap`/`swipe`/`long_press`/`key`/`text_input`/`actions`/`ocr_find(click=true)`/`recording_play`/`recording_delete`）会弹手机确认卡片/通知并阻塞等待，45 秒未确认或用户取消返回「安全拦截」**不执行**（用户同意可点手机「确认执行」或上游 `agent_confirm_task` 放行）；受信任调用方令牌、白名单应用仍跳过逐动作确认，只读工具不受限。堵住「用坐标点击发送按钮等语义不明动作只判 medium、直接执行绕过确认门」的漏洞
 - **应用级护栏 + 动作后验（v1.24）**：`agent_app_guard` 按前台应用分三档——`user_only`（系统设置/权限管理/支付金融类默认）不自动代操作，计划返回 `NEEDS_USER` 并交还用户；`confirm` 强制每步确认（不受白名单/受信任令牌豁免）；`allow` 照常。计划动作返回后核实效果（主屏无障碍可用时输入框回读/窗口变化），动作结果带 `effect_status`（`confirmed`/`uncertain`），未核实的列入 `uncertain_actions` 且不自动重试，要求先 `agent_get_state` 核实、不要直接重放（防重复发送/支付）；点击优先走无障碍节点 `performAction`，失败回退坐标注入；`wait_until` 观察到界面变化即唤醒；计划动作支持 `optional:true`（目标缺失/无法唯一确定时记为 `SKIPPED` 继续）、条件新增 `text_equals`；成功录制的 recorded 轨迹视为技能草稿（`review_state=draft`），由用户审阅后用 `agent_skill_adopt` 收下（转长期 `taught`）或丢弃
+- **无障碍自愈守护（v1.25）**：MIUI / HyperOS 常把第三方无障碍从系统「已启用无障碍服务」列表里移除（force-stop、清理、升级安装、系统自动关闭都会），导致 `find_element` / `ui_dump` 失效。本应用一旦开启过无障碍就记住并低频巡检（15 秒）：列表里被移除 → 用 Shizuku shell（或经 Shizuku 一次性 `pm grant WRITE_SECURE_SETTINGS` 后本进程直写）合并原列表只把本服务补回并打开总开关；已登记但 10 秒未绑定 → 「摘除 → 间隔 1.2 秒 → 重新登记」触发重绑；连接稳定 60 秒重置指数退避（5 秒起、上限 10 分钟、连续 8 次封顶）；只增删本应用条目、不动其它应用的无障碍，从未开启过不会擅自替用户开启。开机 / 应用更新 / 回到前台 / 无障碍连接时都会检查，「概览」页无障碍卡片显示守护状态并带「被系统关闭后自动恢复（自愈守护）」开关可随时暂停
 - **无障碍找元素**：`find_element` 按文字/描述定位控件坐标，无需等待界面空闲（需开启无障碍服务）
 - **跨应用悬浮球**：截屏点按、返回/主页，随手操控；支持**手势录制与回放**（getevent 捕获真实触摸，生成 tap/swipe/long_press/key 脚本；「操控」页可设**循环次数**，回放时按次数重复、可随时点「停止」中断）
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
@@ -93,7 +94,7 @@
 ## 建议
 
 - 重复任务优先用 `agent_execute_plan` / `agent_skill_run`（本地连续执行、逐步验证），比逐个调用单步工具快一个数量级
-- 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）
+- 使用 `find_element` 前先在系统设置中开启「AutoShizuku · 界面读取」无障碍服务（同时提供后台保活）；开启过一次后 v1.25 自愈守护会在系统把它从启用列表移除或掉线时自动恢复（只补回本应用条目，需 Shizuku 运行；「概览」页可查看状态或暂停）
 - 无控件树的应用（如微信）用 `ocr_find` 视觉定位替代 `find_element`；`agent_get_state`/`ui_dump`/`find_element` 在控件树为空时也会自动用 OCR 兜底，不需要因为「控件树没有」而停止任务
 - 需要一边让自动化跑任务、一边正常使用手机时，用虚拟屏：`virtual_display(action=create)`，后续工具传 `display="virtual"`（Agent 计划同样支持）；也可在 App「操控」页开启后点「在虚拟屏打开应用」直接选 App（预览与点按会自动切到虚拟屏），点「悬浮小窗」则把虚拟屏画面缩小叠加到主屏任意界面（可拖动 / 调整大小，便于切到桌面或其他应用时继续观察），或在 App「设置」页打开「默认目标屏：虚拟屏（AI / MCP）」让所有未指定 display 的调用默认走虚拟屏
 - 需要某应用完全免逐动作风险确认时，在手机本机配置信任白名单：`agent_policy_whitelist(action="add", packages=["com.android.settings"])`（仅本机持久化，计划/模型不能自声明；`request_confirmation`、状态过期、同屏互斥与防重放保护不受影响）

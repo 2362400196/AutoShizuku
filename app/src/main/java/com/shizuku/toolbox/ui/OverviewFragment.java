@@ -22,9 +22,11 @@ import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.shizuku.toolbox.R;
 import com.shizuku.toolbox.ShellManager;
 import com.shizuku.toolbox.ShizukuState;
+import com.shizuku.toolbox.service.AccessibilityGuard;
 import com.shizuku.toolbox.service.UiTreeService;
 import com.shizuku.toolbox.util.Ui;
 
@@ -48,9 +50,32 @@ public class OverviewFragment extends Fragment {
     private MaterialButton btnOpenShizuku;
     private MaterialButton btnBindService;
     private MaterialButton btnReadProps;
+    private MaterialSwitch switchA11yGuard;
+    private boolean syncingGuardSwitch;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean propsLoading;
+    private boolean shownA11yConnected;
+    private String shownGuardStatus = "";
+
+    /** 页面在前台时轻量轮询无障碍状态，连接/被恢复后及时刷新状态文案 */
+    private final Runnable a11yTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded() || getView() == null) {
+                return;
+            }
+            try {
+                boolean connected = UiTreeService.isConnected();
+                String guard = AccessibilityGuard.statusSummary(requireContext());
+                if (connected != shownA11yConnected || !guard.equals(shownGuardStatus)) {
+                    refreshUi();
+                }
+            } catch (Throwable ignored) {
+            }
+            mainHandler.postDelayed(this, 1500);
+        }
+    };
 
     private final ShizukuState.Listener shizukuListener = this::refreshUi;
     private final ShellManager.StateListener shellListener = this::refreshUi;
@@ -81,6 +106,20 @@ public class OverviewFragment extends Fragment {
         btnOpenShizuku = view.findViewById(R.id.btn_open_shizuku);
         btnBindService = view.findViewById(R.id.btn_bind_service);
         btnReadProps = view.findViewById(R.id.btn_read_props);
+        switchA11yGuard = view.findViewById(R.id.switch_a11y_guard);
+        if (switchA11yGuard != null) {
+            switchA11yGuard.setChecked(AccessibilityGuard.isGuardEnabled(requireContext()));
+            switchA11yGuard.setOnCheckedChangeListener((btn, checked) -> {
+                if (syncingGuardSwitch) {
+                    return;
+                }
+                AccessibilityGuard.setGuardEnabled(requireContext(), checked);
+                if (checked) {
+                    AccessibilityGuard.kick(requireContext(), "guard_switch_on");
+                }
+                refreshUi();
+            });
+        }
 
         view.findViewById(R.id.btn_refresh).setOnClickListener(v -> {
             ShizukuState.refresh();
@@ -101,7 +140,16 @@ public class OverviewFragment extends Fragment {
     public void onResume() {
         super.onResume();
         ShizukuState.refresh();
+        AccessibilityGuard.kick(requireContext(), "overview_resume");
         refreshUi();
+        mainHandler.removeCallbacks(a11yTicker);
+        mainHandler.postDelayed(a11yTicker, 1500);
+    }
+
+    @Override
+    public void onPause() {
+        mainHandler.removeCallbacks(a11yTicker);
+        super.onPause();
     }
 
     @Override
@@ -192,20 +240,33 @@ public class OverviewFragment extends Fragment {
         // 无障碍运行状态（find_element / ui_dump 的数据来源 + 全家桶保活）
         boolean a11yConnected = UiTreeService.isConnected();
         boolean a11yEnabled = UiTreeService.isAccessibilityEnabled(requireContext());
+        shownA11yConnected = a11yConnected;
+        shownGuardStatus = AccessibilityGuard.statusSummary(requireContext());
+        String guardLine = "\n" + shownGuardStatus;
         if (a11yConnected) {
             tvServiceStatus.setText("无障碍：运行中 ✓\n"
-                    + "find_element / ui_dump 毫秒级直读控件树；MCP 服务与悬浮球掉线时自动拉起");
+                    + "find_element / ui_dump 毫秒级直读控件树；MCP 服务与悬浮球掉线时自动拉起"
+                    + guardLine);
             btnBindService.setText("无障碍设置");
             btnBindService.setEnabled(true);
         } else if (a11yEnabled) {
-            tvServiceStatus.setText("无障碍：已开启，服务连接中…（稍后自动就绪）");
+            tvServiceStatus.setText("无障碍：已开启，服务连接中…（稍后自动就绪）" + guardLine);
             btnBindService.setText("无障碍设置");
             btnBindService.setEnabled(true);
         } else {
             tvServiceStatus.setText("无障碍：未开启\n"
-                    + "find_element / ui_dump 将不可用；开启后同时为 MCP 服务提供系统级保活");
+                    + "find_element / ui_dump 将不可用；开启后同时为 MCP 服务提供系统级保活"
+                    + guardLine);
             btnBindService.setText("去开启无障碍");
             btnBindService.setEnabled(true);
+        }
+        if (switchA11yGuard != null) {
+            boolean guardOn = AccessibilityGuard.isGuardEnabled(requireContext());
+            if (switchA11yGuard.isChecked() != guardOn) {
+                syncingGuardSwitch = true;
+                switchA11yGuard.setChecked(guardOn);
+                syncingGuardSwitch = false;
+            }
         }
 
         rebuildPermCheck();

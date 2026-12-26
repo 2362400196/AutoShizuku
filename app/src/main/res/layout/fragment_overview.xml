@@ -247,6 +247,25 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:text="去开启无障碍" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_a11y_guard"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:checked="true"
+                    android:text="被系统关闭后自动恢复（自愈守护）"
+                    android:textColor="@color/onSurface"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="MIUI / HyperOS 常把第三方无障碍从启用列表中移除。开启本应用无障碍后，守护会通过 Shizuku 自动把服务补回启用列表或重新绑定；仅增删本应用条目，不改动其它应用的无障碍。关闭此开关则停止自动恢复。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="11sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

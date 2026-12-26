@@ -45,6 +45,8 @@ public class UiTreeService extends AccessibilityService {
                         && !AutomationOverlayService.isRunning()) {
                     AutomationOverlayService.start(UiTreeService.this);
                 }
+                // 顺便踢一次无障碍自愈检查（连接稳定时只做轻量状态判断）
+                AccessibilityGuard.kick(UiTreeService.this, "self_heal");
             } catch (Throwable ignored) {
             }
             MAIN.postDelayed(this, SELF_HEAL_INTERVAL_MS);
@@ -76,8 +78,9 @@ public class UiTreeService extends AccessibilityService {
             if (TextUtils.isEmpty(enabled)) {
                 return false;
             }
-            String me = context.getPackageName() + "/" + UiTreeService.class.getName();
-            return enabled.contains(me);
+            String pkg = context.getPackageName();
+            String cls = UiTreeService.class.getName();
+            return AccessibilityGuard.containsSelf(enabled, pkg, cls);
         } catch (Throwable t) {
             return false;
         }
@@ -277,9 +280,11 @@ public class UiTreeService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        android.util.Log.i("UiTreeService", "onServiceConnected");
         // 自愈：无障碍一旦连上就确保 MCP 服务在运行，并启动周期性自愈循环
         try {
             McpServerService.start(this);
+            AccessibilityGuard.kick(this, "a11y_connected");
         } catch (Throwable ignored) {
         }
         MAIN.removeCallbacks(selfHealLoop);
@@ -303,7 +308,14 @@ public class UiTreeService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         instance = null;
+        android.util.Log.i("UiTreeService", "onUnbind");
         MAIN.removeCallbacks(selfHealLoop);
         return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        android.util.Log.i("UiTreeService", "onDestroy");
+        super.onDestroy();
     }
 }

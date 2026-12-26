@@ -21,6 +21,11 @@
     <!-- 开机自启（拉起 MCP 服务） -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- 无障碍自愈守护：经 Shizuku 一次性授权后可直接把本服务写回系统无障碍启用列表 -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <!-- 云端中继保活：熄屏期间保持心跳与重连 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -93,13 +98,14 @@
             android:name=".agent.AgentConfirmReceiver"
             android:exported="false" />
 
-        <!-- 开机自启 -->
+        <!-- 开机自启 / 应用更新后恢复 -->
         <receiver
             android:name=".service.BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 

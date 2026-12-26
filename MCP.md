@@ -123,6 +123,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 - 限制：最多 120 步；多指同时按下的手势无法还原（丢弃）；中文输入属输入法层面不在录制范围
 
 > **无障碍服务**：只有 `find_element` 需要开启无障碍服务（设置 → 无障碍 → 已下载的应用 → AutoShizuku）。`ui_dump` 在无障碍开启时直读更快、未开启时自动回退 `uiautomator`，其余工具均不依赖无障碍。
+>
+> **无障碍自愈守护（v1.25）**：MIUI / HyperOS 常在后台把第三方无障碍从启用列表里移除（force-stop、省电清理、应用更新、系统自动关闭），`find_element` 随之失效。本应用只要开启过一次无障碍就会低频巡检（15 秒）：① 列表里消失 → 合并当前列表仅把 `com.shizuku.toolbox/com.shizuku.toolbox.service.UiTreeService` 补回并置 `accessibility_enabled=1`；② 已登记但超过 10 秒未绑定 → 「摘除本条目 → 间隔 1.2 秒 → 重新登记」（不移除其它应用、不关全局无障碍开关）；③ 连接稳定 60 秒重置退避计数，连续写入指数退避（5 秒起、上限 10 分钟、最多 8 次连写）。写入走 Shizuku shell 的 `settings put secure`，若通过 Shizuku 成功执行一次 `pm grant com.shizuku.toolbox android.permission.WRITE_SECURE_SETTINGS` 后则本进程直写（Shizuku 掉线时也能恢复）。从未开启过无障碍时不会自动写入；触发时机：开机、`MY_PACKAGE_REPLACED`、App 启动/回到前台、MCP 服务启动、无障碍连接与 30 秒自愈循环。「概览」页无障碍卡片显示守护状态，并可用「被系统关闭后自动恢复（自愈守护）」开关暂停。
 
 ## 4. 客户端配置
 
