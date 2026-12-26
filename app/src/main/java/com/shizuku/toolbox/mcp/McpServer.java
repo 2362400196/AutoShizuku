@@ -663,16 +663,19 @@ public final class McpServer {
         return CallerTokens.findByToken(appContext, presented) != null;
     }
 
-    /** 当前请求的调用方身份：主令牌=默认令牌（需确认）；调用方令牌按其信任开关 */
+    /**
+     * 当前请求的调用方身份：主令牌=默认令牌（是否受信任取 App「设置」页的「信任默认令牌」开关，默认信任）；
+     * 调用方令牌按其自身的信任开关。
+     */
     private CallerContext.Caller resolveCaller(Request req) {
         String presented = presentedToken(req);
         String required = token;
         if (presented.isEmpty()) {
             return required == null || required.isEmpty()
-                    ? CallerContext.Caller.anonymous() : CallerContext.Caller.main();
+                    ? CallerContext.Caller.anonymous() : mainCaller();
         }
         if (required != null && !required.isEmpty() && constantTimeEquals(required, presented)) {
-            return CallerContext.Caller.main();
+            return mainCaller();
         }
         CallerTokens.Entry e = CallerTokens.findByToken(appContext, presented);
         if (e != null) {
@@ -682,7 +685,12 @@ public final class McpServer {
             // 未启用主令牌鉴权：未知令牌按匿名处理
             return CallerContext.Caller.anonymous();
         }
-        return CallerContext.Caller.main();
+        return mainCaller();
+    }
+
+    /** 主令牌（默认令牌）：按本机「信任默认令牌」开关决定是否免逐动作确认（默认信任，v1.26） */
+    private CallerContext.Caller mainCaller() {
+        return CallerContext.Caller.main(McpConfig.isTrustMainToken(appContext));
     }
 
     private static boolean constantTimeEquals(String a, String b) {

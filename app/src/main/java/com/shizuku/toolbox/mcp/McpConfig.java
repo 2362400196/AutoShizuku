@@ -25,6 +25,9 @@ public final class McpConfig {
     // 默认目标屏（AI/MCP 工具未传 display 时）
     private static final String KEY_DEFAULT_DISPLAY = "default_display";
 
+    // 主访问令牌（默认令牌）是否按受信任调用方处理（默认 true：免逐动作确认）
+    private static final String KEY_TRUST_MAIN_TOKEN = "trust_main_token";
+
     // 云端中继
     private static final String KEY_RELAY_ENABLED = "relay_enabled";
     private static final String KEY_RELAY_URL = "relay_url";
@@ -89,6 +92,21 @@ public final class McpConfig {
 
     public static void setDefaultVirtualDisplay(Context context, boolean virtual) {
         prefs(context).edit().putBoolean(KEY_DEFAULT_DISPLAY, virtual).apply();
+    }
+
+    // ------------------------------------------------------------ 默认令牌信任
+
+    /**
+     * 主访问令牌（默认令牌）是否视为受信任调用方：默认 true。
+     * 开启时通过主令牌发起的请求免逐动作确认（与受信任调用方令牌一致），
+     * 关闭后主令牌按未受信任处理：计划内除只读/启动/返回外的动作逐动作确认，直接动作工具弹手机确认。
+     */
+    public static boolean isTrustMainToken(Context context) {
+        return prefs(context).getBoolean(KEY_TRUST_MAIN_TOKEN, true);
+    }
+
+    public static void setTrustMainToken(Context context, boolean trusted) {
+        prefs(context).edit().putBoolean(KEY_TRUST_MAIN_TOKEN, trusted).apply();
     }
 
     // ------------------------------------------------------------ 云端中继

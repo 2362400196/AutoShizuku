@@ -294,65 +294,82 @@ public final class VoiceInputSwitcher {
 
     private static Result tryOcr(Context ctx, ShellManager shell, int display) {
         Result res = new Result();
-        Bitmap bmp = capture(shell, display);
-        if (bmp == null) {
-            return res;
-        }
-        try {
-            JSONArray lines;
-            try {
-                lines = OcrHelper.recognize(ctx, bmp);
-            } catch (Throwable t) {
-                return res; // OCR 插件不可用等：不阻断正常输入
-            }
-            JSONObject voice = findVoiceLine(lines, bmp.getWidth(), bmp.getHeight());
-            if (voice == null) {
-                return res; // 底部没有语音输入提示：不是语音模式
-            }
-            res.detected = true;
-            JSONArray bounds = voice.optJSONArray("bounds");
-            int left = bounds != null && bounds.length() >= 4
-                    ? bounds.optInt(0) : voice.optInt("center_x") - 60;
-            int top = bounds != null && bounds.length() >= 4
-                    ? bounds.optInt(1) : voice.optInt("center_y") - 24;
-            int bottom = bounds != null && bounds.length() >= 4
-                    ? bounds.optInt(3) : voice.optInt("center_y") + 24;
-            int vcx = voice.optInt("center_x");
-            int vcy = voice.optInt("center_y");
-            int[] toggle = findLeftIconCenter(bmp, left, top, bottom);
-            if (toggle == null) {
-                res.message = "检测到输入框处于语音输入模式（屏幕底部为「按住 说话」），"
-                        + "但没找到左侧的键盘切换按钮；请先点击输入框左侧的键盘图标切回键盘输入，再重新输入";
+        final int maxAttempts = 2;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            Bitmap bmp = capture(shell, display);
+            if (bmp == null) {
                 return res;
             }
-            tap(shell, display, toggle[0], toggle[1]);
-            sleep(480);
-            if (display == 0 && isImeShown(shell)) {
-                // 点击切换按钮后键盘直接弹出：焦点已在输入框
-                res.switched = true;
-                res.message = "检测到输入框处于语音输入模式，已自动点击键盘切换按钮并弹出键盘";
-                return res;
-            }
-            // 键盘未自动弹出：再点原语音按钮中心（键盘模式下的输入框位置）聚焦输入框
-            tap(shell, display, vcx, vcy);
-            sleep(620);
-            boolean ok;
-            if (display == 0 && isImeShown(shell)) {
-                ok = true;
-            } else {
-                ok = !bottomVoiceStillThere(ctx, shell, display);
-            }
-            res.switched = ok;
-            res.message = ok
-                    ? "检测到输入框处于语音输入模式，已自动点击键盘切换按钮并聚焦输入框"
-                    : "检测到输入框处于语音输入模式，已尝试自动切回键盘输入但未确认成功；请截屏确认输入栏是否已变为键盘输入";
-            return res;
-        } finally {
             try {
-                bmp.recycle();
-            } catch (Throwable ignored) {
+                JSONArray lines;
+                try {
+                    lines = OcrHelper.recognize(ctx, bmp);
+                } catch (Throwable t) {
+                    return res; // OCR 插件不可用等：不阻断正常输入
+                }
+                JSONObject voice = findVoiceLine(lines, bmp.getWidth(), bmp.getHeight());
+                if (voice == null) {
+                    if (res.detected) {
+                        // 上一轮点击切换后，本轮截图底部已无语音提示：切换成功
+                        res.switched = true;
+                        res.message = "检测到输入框处于语音输入模式，已自动点击键盘切换按钮并切回键盘输入";
+                    }
+                    return res; // 底部没有语音输入提示：不是语音模式（或已切回键盘）
+                }
+                res.detected = true;
+                JSONArray bounds = voice.optJSONArray("bounds");
+                int left = bounds != null && bounds.length() >= 4
+                        ? bounds.optInt(0) : voice.optInt("center_x") - 60;
+                int top = bounds != null && bounds.length() >= 4
+                        ? bounds.optInt(1) : voice.optInt("center_y") - 24;
+                int bottom = bounds != null && bounds.length() >= 4
+                        ? bounds.optInt(3) : voice.optInt("center_y") + 24;
+                int vcx = voice.optInt("center_x");
+                int vcy = voice.optInt("center_y");
+                int[] toggle = findLeftIconCenter(bmp, left, top, bottom);
+                if (toggle == null) {
+                    res.message = "检测到输入框处于语音输入模式（屏幕底部为「按住 说话」），"
+                            + "但没找到左侧的键盘切换按钮；请先点击输入框左侧的键盘图标切回键盘输入，再重新输入";
+                    return res;
+                }
+                tap(shell, display, toggle[0], toggle[1]);
+                sleep(520);
+                if (display == 0 && isImeShown(shell)) {
+                    // 点击切换按钮后键盘直接弹出：焦点已在输入框
+                    res.switched = true;
+                    res.message = "检测到输入框处于语音输入模式，已自动点击键盘切换按钮并弹出键盘";
+                    return res;
+                }
+                // 键盘未自动弹出：再点原语音按钮中心（键盘模式下的输入框位置）聚焦输入框
+                tap(shell, display, vcx, vcy);
+                sleep(600);
+                boolean ok;
+                if (display == 0 && isImeShown(shell)) {
+                    ok = true;
+                } else {
+                    ok = !bottomVoiceStillThere(ctx, shell, display);
+                }
+                if (ok) {
+                    res.switched = true;
+                    res.message = "检测到输入框处于语音输入模式，已自动点击键盘切换按钮并聚焦输入框";
+                    return res;
+                }
+                if (attempt + 1 >= maxAttempts) {
+                    res.switched = false;
+                    res.message = "检测到输入框处于语音输入模式，已尝试自动切回键盘输入但未确认成功；请截屏确认输入栏是否已变为键盘输入";
+                    return res;
+                }
+                // 未确认成功：重新截图、重新定位切换图标再试一次（不立刻报错）
+            } finally {
+                try {
+                    bmp.recycle();
+                } catch (Throwable ignored) {
+                }
             }
         }
+        res.switched = false;
+        res.message = "检测到输入框处于语音输入模式，已尝试自动切回键盘输入但未确认成功；请截屏确认输入栏是否已变为键盘输入";
+        return res;
     }
 
     /** 底部（距底边 6% 以内、水平居中附近）找语音输入提示文字块；找不到返回 null */

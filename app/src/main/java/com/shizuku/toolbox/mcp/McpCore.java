@@ -122,10 +122,12 @@ public final class McpCore {
                     + "计划动作可带 optional=true（目标缺失或候选无法消歧时记为 SKIPPED 继续后续动作）；条件支持 text_equals（输入框/可见文本完全一致，适合确认输入回读）。"
                     + "计划成功自动录制的 recorded 轨迹即技能草稿（review_state=draft）：请向用户展示并询问是否收下——收下用 agent_skill_adopt(draft_id, action=accept)（可带改写后的 intent_desc/skill_id），用户不要则用 agent_skill_adopt(draft_id, action=discard) 丢弃；未征得用户同意不要自动转正。"
                     + "另外 MCP 连接按访问令牌区分调用方：App「设置」页可创建多个「调用方令牌」（如模型A、模型B）并分别设置信任开关；"
-                    + "使用受信任令牌的请求跳过逐动作风险确认（动作结果/审计标记 trusted_caller=true、caller=名称）；"
-                    + "主令牌与未受信任令牌/未鉴权调用方 fail-closed：计划内除 low（只读/launch_app/press_back）外的动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION 需逐动作确认；"
+                    + "主访问令牌（默认令牌）默认按受信任处理（App「设置」页「信任默认令牌」开关，默认开启）："
+                    + "受信任调用方（受信任令牌 / 默认信任的主令牌）的计划内动作与直接动作工具免逐动作确认（动作结果/审计标记 trusted_caller=true、caller=名称）；"
+                    + "若关闭「信任默认令牌」或使用未受信任令牌/未鉴权调用方，则 fail-closed：计划内除 low（只读/launch_app/press_back）外的动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION 需逐动作确认；"
                     + "直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play/recording_delete）也会在手机弹出确认卡片/通知阻塞等待用户点「确认执行」（45 秒超时拦截），"
                     + "或在用户同意后由上游调用 agent_confirm_task(task_id, action_id, grant=true) 放行（等待期间 agent_task_status 可查 pending 的 task_id/action_id），取消/超时返回“安全拦截”错误且不执行；"
+                    + "用户明确同意本会话不再重复询问时，可在 agent_confirm_task 或 agent_confirm_action 附 remember=true / remember_ms（默认 10 分钟、最长 30 分钟，仅本机内存会话）记住本次会话信任，有效期内该调用方后续动作免逐动作确认；"
                     + "调用方令牌只能在本机 App「设置」页配置，模型无法创建或自我提权。"
                     + "同一屏幕（display）同一时刻只允许一个任务执行，第二个会返回 DEVICE_BUSY（running_task_id 为占用者）；主屏与虚拟屏按 displayId 隔离。"
                     + "注意：同一份计划（task_id+plan_id+动作序列）不能重复提交，防重放保护会拒绝；重试请换新 plan_id。"
@@ -396,7 +398,7 @@ public final class McpCore {
             + ","
             + "{"
             + "  \"name\": \"agent_execute_plan\","
-            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。动作可带 optional=true：目标不存在或候选无法唯一消歧时记为 SKIPPED 并继续后续动作（其他错误不跳过，高风险/中风险确认照常生效）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/text_equals/all/any；text_equals 表示输入框内容或可见文本中存在完全一致的一条，适合确认输入回读)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。动作结果带 effect_status：主屏无障碍可用时派发后会自动核实效果（输入框回读/窗口变化=confirmed；返回成功但未观察到变化=uncertain，并列入 uncertain_actions 且不自动重试，请先 agent_get_state 核实再决定是否重规划，不要直接重放）。应用级护栏（agent_app_guard）命中 user_only 的应用（系统设置/权限/支付金融等）时计划不执行并返回 NEEDS_USER（needs_user/handoff_hint），交还用户手动操作；confirm 应用的操作类动作强制逐动作确认。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 逐动作确认后原样重发（模型自报 risk=high 会被设备端升级为 high）；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
+            + "  \"description\": \"【Agent Runtime 快速路径·推荐】向手机端提交一份受约束的 ActionPlan（protocol_version 1.0），本地连续执行、逐步前置/后置验证、失败即停并返回真实设备状态供重新规划。支持 display 参数（virtual=虚拟屏：launch_app/tap/swipe/scroll/press_back/input_text/capture_screen/wait_until 可用，前台包名与 OCR 文本条件可用；click_node/find_node 无控件树不可用）。动作白名单：launch_app、click_node、long_click_node、find_node、input_text、scroll、tap、swipe、press_back、wait_until、capture_screen、request_confirmation（input_text 输入前会自动预检：若输入框处于语音输入模式如微信「按住 说话」，自动点左侧键盘切换按钮并聚焦输入框后再输入，动作结果带 note 说明；无法切换时返回 PRECONDITION_FAILED 与明确原因）。动作可带 optional=true：目标不存在或候选无法唯一消歧时记为 SKIPPED 并继续后续动作（其他错误不跳过，高风险/中风险确认照常生效）。每个动作可带 precondition/postcondition(JSON 条件：visible_text/visible_text_contains/text_gone/resource_id/foreground_package/foreground_package_not/focused_edit/text_equals/all/any；text_equals 表示输入框内容或可见文本中存在完全一致的一条，适合确认输入回读)、timeout_ms、retry{max_attempts,backoff_ms}、on_failure(replan/stop/continue)、risk(仅提示，设备端 RiskPolicy 独立判定，不能降级)。动作结果带 effect_status：主屏无障碍可用时派发后会自动核实效果（输入框回读/窗口变化=confirmed；返回成功但未观察到变化=uncertain，并列入 uncertain_actions 且不自动重试，请先 agent_get_state 核实再决定是否重规划，不要直接重放）。应用级护栏（agent_app_guard）命中 user_only 的应用（系统设置/权限/支付金融等）时计划不执行并返回 NEEDS_USER（needs_user/handoff_hint），交还用户手动操作；confirm 应用的操作类动作强制逐动作确认。计划必须带 based_on_state_version（来自 agent_get_state），状态变化会返回 STALE_PLAN 且不执行任何动作；同一 display 并发会返回 DEVICE_BUSY；高风险动作、以及未受信任调用方（关闭「信任默认令牌」时的主令牌/未信任调用方令牌/未鉴权）计划内除 low（只读/launch_app/press_back）外的所有动作（含 tap/swipe/scroll/click_node/input_text 等 medium 动作）都返回 NEED_CONFIRMATION（pending_confirmations 带 action_digest、policy_risk、reasons），需用 agent_confirm_action 确认后原样重发（用户同意后附 remember=true 或 remember_ms 可为当前调用方记住本次会话信任，默认 10 分钟、最长 30 分钟，其余动作免再确认；模型自报 risk=high 会被设备端升级为 high）；主访问令牌默认受信任（App「设置」页可关闭），受信任调用方的动作免逐动作确认；执行成功自动录制脱敏轨迹（save_input_text=true 才保存输入原文）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -524,7 +526,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_action\","
-            + "  \"description\": \"【风险确认】登记一条动作级确认授权（第二轮改造）：用户同意后才可调用。必须绑定 task_id、plan_id、action_id 与动作内容摘要 action_digest（全部来自 NEED_CONFIRMATION 返回的 pending_confirmations）；授权默认 120 秒有效（最长 600 秒）、单次消费、只对该动作生效，动作参数被替换后摘要变化即失效。确认后原样重发同一计划（相同 task_id/plan_id）即可执行该动作。\","
+            + "  \"description\": \"【风险确认】登记一条动作级确认授权（第二轮改造）：用户同意后才可调用。必须绑定 task_id、plan_id、action_id 与动作内容摘要 action_digest（全部来自 NEED_CONFIRMATION 返回的 pending_confirmations）；授权默认 120 秒有效（最长 600 秒）、单次消费、只对该动作生效，动作参数被替换后摘要变化即失效。确认后原样重发同一计划（相同 task_id/plan_id）即可执行该动作。可选 remember=true 或 remember_ms（毫秒）：用户同意后为当前调用方记住本次会话信任（默认 10 分钟、最长 30 分钟，仅本机内存会话），有效期内本计划其余动作与后续动作免逐动作确认，不必每个动作都问一次。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -532,7 +534,9 @@ public final class McpCore {
             + "      \"plan_id\": {\"type\": \"string\", \"description\": \"待确认计划的 plan_id\"},"
             + "      \"action_id\": {\"type\": \"string\", \"description\": \"要放行的动作 id\"},"
             + "      \"action_digest\": {\"type\": \"string\", \"description\": \"该动作的内容摘要（pending_confirmations[].action_digest）\"},"
-            + "      \"ttl_ms\": {\"type\": \"integer\", \"description\": \"可选：授权有效期（毫秒），默认 120000，最大 600000\"}"
+            + "      \"ttl_ms\": {\"type\": \"integer\", \"description\": \"可选：授权有效期（毫秒），默认 120000，最大 600000\"},"
+            + "      \"remember\": {\"type\": \"boolean\", \"description\": \"可选：用户同意后记住当前调用方的会话信任（默认 10 分钟，最多 30 分钟），本次会话后续动作免逐动作确认\"},"
+            + "      \"remember_ms\": {\"type\": \"integer\", \"description\": \"可选：会话信任有效期（毫秒），大于 0 时生效；默认 10 分钟、最大 30 分钟\"}"
             + "    },"
             + "    \"required\": [\"task_id\", \"action_id\", \"action_digest\"]"
             + "  }"
@@ -596,13 +600,15 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_task\","
-            + "  \"description\": \"应答设备端等待中的确认：用于 request_confirmation 动作（暂停计划并弹手机通知/悬浮卡片）以及未受信任调用方直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play 等）触发的逐动作确认拦截。grant=true 放行，grant=false 拒绝。用户也可直接在手机确认卡片/通知上点「确认执行/取消」。直接工具的确认 task_id 形如 direct-<tool>-<序号>、action_id=<tool>，可在 agent_task_status 的 pending 确认中查到，或等待 45 秒超时自动拒绝。不能授权计划内其他动作（计划动作需 agent_confirm_action）。\","
+            + "  \"description\": \"应答设备端等待中的确认：用于 request_confirmation 动作（暂停计划并弹手机通知/悬浮卡片）以及未受信任调用方直接动作工具（tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play 等）触发的逐动作确认拦截。grant=true 放行，grant=false 拒绝。用户也可直接在手机确认卡片/通知上点「确认执行/取消」。直接工具的确认 task_id 形如 direct-<tool>-<序号>、action_id=<tool>，可在 agent_task_status 的 pending 确认中查到，或等待 45 秒超时自动拒绝。可选 remember=true 或 remember_ms（毫秒）：放行后为当前调用方记住本次会话信任（默认 10 分钟、最长 30 分钟，仅本机内存会话），有效期内该调用方的后续动作免逐动作确认，避免每个动作都询问用户；仅影响动作确认，不影响 request_confirmation 确认门、管理类工具权限、状态过期、同屏互斥与防重放。不能授权计划内其他动作（计划动作需 agent_confirm_action）。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
             + "      \"task_id\": {\"type\": \"string\"},"
             + "      \"action_id\": {\"type\": \"string\", \"description\": \"可省略：省略时仅当该任务只有一个等待中的确认才应答\"},"
-            + "      \"grant\": {\"type\": \"boolean\"}"
+            + "      \"grant\": {\"type\": \"boolean\"},"
+            + "      \"remember\": {\"type\": \"boolean\", \"description\": \"可选：用户同意本次并希望本次会话不再重复询问时传 true，放行后记住当前调用方的会话信任（默认 10 分钟，最多 30 分钟）\"},"
+            + "      \"remember_ms\": {\"type\": \"integer\", \"description\": \"可选：会话信任有效期（毫秒），大于 0 时生效；默认 10 分钟、最大 30 分钟\"}"
             + "    },"
             + "    \"required\": [\"task_id\", \"grant\"]"
             + "  }"
@@ -854,18 +860,20 @@ public final class McpCore {
         }
     }
 
-    // ------------------------------------------------------------ 未受信任调用方直接工具拦截（v1.23）
+    // ------------------------------------------------------------ 未受信任调用方直接工具拦截（v1.23，v1.26 默认信任主令牌）
 
     /**
      * 未受信任调用方的直接动作工具必须经设备端逐动作确认（fail-closed）：
-     * 主令牌（默认令牌）、未受信任调用方令牌与未鉴权调用方调用 tap/swipe/long_press/key/text_input/
-     * actions/ocr_find(click=true)/recording_play/recording_delete 时，手机弹出确认卡片/通知并阻塞等待；
-     * 用户在手机点「确认执行」（或上游在用户同意后调用 agent_confirm_task）才放行，取消/超时抛 ToolFailure 拦截。
-     * 受信任调用方令牌与非 MCP 线程（本机 UI）直接放行；只读工具不受影响。
+     * 未受信任调用方（关闭了「信任默认令牌」时的主令牌、未受信任调用方令牌、未鉴权调用方）调用
+     * tap/swipe/long_press/key/text_input/actions/ocr_find(click=true)/recording_play/recording_delete 时，
+     * 手机弹出确认卡片/通知并阻塞等待；用户在手机点「确认执行」（或上游在用户同意后调用 agent_confirm_task，
+     * 传 remember_ms 可记住本次会话信任）才放行，取消/超时抛 ToolFailure 拦截。
+     * 受信任调用方令牌、开启「信任默认令牌」的主令牌、会话信任有效期内的调用方与非 MCP 线程（本机 UI）直接放行；
+     * 只读工具不受影响。
      */
     private void confirmUntrustedDirectAction(String tool, String summary) throws Exception {
         CallerContext.Caller c = CallerContext.get();
-        if (c == null || c.trusted) {
+        if (c == null || CallerContext.isTrusted(c)) {
             return;
         }
         String callerName = c.name == null || c.name.isEmpty() ? "未鉴权调用方" : c.name;
@@ -893,9 +901,9 @@ public final class McpCore {
                 + "未受信任调用方「" + callerName + "」不能直接执行会改变手机状态的动作工具，必须逐动作确认。"
                 + "请在手机确认卡片/通知上点「确认执行」后重试；等待期间上游可查询 agent_task_status 的 pending_confirmations"
                 + "（本次 task_id=" + taskId + "、action_id=" + tool + "，已结束失效），由用户同意后调用 "
-                + "agent_confirm_task(task_id, action_id, grant=true) 放行；"
-                + "或改用 agent_execute_plan（返回 NEED_CONFIRMATION，逐动作 agent_confirm_action 授权后原样重发）；"
-                + "也可在 App「设置」页改用受信任调用方令牌，或把当前应用加入信任应用白名单。"
+                + "agent_confirm_task(task_id, action_id, grant=true) 放行（附 remember_ms 可记住本次会话信任，后续动作免再确认）；"
+                + "或改用 agent_execute_plan（返回 NEED_CONFIRMATION，agent_confirm_action 授权后原样重发，附 remember_ms 可记住本次会话信任）；"
+                + "也可在 App「设置」页打开「信任默认令牌」、改用受信任调用方令牌，或把当前应用加入信任应用白名单。"
                 + "只读工具（screenshot/agent_get_state/ui_dump/find_element/ocr_find(不点击) 等）不受限。");
     }
 
@@ -1969,13 +1977,17 @@ public final class McpCore {
         if (curCaller != null) {
             sb.append("\n当前调用方：").append(curCaller.name)
                     .append("（type=").append(curCaller.kind)
-                    .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认" : "，未信任：计划内非只读动作（含 tap/swipe/click_node/input_text 等中风险动作）都需逐动作确认，直接动作工具会弹手机确认卡片/通知并经用户确认后才执行")
+                    .append(curCaller.trusted ? "，已信任：跳过逐动作风险确认"
+                            : (CallerContext.isTrusted(curCaller)
+                            ? "，本次会话已记住信任（剩余 " + (CallerContext.remainingSessionTrust(curCaller) / 1000) + " 秒）：免逐动作确认"
+                            : "，未信任：计划内非只读动作（含 tap/swipe/click_node/input_text 等中风险动作）都需逐动作确认，直接动作工具会弹手机确认卡片/通知并经用户确认后才执行"))
                     .append("）。");
         }
         sb.append("\n条件字段：visible_text / visible_text_contains / text_gone / text_equals / resource_id / ");
         sb.append("foreground_package / foreground_package_not / focused_edit / all / any\n");
         sb.append("建议：规划 5~8 步短计划，用 agent_execute_plan 提交，并把本次 state_version 原样填入计划 based_on_state_version");
-        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，需逐动作 agent_confirm_action 后原样重发。");
+        sb.append("（状态变化会返回 STALE_PLAN 且不执行任何动作）；高风险动作及未受信任调用方的中风险动作会返回 NEED_CONFIRMATION，需 agent_confirm_action 确认后原样重发；");
+        sb.append("用户同意后可在 agent_confirm_action 附 remember=true / remember_ms 记住本次会话信任（默认 10 分钟、最长 30 分钟），本计划其余动作与后续动作免再逐动作确认。");
         sb.append("执行失败会返回 current_state，基于它和新的 state_version 重新规划。\n");
         sb.append("补充：动作可设 optional=true（目标不存在/无法唯一确定时跳过继续，其余错误不跳过、确认照常）；");
         sb.append("动作结果带 effect_status（confirmed=观察到界面变化或输入回读一致；uncertain=返回成功但未核实生效）——");
@@ -1996,10 +2008,44 @@ public final class McpCore {
         boolean ok = actionId.isEmpty()
                 ? com.shizuku.toolbox.agent.AgentConfirmation.respond(taskId, null, grant)
                 : com.shizuku.toolbox.agent.AgentConfirmation.respond(taskId, actionId, grant);
-        return textContent(ok
+        StringBuilder sb = new StringBuilder(ok
                 ? ("已向任务 " + taskId + (actionId.isEmpty() ? "" : " 动作 " + actionId)
                 + (grant ? " 放行确认" : " 传达取消确认"))
                 : ("任务 " + taskId + " 当前没有等待中的确认请求"));
+        if (ok && grant) {
+            appendSessionTrustIfRequested(sb, args);
+        }
+        return textContent(sb.toString());
+    }
+
+    /**
+     * 用户已同意本次动作后，可选地把「本次会话信任」记在当前调用方名下
+     * （remember=true 或 remember_ms&gt;0；默认 10 分钟、最长 30 分钟；仅本机内存会话，重启/过期失效），
+     * 有效期内同一调用方的后续动作免逐动作确认，避免每个动作都问一次用户。
+     */
+    private void appendSessionTrustIfRequested(StringBuilder sb, JSONObject args) {
+        long rememberMs = args == null ? 0 : args.optLong("remember_ms", 0);
+        boolean remember = args != null && args.optBoolean("remember", false);
+        if (rememberMs <= 0 && !remember) {
+            return;
+        }
+        CallerContext.Caller cur = CallerContext.get();
+        long ttl = CallerContext.grantSessionTrust(cur, rememberMs > 0
+                ? rememberMs : CallerContext.SESSION_TRUST_DEFAULT_MS);
+        if (ttl <= 0) {
+            return;
+        }
+        String name = cur.name == null || cur.name.isEmpty() ? "当前调用方" : cur.name;
+        sb.append("\n已记住本次会话信任：调用方「").append(name).append("」在 ")
+                .append(ttl / 1000).append(" 秒内免逐动作确认（仅本机内存会话，重启/过期后恢复逐动作确认）。");
+        JSONObject audit = new JSONObject();
+        try {
+            audit.put("caller", name);
+            audit.put("caller_key", CallerContext.keyOf(cur));
+            audit.put("ttl_ms", ttl);
+        } catch (Exception ignored) {
+        }
+        AuditLog.write("session_trust_granted", audit);
     }
 
     /** 当前任务状态：全部活跃任务、display 占用、等待中的设备确认、有效动作授权；传 task_id 返回指定任务（含最近完成） */
@@ -2051,7 +2097,7 @@ public final class McpCore {
         }
         if (pending.length() > 0) {
             sb.append("\n等待设备侧风险确认：\n").append(pending.toString(2))
-                    .append("\n用 agent_confirm_task（grant=true/false）应答 request_confirmation 或未受信任调用方直接动作工具的确认，或让用户在手机确认卡片/通知上点按钮。");
+                    .append("\n用 agent_confirm_task（grant=true/false，可附 remember=true/remember_ms 记住本次会话信任）应答 request_confirmation 或未受信任调用方直接动作工具的确认，或让用户在手机确认卡片/通知上点按钮。");
         }
         if (grants.length() > 0) {
             sb.append("\n有效动作授权（动作级、绑定摘要、单次消费）：\n").append(grants.toString(2));
@@ -2134,6 +2180,7 @@ public final class McpCore {
                 .append("请立即原样重发本计划（agent_execute_plan 同一 plan JSON，或 agent_skill_run 相同 skill_id/params/task_id/plan_id）；")
                 .append("执行该动作时设备会再次校验动作摘要，摘要变化（参数被替换/动作被替换）或过期即失效，且只放行该动作。\n")
                 .append(g.toString(2));
+        appendSessionTrustIfRequested(sb, args);
         return textContent(sb.toString());
     }
 

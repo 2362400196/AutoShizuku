@@ -150,15 +150,19 @@ public final class AgentRuntime {
         }
     }
 
-    /** 把当前 MCP 请求的调用方身份写入风险上下文（非 MCP 线程视为不信任） */
+    /** 把当前 MCP 请求的调用方身份写入风险上下文（非 MCP 线程视为不信任；会话信任有效期内的调用方按受信任处理） */
     private static void putCaller(JSONObject ctx) {
         CallerContext.Caller c = CallerContext.get();
         if (c == null) {
             putQuiet(ctx, "trusted_caller", false);
             putQuiet(ctx, "caller_name", "");
         } else {
-            putQuiet(ctx, "trusted_caller", c.trusted);
+            boolean trusted = CallerContext.isTrusted(c);
+            putQuiet(ctx, "trusted_caller", trusted);
             putQuiet(ctx, "caller_name", c.name);
+            if (trusted && !c.trusted) {
+                putQuiet(ctx, "session_trusted", true);
+            }
         }
     }
 
@@ -1117,7 +1121,11 @@ public final class AgentRuntime {
             CallerContext.Caller caller = CallerContext.get();
             if (caller != null) {
                 o.put("caller", caller.name);
-                o.put("caller_trusted", caller.trusted);
+                o.put("caller_trusted", CallerContext.isTrusted(caller));
+                if (!caller.trusted && CallerContext.hasSessionTrust(caller)) {
+                    o.put("session_trusted", true);
+                    o.put("session_trust_remaining_ms", CallerContext.remainingSessionTrust(caller));
+                }
             }
         } catch (Exception ignored) {
         }

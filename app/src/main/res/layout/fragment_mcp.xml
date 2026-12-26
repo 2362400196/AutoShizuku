@@ -297,6 +297,24 @@
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="11sp" />
 
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/switch_trust_main_token"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="信任默认令牌（主访问令牌免逐动作确认）"
+                    android:textColor="@color/onSurface"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:lineSpacingExtra="2dp"
+                    android:text="默认开启：使用主访问令牌的客户端（含 MCP 配置里的默认令牌）按受信任调用方处理，计划内动作与 tap/swipe/text_input 等直接动作工具不再逐动作询问确认，动作更快；结果/审计标记 trusted_caller=true。关闭后主令牌与未受信任令牌一致：计划内非只读动作逐动作确认，直接动作工具弹手机确认卡片等待你确认。独立创建的调用方令牌不受此开关影响（各自按信任开关）。"
+                    android:textColor="@color/onSurfaceVariant"
+                    android:textSize="11sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -464,7 +482,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="2dp"
-                    android:text="为每个 AI 模型 / 客户端单独创建一个令牌（如「模型A」「模型B」），填到对应客户端的 MCP 配置里（Authorization: Bearer &lt;令牌&gt;）。开启「信任」的令牌免逐动作确认（结果/审计标记 trusted_caller=true）；未开启信任的令牌与主访问令牌一样，计划内除只读/启动/返回外的动作（含点击、滑动、输入等）都会返回 NEED_CONFIRMATION，直接动作工具（tap/swipe/key/text_input/actions 等）会弹手机确认卡片/通知，经你确认后才执行。令牌只能在本机设置，MCP 工具与模型无法创建或自我提权；「请求确认」步骤、状态过期、同屏互斥、防重放与技能安全校验仍然生效。"
+                    android:text="为每个 AI 模型 / 客户端单独创建一个令牌（如「模型A」「模型B」），填到对应客户端的 MCP 配置里（Authorization: Bearer &lt;令牌&gt;）。开启「信任」的令牌免逐动作确认（结果/审计标记 trusted_caller=true）；未开启信任的令牌（以及关闭「信任默认令牌」时的主访问令牌），计划内除只读/启动/返回外的动作（含点击、滑动、输入等）都会返回 NEED_CONFIRMATION，直接动作工具（tap/swipe/key/text_input/actions 等）会弹手机确认卡片/通知，经你确认后才执行；用户同意后可用 remember=true/remember_ms 记住本次会话信任，后续动作免再确认（默认 10 分钟、最长 30 分钟）。令牌只能在本机设置，MCP 工具与模型无法创建或自我提权；「请求确认」步骤、状态过期、同屏互斥、防重放与技能安全校验仍然生效。"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="13sp" />
 
@@ -479,7 +497,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="尚未创建调用方令牌（当前仅主访问令牌可用：计划内动作逐动作确认，直接动作工具需手机端逐动作确认）"
+                    android:text="尚未创建调用方令牌（当前仅主访问令牌可用：按上方「信任默认令牌」开关决定是否逐动作确认）"
                     android:textColor="@color/onSurfaceVariant"
                     android:textSize="12sp" />
 

@@ -90,6 +90,7 @@ public class McpFragment extends Fragment {
     private MaterialButton btnSave;
     private MaterialButton btnCopyConfig;
     private MaterialSwitch switchDefaultVirtual;
+    private MaterialSwitch switchTrustMainToken;
     private LinearLayout llWhitelist;
     private TextView tvWhitelistEmpty;
     private MaterialButton btnWhitelistAdd;
@@ -147,6 +148,7 @@ public class McpFragment extends Fragment {
         etRelayDeviceId = view.findViewById(R.id.et_relay_device_id);
         btnRelaySave = view.findViewById(R.id.btn_relay_save);
         switchDefaultVirtual = view.findViewById(R.id.switch_default_virtual);
+        switchTrustMainToken = view.findViewById(R.id.switch_trust_main_token);
         llWhitelist = view.findViewById(R.id.ll_whitelist_apps);
         tvWhitelistEmpty = view.findViewById(R.id.tv_whitelist_empty);
         btnWhitelistAdd = view.findViewById(R.id.btn_whitelist_add);
@@ -167,6 +169,18 @@ public class McpFragment extends Fragment {
             toast(checked
                     ? "默认目标屏已设为虚拟屏（未开启虚拟屏时自动回落主屏）"
                     : "默认目标屏已设回主屏");
+        });
+        switchTrustMainToken.setChecked(McpConfig.isTrustMainToken(requireContext()));
+        switchTrustMainToken.setOnCheckedChangeListener((buttonView, checked) -> {
+            McpConfig.setTrustMainToken(requireContext(), checked);
+            if (!checked) {
+                // 关闭主令牌信任时一并清掉已记住的会话信任，立即生效
+                com.shizuku.toolbox.agent.CallerContext.clearSessionTrust(
+                        com.shizuku.toolbox.agent.CallerContext.Caller.main(false));
+            }
+            toast(checked
+                    ? "默认令牌已信任：计划动作与直接动作工具免逐动作确认（立即生效）"
+                    : "默认令牌已改回未信任：计划动作与直接动作工具需逐动作确认（立即生效）");
         });
 
         btnToggle.setOnClickListener(v -> onToggleClick());
@@ -204,6 +218,7 @@ public class McpFragment extends Fragment {
             McpServerService.start(ctx, true);
         }
         switchDefaultVirtual.setChecked(McpConfig.isDefaultVirtualDisplay(ctx));
+        switchTrustMainToken.setChecked(McpConfig.isTrustMainToken(ctx));
         refreshWhitelist();
         refreshCallerTokens();
         updateUi();
