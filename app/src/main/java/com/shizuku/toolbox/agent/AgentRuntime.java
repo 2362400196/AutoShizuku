@@ -379,6 +379,12 @@ public final class AgentRuntime {
         JSONArray uncertainActions = new JSONArray();
         JSONArray handoffActions = new JSONArray();
         boolean legacyNoBinding = false;
+        // 防重放生命周期（P0）：占位成功后只有在「尚未派发任何动作」时才能安全释放；
+        // 已派发动作（或派发抛异常）必须保留占位（DISPATCHED / UNCERTAIN），避免重跑已产生副作用的动作。
+        String replayFingerprint = null;
+        boolean replayClaimed = false;
+        boolean actionDispatched = false;
+        boolean dispatchThrew = false;
 
         try {
             // ---- 0) 任务实例占位：同一外部 task_id 全局唯一（Stage 3，禁止并发/重复使用同一 task_id）
@@ -597,6 +603,8 @@ public final class AgentRuntime {
                 o.put("error", finalError);
                 return o;
             }
+            replayFingerprint = fingerprint;
+            replayClaimed = true;
 
             // ---- 5) 设备/屏幕级互斥：原子占用该 display，失败返回 DEVICE_BUSY
             String owner = DISPLAY_OWNER.putIfAbsent(display, taskId);
@@ -867,6 +875,7 @@ public final class AgentRuntime {
                 int maxAttempts = Math.max(1, a.retry.maxAttempts);
                 boolean retryCapped = false;
                 boolean retryBlockedUncertain = false;
+                boolean claimLost = false;
                 if (decision.sideEffect && maxAttempts > 1) {
                     maxAttempts = 1;
                     retryCapped = true;
@@ -876,7 +885,23 @@ public final class AgentRuntime {
                     if (cancelled.getAsBoolean()) {
                         break;
                     }
-                    dr = dispatcher.dispatch(a, cancelled);
+                    // 派发前先校验并登记占位仍归属本实例（CLAIMED→DISPATCHED；已 DISPATCHED 幂等）：
+                    // 占位一旦过期/被其他实例占据，拒绝继续派发（尚未产生本次动作的副作用）。
+                    if (!PlanReplayGuard.markDispatched(replayFingerprint, instanceId)) {
+                        claimLost = true;
+                        break;
+                    }
+                    actionDispatched = true;
+                    try {
+                        dr = dispatcher.dispatch(a, cancelled);
+                    } catch (Exception e) {
+                        // 动作派发调用抛出异常：按「可能已产生副作用」处理，不释放占位（finally 标 UNCERTAIN）
+                        dispatchThrew = true;
+                        throw e;
+                    } catch (Error e) {
+                        dispatchThrew = true;
+                        throw e;
+                    }
                     boolean uncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
                     boolean retryable = ("FAILED".equals(dr.status) || "TIMEOUT".equals(dr.status))
                             && !uncertain;
@@ -889,6 +914,20 @@ public final class AgentRuntime {
                     if (a.retry.backoffMs > 0) {
                         Thread.sleep(a.retry.backoffMs);
                     }
+                }
+                if (claimLost) {
+                    finalStatus = "DUPLICATE_PLAN";
+                    finalError = a.id + "：计划执行占位已失效（过期或被其他实例占用），拒绝继续派发动作";
+                    step.status = "DUPLICATE_PLAN";
+                    step.error = finalError;
+                    trace.steps.add(step);
+                    results.put(AgentModels.result(taskId, a, "DUPLICATE_PLAN",
+                            System.currentTimeMillis(), 0, null, finalError));
+                    AuditLog.write("plan_claim_lost", new JSONObject()
+                            .put("task_id", taskId).put("plan_id", planId)
+                            .put("action_id", a.id).put("type", a.type)
+                            .put("task_instance_id", instanceId));
+                    break;
                 }
                 // 可选步骤（optional）：目标不存在或候选无法消歧时记为 SKIPPED，不使整份计划失败
                 boolean optionalSkipped = false;
@@ -1130,6 +1169,47 @@ public final class AgentRuntime {
             if (instanceRegistered) {
                 // 仅释放本实例占位（外部 task_id 全局唯一，实例结束即释放，避免误删其他实例）
                 ACTIVE_IDS.remove(taskId, instanceId);
+            }
+            // ---- 9.1) 防重放占位终态（P0 生命周期修复）：
+            // - 成功（无不确定效果）→ COMPLETED（保留记录阻止重放）
+            // - 派发抛异常 / 成功但效果未核实 → UNCERTAIN（保留记录并优先防重复）
+            // - 尚未派发任何动作 → releaseIfOwned 释放（设备忙、前置校验失败、未派发即取消/超时/异常等，可安全重提）
+            // - 已派发动作后的失败/取消/超时 → 保持 DISPATCHED 不释放（禁止靠释放重跑已产生副作用的动作）
+            if (replayClaimed && replayFingerprint != null) {
+                try {
+                    boolean success = ST_SUCCESS.equals(finalStatus);
+                    String outcome;
+                    boolean changed;
+                    if (dispatchThrew) {
+                        changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
+                        outcome = "uncertain_dispatch_exception";
+                    } else if (success && uncertainActions.length() > 0) {
+                        changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
+                        outcome = "uncertain_success";
+                    } else if (success) {
+                        changed = PlanReplayGuard.markCompleted(replayFingerprint, instanceId);
+                        outcome = "completed";
+                    } else if (!actionDispatched) {
+                        changed = PlanReplayGuard.releaseIfOwned(replayFingerprint, instanceId);
+                        outcome = changed ? "released" : "release_failed";
+                    } else if (uncertainActions.length() > 0) {
+                        changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
+                        outcome = "uncertain_failed";
+                    } else {
+                        changed = true;
+                        outcome = "kept_dispatched";
+                    }
+                    AuditLog.write("replay_finalize", new JSONObject()
+                            .put("task_id", taskId).put("plan_id", planId)
+                            .put("task_instance_id", instanceId)
+                            .put("final_status", finalStatus)
+                            .put("action_dispatched", actionDispatched)
+                            .put("dispatch_threw", dispatchThrew)
+                            .put("outcome", outcome)
+                            .put("changed", changed)
+                            .put("state", PlanReplayGuard.stateOf(replayFingerprint)));
+                } catch (Throwable ignored) {
+                }
             }
             trace.finalStatus = finalStatus;
             trace.summary = finalError == null ? "" : finalError;

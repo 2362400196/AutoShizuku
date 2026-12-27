@@ -31,6 +31,10 @@
   - **`fallback.on_failure` 实际生效**：`replan`（默认）失败返回 `replan_required=true` 与技能级 `replan_hint`（提示基于 `current_state` 重新观察规划）；`abort` 返回 `aborted=true`、`replan_required=false`、替换为中止说明，并禁用 `auto_reset_retry`（`auto_reset_retry_disabled=fallback_abort`），需用户确认后再发起；技能包 `fallback.on_failure` 落库到 `fallback_on_failure`（轨迹库 DB v5，旧库原地升级默认 `replan`）
   - **技能重放不再生成噪音草稿**：`agent_skill_run` 成功执行不再自动录成 `recorded` 草稿（技能已在库中；也避免 verifier 未通过的执行被记成"成功草稿"），自动录制仅保留给 `agent_execute_plan`
   - 新增 14 个 JVM 单元测试（`SkillParamsTest` 占位符替换/类型透传、`SkillRuntimePolicyTest` fallback 语义与 verifier 模板替换、`SkillWorkflowTest` 的 `fallback_on_failure` 断言）
+- **防重放占位生命周期修复（v1.31，下一轮改进方案 P0）**：`PlanReplayGuard` 升级为带状态的占位生命周期（`CLAIMED` 已占位未派发 → `DISPATCHED` 已派发动作 → `COMPLETED` 全部成功 / `UNCERTAIN` 结果不确定），所有迁移与释放均原子 compare-and-set、仅当前 owner（`task_instance_id`）可操作：
+  - **未派发任何动作即退出可安全释放**：`DEVICE_BUSY`、预检失败、未派发即取消/超时/异常 → `releaseIfOwned` 原子 compare-and-remove，释放后允许原样重提（不再误报 `DUPLICATE_PLAN`）
+  - **已派发动作绝不释放**：首次动作派发前先 `markDispatched`（失败则拒绝派发，防占位过期/被抢占后继续执行）；已派发后的失败/取消/超时保留 `DISPATCHED`；派发抛异常或动作效果未核实标 `UNCERTAIN`；全部成功且无不确定效果标 `COMPLETED` 并保留记录阻止重放
+  - **竞态安全**：TTL 过期与并发 `claim` / `mark*` / `releaseIfOwned` 无竞态（同一 key 原子 compute）；`finally` 不再无条件释放；写审计 `replay_finalize`（`outcome`=`released`/`completed`/`uncertain_*`/`kept_dispatched`/`release_failed`）；新增 6 个 JVM 单元测试（非 owner/已派发不可释放、状态迁移仅 owner、`UNCERTAIN` 粘滞、过期不可迁移、release 与 markDispatched 互斥、过期并发 claim 竞态）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -133,7 +137,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例，共 123 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例，共 129 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

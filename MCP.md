@@ -21,6 +21,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **verifier 自动终态校验**：执行成功后按实际参数替换 `{param}` 并轮询校验终态条件；不通过 `final_status=SKILL_VERIFIER_FAILED`（`verifier_ok=false`、`verifier_detail`、`replan_hint`、`current_state`）并计入失败统计/熔断；verifier 配置非法在执行前拒绝。
 > - **fallback.on_failure 生效**：`replan`（默认）→ `replan_required=true` + 技能级 `replan_hint`；`abort` → `aborted=true`、`replan_required=false`、禁用 `auto_reset_retry`（`auto_reset_retry_disabled=fallback_abort`）。
 > - 技能重放成功不再自动生成 `recorded` 草稿（避免噪音草稿与"verifier 失败却记成功草稿"）。
+>
+> **v1.31 防重放占位生命周期修复（下一轮改进方案 P0）**
+> - `PlanReplayGuard` 占位状态：`CLAIMED`（已占位、尚未派发任何动作）→ `DISPATCHED`（已派发动作）→ `COMPLETED`（全部成功）/ `UNCERTAIN`（已派发但结果不确定）；所有迁移/释放原子 compare-and-set，仅当前 owner（`task_instance_id`）可操作，TTL 过期与并发 claim/mark/release 无竞态。
+> - **未派发即退出释放**：`DEVICE_BUSY`、风险/前置校验失败、未派发即取消/超时/异常等确定无副作用退出时 `releaseIfOwned` 释放占位，允许原样重提（不再被误判 `DUPLICATE_PLAN`）；`finally` 不再无条件释放。
+> - **已派发不释放**：首次动作派发前 `markDispatched`（占位过期/被其他实例占据时拒绝派发并返回 `DUPLICATE_PLAN`，`plan_claim_lost` 审计）；已派发后的失败/取消/超时保留 `DISPATCHED`；派发调用抛异常或动作效果 `uncertain` 标 `UNCERTAIN`；全部成功且无不确定效果标 `COMPLETED`。重放同一指纹一律 `DUPLICATE_PLAN`（直到 TTL 过期）。
+> - 任务结束写审计 `replay_finalize`（`outcome`：`released`/`completed`/`uncertain_dispatch_exception`/`uncertain_success`/`uncertain_failed`/`kept_dispatched`/`release_failed`）。
 
 ## 1. 快速开始
 

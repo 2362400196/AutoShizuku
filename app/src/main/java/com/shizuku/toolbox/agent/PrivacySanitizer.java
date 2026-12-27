@@ -37,6 +37,7 @@ public final class PrivacySanitizer {
             "ttl_ms", "remaining_ms", "elapsed_ms", "has_image", "optional", "optional_skipped",
             "retry_capped", "retry_blocked_uncertain", "grant_consumed", "grant_bound",
             "effect_status", "verified", "saved", "redacted", "review_state", "source",
+            "outcome", "action_dispatched", "dispatch_threw",
             "raw_text_authorized", "save_input_text", "keep_raw_input_text",
             // 状态版本绑定
             "based_on_state_version", "based_on_state_hash", "state_version", "state_hash",
