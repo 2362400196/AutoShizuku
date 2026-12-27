@@ -363,7 +363,12 @@ public final class AgentRuntime {
                 ? android.os.SystemClock.uptimeMillis() + totalTimeoutBudgetMs : 0L;
         final java.util.function.BooleanSupplier timedOut = () -> uptimeDeadline > 0
                 && android.os.SystemClock.uptimeMillis() >= uptimeDeadline;
-        final String instanceId = java.util.UUID.randomUUID().toString();
+        // 计划指纹在执行前即可确定（仅依赖 task/plan 与动作序列），用于授权绑定与防重放
+        final String planFp = planFingerprint(plan);
+        // 任务实例：若本任务存在未处理完的确认 Pending 或已确认待消费的 Grant，则复用其 task_instance_id
+        // （用户确认后原样重发计划才能命中绑定在本实例上的 Grant）；否则使用新实例 ID。
+        final String instanceId = ConfirmationService.reuseInstanceIdForTask(taskId,
+                java.util.UUID.randomUUID().toString());
         final boolean legacyAllowedByDevice = McpConfig.isLegacyPlanAllowed(appContext);
 
         JSONArray results = new JSONArray();
@@ -541,7 +546,9 @@ public final class AgentRuntime {
                     continue;
                 }
                 String digest = RiskPolicy.actionDigest(a);
-                if (ActionGrants.isGranted(taskId, planId, a.id, digest)) {
+                ActionGrants.Binding gb = new ActionGrants.Binding(instanceId, planFp, taskId, planId,
+                        a.id, i, digest);
+                if (ActionGrants.isGranted(gb)) {
                     continue;
                 }
                 JSONArray reasonsArr = new JSONArray();
@@ -551,8 +558,8 @@ public final class AgentRuntime {
                 String reasonText = "设备端 RiskPolicy 判定该动作（" + a.type + "）为 " + d.level + " 风险"
                         + (d.sideEffect ? "（有外部副作用）" : "")
                         + (d.reasons.isEmpty() ? "" : "：" + String.join("；", d.reasons));
-                JSONObject p = PlanApproval.ensure(appContext, taskId, planId, a, digest,
-                        d.level, reasonsArr, reasonText);
+                JSONObject p = PlanApproval.ensure(appContext, instanceId, planFp, taskId, planId, i, a,
+                        digest, d.level, reasonsArr, reasonText);
                 if (d.modelRisk != null && !d.modelRisk.isEmpty()) {
                     putQuiet(p, "model_risk", d.modelRisk);
                 }
@@ -590,7 +597,7 @@ public final class AgentRuntime {
             }
 
             // ---- 4) 防重放：原子 claim（检查与登记一步完成，同一指纹并发只放行一个）
-            String fingerprint = planFingerprint(plan);
+            String fingerprint = planFp;
             String claim = PlanReplayGuard.claim(fingerprint, instanceId, taskId,
                     PlanReplayGuard.DEFAULT_TTL_MS);
             if (!PlanReplayGuard.CLAIMED.equals(claim)) {
@@ -817,11 +824,12 @@ public final class AgentRuntime {
                     break;
                 }
 
-                // 动作级授权校验与消费（单次消费；摘要不匹配/过期即拒绝）
+                // 动作级授权校验与消费（单次消费；必须匹配任务实例/计划指纹/动作位置/摘要/有效期）
                 boolean grantConsumed = false;
                 if (decision.requiresConfirmation) {
-                    boolean granted = ActionGrants.isGranted(taskId, planId, a.id, digest)
-                            && ActionGrants.consume(taskId, planId, a.id, digest);
+                    ActionGrants.Binding gb = new ActionGrants.Binding(instanceId, planFp, taskId, planId,
+                            a.id, i, digest);
+                    boolean granted = ActionGrants.isGranted(gb) && ActionGrants.consume(gb);
                     if (!granted) {
                         JSONObject p = new JSONObject();
                         putQuiet(p, "task_id", taskId);
@@ -842,14 +850,18 @@ public final class AgentRuntime {
                         finalStatus = "NEED_CONFIRMATION";
                         finalError = a.id + "：" + step.error;
                         AuditLog.write("grant_invalid", new JSONObject()
-                                .put("task_id", taskId).put("plan_id", planId)
-                                .put("action_id", a.id).put("action_digest", digest));
+                                .put("task_id", taskId).put("task_instance_id", instanceId)
+                                .put("plan_id", planId).put("plan_fingerprint", planFp)
+                                .put("action_id", a.id).put("action_index", i)
+                                .put("action_digest", digest));
                         break;
                     }
                     grantConsumed = true;
                     AuditLog.write("action_grant_consumed", new JSONObject()
-                            .put("task_id", taskId).put("plan_id", planId)
-                            .put("action_id", a.id).put("action_digest", digest)
+                            .put("task_id", taskId).put("task_instance_id", instanceId)
+                            .put("plan_id", planId).put("plan_fingerprint", planFp)
+                            .put("action_id", a.id).put("action_index", i)
+                            .put("action_digest", digest)
                             .put("policy_risk", decision.level));
                 }
 

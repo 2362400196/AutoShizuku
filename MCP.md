@@ -33,6 +33,13 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **一个 scope 的授权不能放行另一个范围**：例如仅授权 `debug.screenshot.raw` 时请求 `trajectory.input_text.raw` 仍被拒绝；未知/空 scope、授权记录缺失或损坏、已过期、开关关闭一律拒绝；过期授权自动清理并恢复脱敏。
 > - **旧记录兼容**：仅旧别名 `trajectory_input_text` 原地迁移为 `trajectory.input_text.raw`（用途 `trajectory_replay`），绝不迁移或放行其他范围。
 > - 拒绝保存时写审计 `raw_text_save_denied`，带 `requested_scope` / `requested_scope_allowed` / 当前 `raw_input_scope` / `raw_input_purpose`（固定枚举元数据，不含原文）；新增 9 个 `PrivacyConsentTest` 单测覆盖范围匹配、跨范围拒绝、缺失/损坏记录、过期边界、关闭即拒、未知 scope、用途不符与旧别名迁移。
+>
+> **v1.33 动作确认授权签发边界收紧（下一轮改进方案 P1）**
+> - **唯一签发链**：授权只能由真实设备端 `ConfirmationService.register` 登记的 Pending（绑定 `task_instance_id + plan_fingerprint + task_id + plan_id + action_id + action_index + action_digest`）经用户点卡片/通知按钮触发 `respondLocal`（`PENDING→GRANTING→GRANTED` 原子 CAS）后，由包内 `GrantIssuer` 调 `ActionGrants.grant(DeviceApproval, ttl, note)` 签发；`DeviceApproval` 构造器 private、`GrantIssuer` 无 public 入口。
+> - **全维度绑定 + 单次消费**：`ActionGrants.Binding` 七维绑定（长度前缀拼接后 SHA-256 作为 key）；`consume` 原子 `remove` 仅成功一次（并发只赢一次）；跨任务实例、动作位置（`action_index`）变化、参数摘要（`action_digest`）变化、计划指纹变化、过期均不命中；TTL 上限 600 秒（默认 120 秒）。
+> - **并发/拒绝/过期/撤销语义**：同一 Pending 并发重复响应（含同时允许/拒绝）只有一次成功；拒绝、过期（`purgeExpired`）、远程取消（`agent_cancel_confirmation` → `revokeTask/revokeAction`）后旧 Pending 不能再签发；签发失败按拒绝处理并回收授权；待确认项查询与卡片描述永不返回 nonce。
+> - **任务实例复用窗口**：`reuseInstanceIdForTask` 只在本任务存在未结束 Pending 或已确认未消费 Grant（未过期）时复用其 `task_instance_id`，使「用户确认后原样重发」可命中绑定 Grant，其他任务/计划/动作不能复用；消费/拒绝/撤销后重新提交换新实例需重新确认。
+> - **审计与单测**：`plan_action_approved` / `plan_action_denied` / `plan_action_approve_failed` / `plan_approval_revoked` / `plan_approval_expired` / `action_grant_consumed` / `grant_invalid` 均带绑定字段（`task_instance_id` / `plan_fingerprint` / `action_index` / `action_digest`），`SAFE_KEYS` 放行 `plan_fingerprint` / `action_index`；新增 `ConfirmationServiceTest` 9 例 + `ActionGrantsTest` 重写 9 例，全量 148 例 0 失败；真机 31 项确认链路验证通过。
 
 ## 1. 快速开始
 

@@ -42,6 +42,8 @@ public final class PrivacySanitizer {
             // 隐私授权范围/用途（固定枚举常量，供审计定位范围；不含原文）
             "raw_input_allowed", "raw_input_scope", "raw_input_purpose", "raw_input_expires_at",
             "requested_scope", "requested_scope_allowed",
+            // 授权绑定元数据（P1 签发边界收紧：任务实例/计划指纹/动作位置）
+            "plan_fingerprint", "action_index",
             // 状态版本绑定
             "based_on_state_version", "based_on_state_hash", "state_version", "state_hash",
             "expected_state_version", "actual_state_version", "replan_required",

@@ -40,6 +40,12 @@
   - **fail-closed 规则**：用户明确开启、未过期（过期即清理陈旧授权并恢复脱敏）、scope 完全匹配（一个 scope 不能放行另一个）、用途与 scope 固定用途一致；记录缺失/损坏/缺 purpose/缺 expires_at 一律拒绝
   - **旧记录迁移**：仅旧别名 `trajectory_input_text`（v1.30 及之前）原地迁移为 `trajectory.input_text.raw`（用途 `trajectory_replay`），绝不映射或放行其他范围
   - **调用方全部显式传 scope**：`TrajectoryStore.recordRun`、设置页开关/状态回显；拒绝保存时写审计 `raw_text_save_denied`（含 `requested_scope`、`requested_scope_allowed`、`raw_input_scope`/`raw_input_purpose`/`raw_input_expires_at` 固定枚举元数据，不含原文）；新增 10 个 JVM 单元测试（`PrivacyConsentTest` 9 例 + 审计白名单 1 例）
+- **动作确认授权签发边界收紧（v1.33，下一轮改进方案 P1）**：计划动作级授权从 `PlanApproval` 内联逻辑拆出并收紧为「设备端 Pending + 用户本地确认」唯一签发链（纯 Java 状态机可 JVM 单测）：
+  - **ConfirmationService 状态机**：`Pending` 状态 `PENDING → GRANTING → GRANTED / DENIED / EXPIRED` 全原子 CAS；`register` 必须携带完整绑定 `task_instance_id + plan_fingerprint + task_id + plan_id + action_id + action_index + action_digest`，缺失/非法直接拒绝（`IllegalArgumentException`），同绑定并发去重（`REGISTER_LOCK`）复用同一 Pending；`respondLocal(nonce, allow)` 是设备端用户点击卡片/通知按钮的唯一状态入口，并发重复响应（含同时允许/拒绝）只有一次成功；拒绝 / 过期 / 撤销后旧 Pending 不能再签发；`describe/queryJson/pendingList` 永不返回 nonce
+  - **GrantIssuer 唯一签发人**：`DeviceApproval` 构造器 private、`GrantIssuer` 无 public 方法/构造器，只能由 `ConfirmationService` 在 `PENDING→GRANTING` CAS 成功后在同一流程内调用签发；签发失败按拒绝处理并回收授权（`plan_action_approve_failed`）；远程 MCP 工具（`agent_confirm_action` 已废弃、`agent_confirm_task` 只能取消）无法签发或放行
+  - **一次性授权绑定全部维度**：`ActionGrants.Binding(taskInstanceId, planFingerprint, taskId, planId, actionId, actionIndex, actionDigest)`，key 为长度前缀拼接后 SHA-256；`consume` 原子 `remove(k, g)` 单次消费（并发仅一个成功）；过期 / 摘要不符 / 跨任务实例 / 动作位置变化 / 参数变化 / 计划指纹变化均无法命中；TTL 上限 600 秒（默认 120 秒）
+  - **任务实例复用窗口**：`ConfirmationService.reuseInstanceIdForTask` 仅在同一任务存在未结束 Pending（PENDING/GRANTING）或已确认未消费 Grant 且未过期时复用其 `task_instance_id`，保证用户确认后原样重发计划可命中绑定 Grant；其他任务/计划/动作/位置不能复用，消费/拒绝/撤销后恢复新实例；`AgentRuntime` 预检、授权消费与审计（`action_grant_consumed` / `grant_invalid` / `plan_action_approved` / `plan_action_denied`）接入同一 `Binding`，`PrivacySanitizer.SAFE_KEYS` 增加 `plan_fingerprint` / `action_index`
+  - **单测与真机**：`ActionGrantsTest` 重写 9 例、新增 `ConfirmationServiceTest` 9 例（覆盖 8 个验收场景：仅设备确认签发、远程不可签发、全维度绑定、过期/上限、并发消费、并发重复响应、拒绝/撤销/过期不可签发、实例复用窗口），全量 148 例 0 失败；真机 31 项确认链路验证通过（NEED_CONFIRMATION → 卡片点允许/拒绝/远程取消 → 原样重发单次消费 → 跨任务/动作位置/参数变更不命中）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -142,7 +148,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例，共 139 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例，共 148 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

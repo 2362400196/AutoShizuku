@@ -24,301 +24,98 @@ import org.json.JSONObject;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 设备端「动作级确认」待确认项（第三轮改造 P0 / Stage 1 授权闭环）。
+ * 设备端「动作级确认」UI 层（第三轮改造 Stage 1 授权闭环；下一轮改进方案 P1 边界收紧）。
  *
- * agent_execute_plan 预检发现需确认动作（NEED_CONFIRMATION）时，由设备端创建 PendingConfirmation：
- * - 生成不可预测的 confirmation_nonce（只出现在通知 PendingIntent 与悬浮卡片按钮回调里，不返回给模型）；
- * - 在手机上弹确认卡片 + 高优先级通知，展示动作摘要（action_summary）与风险原因；
- * - 用户点击「允许一次」→ 一次性状态迁移（PENDING → GRANTING → GRANTED）并在同一流程内签发
- *   ActionGrants.DeviceApproval（绑定 task_id / plan_id / action_id / action_digest / nonce / 有效期）；
- * - 用户拒绝、超时、任务取消 → 立即撤销（并回收该动作未消费的 Grant）。
- *
- * 远程 MCP 工具（agent_confirm_action / agent_confirm_task）无法放行任何待确认项：它们只能查询或取消。
+ * 状态机与授权签发在纯 Java 的 {@link ConfirmationService} / {@link GrantIssuer}：
+ * - 预检发现需确认动作（NEED_CONFIRMATION）时，AgentRuntime 调用 {@link #ensure} 登记 Pending
+ *   （绑定 task_instance_id / plan_fingerprint / action_index / action_digest），并在手机上弹确认卡片 +
+ *   高优先级通知，展示动作摘要与风险原因；nonce 只出现在通知 PendingIntent 与卡片按钮回调里，
+ *   不返回给模型；
+ * - 用户点击「允许一次」→ {@link #respondLocal(String, boolean)} 委托 ConfirmationService 做一次性
+ *   状态迁移并在同一流程内签发绑定完整的一次性 Grant；拒绝 / 超时 / 撤销后旧 Pending 不能再签发；
+ * - 远程 MCP 工具（agent_confirm_action / agent_confirm_task）无法放行任何待确认项：只能查询或取消。
  */
 public final class PlanApproval {
 
     private static final String CHANNEL_ID = "agent_confirmation";
     private static final int NOTIF_BASE = 3600;
-    private static final long TTL_MS = ActionGrants.DEFAULT_TTL_MS;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
-    /** 一个待用户确认的计划动作 */
-    public static final class Request {
-        public final String nonce;
-        public final String taskId;
-        public final String planId;
-        public final String actionId;
-        public final String type;
-        public final String digest;
-        public final String summary;
-        public final String risk;
-        public final String reasonText;
-        public final JSONArray reasons;
-        public final long createdAt = System.currentTimeMillis();
-        public final long expiresAt;
-        /** 应用上下文：用于移除通知/卡片（不持有 Activity） */
-        final Context appCtx;
-        final AtomicReference<String> state = new AtomicReference<>("PENDING");
-        final String key;
-
-        Request(Context appCtx, String nonce, String taskId, String planId, AgentModels.Action a,
-                String digest, String risk, String reasonText, JSONArray reasons) {
-            this.appCtx = appCtx == null ? null : appCtx.getApplicationContext();
-            this.nonce = nonce;
-            this.taskId = taskId;
-            this.planId = planId == null ? "" : planId;
-            this.actionId = a.id == null ? "" : a.id;
-            this.type = a.type == null ? "" : a.type;
-            this.digest = digest == null ? "" : digest;
-            this.summary = RiskPolicy.summary(a);
-            this.risk = risk == null ? "" : risk;
-            this.reasonText = reasonText == null ? "" : reasonText;
-            this.reasons = reasons == null ? new JSONArray() : reasons;
-            this.expiresAt = createdAt + TTL_MS;
-            this.key = key(taskId, this.planId, this.actionId, this.digest);
-        }
-
-        public String stateName() {
-            return state.get();
-        }
-
-        public boolean isPending() {
-            return "PENDING".equals(state.get());
-        }
-    }
-
-    private static final Map<String, Request> BY_NONCE = new ConcurrentHashMap<>();
-    /** taskId|planId|actionId|digest → nonce（同一动作重复提交复用同一待确认项，不重复弹窗） */
-    private static final Map<String, String> BY_KEY = new ConcurrentHashMap<>();
     private static final Map<String, View> CARDS = new ConcurrentHashMap<>();
     private static final Map<String, Integer> NOTIF_IDS = new ConcurrentHashMap<>();
+    private static final Map<String, Context> NOTIF_CTX = new ConcurrentHashMap<>();
     private static int notifSeq = 0;
 
-    private PlanApproval() {
+    static {
+        // 状态机终结/撤销/过期时由 UI 侧移除卡片与通知
+        ConfirmationService.setListener(new ConfirmationService.Listener() {
+            @Override
+            public void onDismiss(String nonce) {
+                dismissByNonce(nonce);
+            }
+        });
     }
 
-    private static String key(String taskId, String planId, String actionId, String digest) {
-        return (taskId == null ? "" : taskId) + '\u0001' + (planId == null ? "" : planId)
-                + '\u0001' + (actionId == null ? "" : actionId) + '\u0001' + (digest == null ? "" : digest);
+    private PlanApproval() {
     }
 
     /**
      * 设备端登记（或复用）一个待确认项，并弹出手机确认 UI。返回给上层的描述不含 nonce。
      */
-    public static JSONObject ensure(Context appContext, String taskId, String planId,
-                                    AgentModels.Action a, String digest, String risk,
-                                    JSONArray reasons, String reasonText) {
-        purgeExpired();
-        String k = key(taskId, planId, a.id, digest);
-        String existingNonce = BY_KEY.get(k);
-        Request r = existingNonce == null ? null : BY_NONCE.get(existingNonce);
-        if (r == null || !r.isPending()) {
-            r = new Request(appContext, ActionGrants.newNonce(), taskId, planId, a, digest, risk,
-                    reasonText, reasons);
-            BY_NONCE.put(r.nonce, r);
-            BY_KEY.put(k, r.nonce);
-            showCard(appContext, r);
-            notifyApproval(appContext, r);
-        }
-        JSONObject o = new JSONObject();
-        try {
-            o.put("task_id", r.taskId);
-            o.put("plan_id", r.planId);
-            o.put("action_id", r.actionId);
-            o.put("type", r.type);
-            o.put("risk", r.risk);
-            o.put("policy_risk", r.risk);
-            o.put("side_effect", true);
-            o.put("requires_confirmation", true);
-            if (r.reasons.length() > 0) {
-                o.put("reasons", r.reasons);
+    public static JSONObject ensure(Context appContext, String taskInstanceId, String planFingerprint,
+                                    String taskId, String planId, int actionIndex, AgentModels.Action a,
+                                    String digest, String risk, JSONArray reasons, String reasonText) {
+        ConfirmationService.RegisterResult rr = ConfirmationService.register(taskInstanceId, planFingerprint,
+                taskId, planId, actionIndex, a, digest, risk, reasons, reasonText);
+        if (rr.created && appContext != null) {
+            Context ctx = appContext.getApplicationContext();
+            if (ctx != null) {
+                showCard(ctx, rr.pending);
+                notifyApproval(ctx, rr.pending);
             }
-            o.put("action_digest", r.digest);
-            o.put("action_summary", r.summary);
-            o.put("device_approval_required", true);
-            o.put("approval_state", r.stateName());
-            o.put("expires_in_ms", Math.max(0, r.expiresAt - System.currentTimeMillis()));
-        } catch (Exception ignored) {
         }
-        return o;
+        return rr.pending.describe();
     }
 
     /**
-     * 设备端 UI 回调（通知按钮 / 悬浮卡片「允许一次 / 拒绝」）。
-     * 一次性迁移：只有第一次调用生效；允许时才在同一流程内签发一次性 Grant。
-     * 返回：granted / denied / already_resolved / not_found / bad_state
+     * 设备端 UI 回调（通知按钮 / 悬浮卡片「允许一次 / 拒绝」），委托 ConfirmationService 做一次性迁移与签发。
+     * 返回：granted / denied / already_resolved / expired / not_found
      */
     public static String respondLocal(String nonce, boolean allow) {
-        if (nonce == null) {
-            return "not_found";
-        }
-        Request r = BY_NONCE.get(nonce);
-        if (r == null) {
-            return "not_found";
-        }
-        if (allow) {
-            if (!r.state.compareAndSet("PENDING", "GRANTING")) {
-                return "already_resolved";
-            }
-            try {
-                long remain = r.expiresAt - System.currentTimeMillis();
-                if (remain <= 0) {
-                    r.state.set("EXPIRED");
-                    dismiss(r);
-                    return "already_resolved";
-                }
-                // 同一受控流程内签发授权（不先标记成功再异步补 Grant）
-                ActionGrants.grant(new ActionGrants.DeviceApproval(r.nonce, r.taskId, r.planId,
-                        r.actionId, r.digest, System.currentTimeMillis()), remain, "device_ui");
-                r.state.set("GRANTED");
-                AuditLog.write("plan_action_approved", approvalAudit(r));
-                dismiss(r);
-                return "granted";
-            } catch (Throwable t) {
-                // 签发失败按拒绝处理，避免留下半授权状态
-                r.state.set("DENIED");
-                ActionGrants.revokeAction(r.taskId, r.planId, r.actionId, r.digest);
-                AuditLog.write("plan_action_approve_failed", approvalAudit(r));
-                dismiss(r);
-                return "denied";
-            }
-        }
-        if (!r.state.compareAndSet("PENDING", "DENIED")) {
-            return "already_resolved";
-        }
-        ActionGrants.revokeAction(r.taskId, r.planId, r.actionId, r.digest);
-        AuditLog.write("plan_action_denied", approvalAudit(r));
-        dismiss(r);
-        return "denied";
-    }
-
-    private static JSONObject approvalAudit(Request r) {
-        JSONObject o = new JSONObject();
-        try {
-            o.put("task_id", r.taskId);
-            o.put("plan_id", r.planId);
-            o.put("action_id", r.actionId);
-            o.put("type", r.type);
-            o.put("action_digest", r.digest);
-            o.put("policy_risk", r.risk);
-            o.put("source", "device_ui");
-        } catch (Exception ignored) {
-        }
-        return o;
+        return ConfirmationService.respondLocal(nonce, allow).status;
     }
 
     /** 查询（不含 nonce） */
     public static JSONArray pendingList() {
-        purgeExpired();
-        JSONArray arr = new JSONArray();
-        for (Request r : BY_NONCE.values()) {
-            if (!r.isPending()) {
-                continue;
-            }
-            JSONObject o = new JSONObject();
-            try {
-                o.put("task_id", r.taskId);
-                o.put("plan_id", r.planId);
-                o.put("action_id", r.actionId);
-                o.put("type", r.type);
-                o.put("action_summary", r.summary);
-                o.put("policy_risk", r.risk);
-                o.put("action_digest", r.digest);
-                o.put("state", r.stateName());
-                o.put("remaining_ms", Math.max(0, r.expiresAt - System.currentTimeMillis()));
-            } catch (Exception ignored) {
-            }
-            arr.put(o);
-        }
-        return arr;
+        return ConfirmationService.pendingList();
     }
 
     public static JSONArray pendingForTask(String taskId) {
-        JSONArray all = pendingList();
-        JSONArray out = new JSONArray();
-        for (int i = 0; i < all.length(); i++) {
-            JSONObject o = all.optJSONObject(i);
-            if (o != null && taskId != null && taskId.equals(o.optString("task_id"))) {
-                out.put(o);
-            }
-        }
-        return out;
+        return ConfirmationService.pendingForTask(taskId);
     }
 
     public static boolean hasPending(String taskId) {
-        return pendingForTask(taskId).length() > 0;
+        return ConfirmationService.hasPending(taskId);
     }
 
     /** 取消单个待确认动作（远程只能取消，不能放行）：PENDING→EXPIRED 并回收授权；返回被取消的条数 */
     public static int revokeAction(String taskId, String actionId) {
-        if (taskId == null || actionId == null) {
-            return 0;
-        }
-        int n = 0;
-        for (Request r : BY_NONCE.values()) {
-            if (taskId.equals(r.taskId) && actionId.equals(r.actionId)) {
-                if (r.state.compareAndSet("PENDING", "EXPIRED")) {
-                    ActionGrants.revokeAction(r.taskId, r.planId, r.actionId, r.digest);
-                    AuditLog.write("plan_approval_revoked_remote", approvalAudit(r));
-                    n++;
-                }
-                if (!"GRANTING".equals(r.state.get())) {
-                    dismiss(r);
-                }
-            }
-        }
-        return n;
+        return ConfirmationService.revokeAction(taskId, actionId);
     }
 
     /** 任务取消/计划替换：撤销该任务的全部待确认项并回收相应授权 */
     public static void revokeTask(String taskId) {
-        if (taskId == null) {
-            return;
-        }
-        for (Request r : BY_NONCE.values()) {
-            if (taskId.equals(r.taskId)) {
-                if (r.state.compareAndSet("PENDING", "EXPIRED")) {
-                    ActionGrants.revokeAction(r.taskId, r.planId, r.actionId, r.digest);
-                    AuditLog.write("plan_approval_revoked", approvalAudit(r));
-                }
-                if (!"GRANTING".equals(r.state.get())) {
-                    dismiss(r);
-                }
-            }
-        }
-        ActionGrants.revokeTask(taskId);
+        ConfirmationService.revokeTask(taskId);
     }
 
     public static int purgeExpired() {
-        long now = System.currentTimeMillis();
-        int n = 0;
-        for (Request r : BY_NONCE.values()) {
-            if (r.isPending() && r.expiresAt <= now) {
-                if (r.state.compareAndSet("PENDING", "EXPIRED")) {
-                    ActionGrants.revokeAction(r.taskId, r.planId, r.actionId, r.digest);
-                    AuditLog.write("plan_approval_expired", approvalAudit(r));
-                    n++;
-                }
-                dismiss(r);
-            } else if (!r.isPending() && r.expiresAt + 60_000L <= now) {
-                BY_NONCE.remove(r.nonce);
-                BY_KEY.remove(r.key, r.nonce);
-            }
-        }
-        return n;
+        return ConfirmationService.purgeExpired();
     }
 
     public static void revokeAll() {
-        for (Request r : BY_NONCE.values()) {
-            r.state.compareAndSet("PENDING", "EXPIRED");
-            dismiss(r);
-        }
-        BY_NONCE.clear();
-        BY_KEY.clear();
-        ActionGrants.revokeAll();
+        ConfirmationService.revokeAll();
     }
 
     // ------------------------------------------------------------ 通知
@@ -327,7 +124,7 @@ public final class PlanApproval {
         return Math.round(v * c.getResources().getDisplayMetrics().density);
     }
 
-    private static void notifyApproval(Context appContext, Request r) {
+    private static void notifyApproval(Context appContext, ConfirmationService.Pending r) {
         try {
             NotificationManager nm = (NotificationManager)
                     appContext.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -352,6 +149,7 @@ public final class PlanApproval {
                     .setAutoCancel(true)
                     .setOngoing(false);
             int id = NOTIF_IDS.computeIfAbsent(r.nonce, k -> NOTIF_BASE + (notifSeq++ % 300));
+            NOTIF_CTX.put(r.nonce, appContext);
             try {
                 Intent open = new Intent(appContext, com.shizuku.toolbox.ui.MainActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -394,9 +192,9 @@ public final class PlanApproval {
         return tv;
     }
 
-    private static void showCard(Context appContext, final Request r) {
+    private static void showCard(final Context appContext, final ConfirmationService.Pending r) {
         final Context ctx = appContext.getApplicationContext();
-        if (!Settings.canDrawOverlays(ctx)) {
+        if (ctx == null || !Settings.canDrawOverlays(ctx)) {
             return;
         }
         MAIN.post(new Runnable() {
@@ -525,8 +323,10 @@ public final class PlanApproval {
         });
     }
 
-    private static void dismiss(final Request r) {
-        final String nonce = r.nonce;
+    private static void dismissByNonce(final String nonce) {
+        if (nonce == null) {
+            return;
+        }
         Runnable task = new Runnable() {
             @Override
             public void run() {
@@ -542,7 +342,7 @@ public final class PlanApproval {
                     }
                 }
                 try {
-                    Context ctx = r.appCtx;
+                    Context ctx = NOTIF_CTX.remove(nonce);
                     Integer id = NOTIF_IDS.remove(nonce);
                     if (ctx != null && id != null) {
                         NotificationManager nm = (NotificationManager)

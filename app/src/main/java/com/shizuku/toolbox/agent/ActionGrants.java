@@ -3,27 +3,32 @@ package com.shizuku.toolbox.agent;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 动作级一次性授权（第三轮改造 P0 / Stage 1：授权闭环）。
+ * 动作级一次性授权（第三轮改造 P0 / Stage 1 授权闭环；下一轮改进方案 P1 授权签发边界收紧）。
  *
- * 授权只能由设备端真实用户确认事件签发（{@link PlanApproval} 在用户点击「允许一次」后构造
- * {@link DeviceApproval} 凭据并调用 {@link #grant(DeviceApproval, long, String)}）：
- * - 绑定 task_id + plan_id + action_id + 动作内容摘要（SHA-256）+ 设备端随机 confirmation_nonce + 有效期；
- * - 消费时重新比对动作摘要（参数被替换即摘要变化 → 找不到授权 → 拒绝），单次消费（CAS 移除）；
- * - MCP 远程工具（agent_confirm_action / agent_confirm_task）没有任何代码路径可以签发 Grant；
+ * 授权只能由设备端真实用户确认事件签发：{@link ConfirmationService} 登记的 Pending 只有在
+ * 用户点击「允许一次」完成 PENDING→GRANTING 迁移后，才由 {@link GrantIssuer} 构造不可伪造的
+ * {@link GrantIssuer.DeviceApproval} 并调用 {@link #grant(GrantIssuer.DeviceApproval, long, String)}：
+ * - 绑定 task_instance_id + plan_fingerprint + action_index + action_digest + task_id + plan_id +
+ *   action_id + 设备端随机 confirmation_nonce + 有效期（expires_at）；
+ * - 消费时必须提供完整绑定（{@link Binding}），任一维度不匹配（跨任务实例 / 跨计划 / 跨动作位置 /
+ *   参数被替换 / 已过期）都找不到授权 → 拒绝；单次消费（CAS 移除）；
+ * - {@link GrantIssuer.DeviceApproval} 构造器私有，只有 GrantIssuer 能在 Pending 用户确认后创建；
+ *   MCP 远程工具（agent_confirm_action / agent_confirm_task）没有任何代码路径可以签发 Grant；
  * - 确认超时 / 用户取消 / 计划被替换 / 任务取消时立即撤销。
  *
  * 流程：
  * 1. agent_execute_plan 返回 NEED_CONFIRMATION，同时在手机端弹出确认卡片（通知按钮 / 悬浮卡片）；
- * 2. 用户在手机上点「允许一次」→ 设备端本地确认处理器签发一次性 Grant（绑定 nonce 与摘要）；
- * 3. 原样重发同一 plan（相同 task_id / plan_id），执行到该动作时校验并消费授权。
+ * 2. 用户在手机上点「允许一次」→ ConfirmationService/GrantIssuer 签发一次性 Grant（绑定上述全部字段）；
+ * 3. 原样重发同一 plan（相同 task_id / plan_id / 任务实例 / 动作摘要），执行到该动作时校验并消费授权。
  */
 public final class ActionGrants {
 
@@ -38,32 +43,61 @@ public final class ActionGrants {
     private static final AtomicLong REJECTED = new AtomicLong();
 
     /**
-     * 设备端确认凭据：只能由设备端确认 UI 回调（PlanApproval）在真实点击后创建。
-     * 构造器包内可见——其它包（如 MCP 工具层）无法伪造。
+     * 授权绑定：任务实例 + 计划指纹 + 动作位置 + 动作摘要（以及 task/plan/action 标识）。
+     * 消费与撤销必须基于同一完整绑定，不能只凭 action_id/摘要跨实例复用。
      */
-    public static final class DeviceApproval {
-        final String nonce;
-        final String taskId;
-        final String planId;
-        final String actionId;
-        final String digest;
-        final long issuedAt;
+    public static final class Binding {
+        public final String taskInstanceId;
+        public final String planFingerprint;
+        public final String taskId;
+        public final String planId;
+        public final String actionId;
+        public final int actionIndex;
+        public final String actionDigest;
 
-        DeviceApproval(String nonce, String taskId, String planId, String actionId,
-                       String digest, long issuedAt) {
-            this.nonce = nonce == null ? "" : nonce;
-            this.taskId = taskId == null ? "" : taskId;
-            this.planId = planId == null ? "" : planId;
-            this.actionId = actionId == null ? "" : actionId;
-            this.digest = digest == null ? "" : digest;
-            this.issuedAt = issuedAt;
+        public Binding(String taskInstanceId, String planFingerprint, String taskId, String planId,
+                       String actionId, int actionIndex, String actionDigest) {
+            this.taskInstanceId = trim(taskInstanceId);
+            this.planFingerprint = trim(planFingerprint);
+            this.taskId = trim(taskId);
+            this.planId = trim(planId);
+            this.actionId = trim(actionId);
+            this.actionIndex = actionIndex;
+            this.actionDigest = trim(actionDigest);
+        }
+
+        public boolean isValid() {
+            return !taskInstanceId.isEmpty()
+                    && !planFingerprint.isEmpty()
+                    && !taskId.isEmpty()
+                    && !actionId.isEmpty()
+                    && !actionDigest.isEmpty()
+                    && actionIndex >= 0;
+        }
+
+        String key() {
+            return ActionGrants.key(this);
+        }
+
+        boolean matches(Grant g) {
+            return g != null
+                    && taskInstanceId.equals(g.taskInstanceId)
+                    && planFingerprint.equals(g.planFingerprint)
+                    && taskId.equals(g.taskId)
+                    && planId.equals(g.planId)
+                    && actionId.equals(g.actionId)
+                    && actionIndex == g.actionIndex
+                    && actionDigest.equals(g.digest);
         }
     }
 
     public static final class Grant {
+        public String taskInstanceId;
+        public String planFingerprint;
         public String taskId;
         public String planId;
         public String actionId;
+        public int actionIndex;
         public String digest;
         public String nonce;
         public long issuedAt;
@@ -73,9 +107,12 @@ public final class ActionGrants {
         JSONObject toJson() {
             JSONObject o = new JSONObject();
             try {
+                o.put("task_instance_id", taskInstanceId);
+                o.put("plan_fingerprint", planFingerprint);
                 o.put("task_id", taskId);
                 o.put("plan_id", planId);
                 o.put("action_id", actionId);
+                o.put("action_index", actionIndex);
                 o.put("action_digest", digest);
                 o.put("confirmation_nonce_sha", PrivacySanitizer.shortHash(nonce));
                 o.put("issued_at", issuedAt);
@@ -107,46 +144,78 @@ public final class ActionGrants {
         return sb.toString();
     }
 
-    private static String key(String taskId, String planId, String actionId, String digest) {
-        return (taskId == null ? "" : taskId) + '\u0001'
-                + (planId == null ? "" : planId) + '\u0001'
-                + (actionId == null ? "" : actionId) + '\u0001'
-                + (digest == null ? "" : digest);
+    private static String trim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String lenField(String s) {
+        return s.length() + ":" + s + "|";
+    }
+
+    /** 绑定 key：长度前缀拼接后取 SHA-256，避免分隔符注入造成的 key 碰撞 */
+    private static String key(Binding b) {
+        String raw = lenField(b.taskInstanceId) + lenField(b.planFingerprint)
+                + lenField(b.taskId) + lenField(b.planId)
+                + lenField(b.actionId) + b.actionIndex + '|' + lenField(b.actionDigest);
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(raw.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(64);
+            for (byte x : d) {
+                hex.append(String.format(Locale.US, "%02x", x & 0xff));
+            }
+            return hex.toString();
+        } catch (Throwable t) {
+            return raw;
+        }
     }
 
     /**
-     * 由设备端确认凭据签发一条动作级授权（仅 PlanApproval 调用）。
-     * 返回授权描述（含 issued_at / expires_at）。
+     * 由设备端确认凭据签发一条动作级授权（仅 {@link GrantIssuer} 在 Pending 用户确认后调用）。
+     * 返回授权描述（含绑定字段、issued_at / expires_at；不回显 nonce 原文）。
      */
-    public static JSONObject grant(DeviceApproval approval, long ttlMs, String note) {
+    public static JSONObject grant(GrantIssuer.DeviceApproval approval, long ttlMs, String note) {
         if (approval == null) {
             throw new IllegalArgumentException("缺少设备端确认凭据");
         }
         if (approval.nonce == null || approval.nonce.length() < 16) {
             throw new IllegalArgumentException("缺少设备端 confirmation_nonce");
         }
-        if (approval.taskId.trim().isEmpty()) {
+        Binding b = approval.binding();
+        if (b.taskId.isEmpty()) {
             throw new IllegalArgumentException("缺少 task_id");
         }
-        if (approval.actionId.trim().isEmpty()) {
+        if (b.actionId.isEmpty()) {
             throw new IllegalArgumentException("缺少 action_id");
         }
-        if (approval.digest.trim().isEmpty()) {
+        if (b.taskInstanceId.isEmpty()) {
+            throw new IllegalArgumentException("缺少 task_instance_id（授权必须绑定任务实例）");
+        }
+        if (b.planFingerprint.isEmpty()) {
+            throw new IllegalArgumentException("缺少 plan_fingerprint（授权必须绑定计划指纹）");
+        }
+        if (b.actionIndex < 0) {
+            throw new IllegalArgumentException("action_index 非法（授权必须绑定动作位置）");
+        }
+        if (b.actionDigest.isEmpty()) {
             throw new IllegalArgumentException("缺少 action_digest");
         }
         long ttl = ttlMs <= 0 ? DEFAULT_TTL_MS : Math.min(ttlMs, MAX_TTL_MS);
         long now = System.currentTimeMillis();
         purgeExpired();
         Grant g = new Grant();
-        g.taskId = approval.taskId.trim();
-        g.planId = approval.planId == null ? "" : approval.planId.trim();
-        g.actionId = approval.actionId.trim();
-        g.digest = approval.digest.trim();
+        g.taskInstanceId = b.taskInstanceId;
+        g.planFingerprint = b.planFingerprint;
+        g.taskId = b.taskId;
+        g.planId = b.planId;
+        g.actionId = b.actionId;
+        g.actionIndex = b.actionIndex;
+        g.digest = b.actionDigest;
         g.nonce = approval.nonce;
         g.issuedAt = now;
         g.expiresAt = now + ttl;
         g.note = note == null ? "" : note;
-        GRANTS.put(key(g.taskId, g.planId, g.actionId, g.digest), g);
+        GRANTS.put(b.key(), g);
         ISSUED.incrementAndGet();
         JSONObject out = g.toJson();
         try {
@@ -156,9 +225,12 @@ public final class ActionGrants {
         return out;
     }
 
-    /** 是否存在未过期的授权（不消费） */
-    public static boolean isGranted(String taskId, String planId, String actionId, String digest) {
-        String k = key(taskId, planId, actionId, digest);
+    /** 是否存在未过期的授权（不消费；必须提供完整绑定） */
+    public static boolean isGranted(Binding b) {
+        if (b == null || !b.isValid()) {
+            return false;
+        }
+        String k = b.key();
         Grant g = GRANTS.get(k);
         if (g == null) {
             return false;
@@ -167,15 +239,22 @@ public final class ActionGrants {
             GRANTS.remove(k, g);
             return false;
         }
+        if (!b.matches(g)) {
+            return false;
+        }
         return true;
     }
 
     /**
-     * 校验并消费授权（单次使用）：任务/计划/动作/摘要任一不匹配或已过期都返回 false。
-     * 只有真正要执行该动作时才消费；并发消费同一授权只有一个能成功（CAS 移除）。
+     * 校验并消费授权（单次使用）：任务实例 / 计划指纹 / 任务 / 计划 / 动作 / 动作位置 / 摘要
+     * 任一不匹配或已过期都返回 false。并发消费同一授权只有一个能成功（CAS 移除）。
      */
-    public static boolean consume(String taskId, String planId, String actionId, String digest) {
-        String k = key(taskId, planId, actionId, digest);
+    public static boolean consume(Binding b) {
+        if (b == null || !b.isValid()) {
+            REJECTED.incrementAndGet();
+            return false;
+        }
+        String k = b.key();
         Grant g = GRANTS.get(k);
         if (g == null) {
             REJECTED.incrementAndGet();
@@ -183,6 +262,10 @@ public final class ActionGrants {
         }
         if (g.expiresAt <= System.currentTimeMillis()) {
             GRANTS.remove(k, g);
+            REJECTED.incrementAndGet();
+            return false;
+        }
+        if (!b.matches(g)) {
             REJECTED.incrementAndGet();
             return false;
         }
@@ -195,12 +278,12 @@ public final class ActionGrants {
         return ok;
     }
 
-    /** 撤销某个动作的授权（确认被拒绝/过期/计划变更时立即调用） */
-    public static void revokeAction(String taskId, String planId, String actionId, String digest) {
-        if (taskId == null) {
+    /** 撤销某个动作的授权（确认被拒绝/过期/计划变更时立即调用；需完整绑定） */
+    public static void revokeAction(Binding b) {
+        if (b == null || !b.isValid()) {
             return;
         }
-        GRANTS.remove(key(taskId, planId, actionId, digest));
+        GRANTS.remove(b.key());
     }
 
     /** 任务取消/结束时回收该任务的未消费授权 */
@@ -208,7 +291,8 @@ public final class ActionGrants {
         if (taskId == null) {
             return;
         }
-        GRANTS.entrySet().removeIf(e -> e.getValue().taskId.equals(taskId));
+        String tid = taskId.trim();
+        GRANTS.entrySet().removeIf(e -> e.getValue().taskId.equals(tid));
     }
 
     /** 一键撤销全部授权（用户撤销信任 / 设置页操作） */
@@ -244,6 +328,10 @@ public final class ActionGrants {
 
     public static long consumedCount() {
         return CONSUMED.get();
+    }
+
+    public static long rejectedCount() {
+        return REJECTED.get();
     }
 
     public static void resetStatsForTest() {

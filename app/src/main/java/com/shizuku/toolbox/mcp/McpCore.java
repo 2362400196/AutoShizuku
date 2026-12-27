@@ -611,7 +611,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_confirm_action\","
-            + "  \"description\": \"【已废弃·仅兼容】第三轮改造起远程 MCP 不能再签发任何动作级授权：调用本工具不会产生 Grant，只会被拒绝并记审计。需要确认的动作在 agent_execute_plan 返回 NEED_CONFIRMATION 时已由设备端自动弹出手机确认卡片/通知；请让真实用户在手机上点『允许一次』，设备端会在本地绑定 task_id + plan_id + action_id + 动作摘要签发一次性授权（默认 120 秒有效），随后原样重发同一计划即可执行。可用 agent_get_pending_confirmation 查看状态、agent_cancel_confirmation 取消。ttl_ms / note / remember / remember_ms 参数均已失效。\","
+            + "  \"description\": \"【已废弃·仅兼容】第三轮改造起远程 MCP 不能再签发任何动作级授权：调用本工具不会产生 Grant，只会被拒绝并记审计。需要确认的动作在 agent_execute_plan 返回 NEED_CONFIRMATION 时已由设备端自动弹出手机确认卡片/通知；请让真实用户在手机上点『允许一次』，设备端会在本地绑定 task_instance_id + plan_fingerprint + action_index + action_digest（及 task_id / plan_id / action_id）签发一次性授权（默认 120 秒有效），随后原样重发同一计划即可执行（跨任务实例/动作位置/参数篡改均无效）。可用 agent_get_pending_confirmation 查看状态、agent_cancel_confirmation 取消。ttl_ms / note / remember / remember_ms 参数均已失效。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -2726,7 +2726,7 @@ public final class McpCore {
                     .append("\n确认后原样重发计划即可执行该动作；远程工具不能签发授权（agent_confirm_action 已废弃）。");
         }
         if (grants.length() > 0) {
-            sb.append("\n有效动作授权（仅由设备端用户确认签发、绑定摘要、单次消费）：\n").append(grants.toString(2));
+            sb.append("\n有效动作授权（仅由设备端用户确认签发，绑定任务实例/计划指纹/动作位置/动作摘要，单次消费）：\n").append(grants.toString(2));
         }
         sb.append("\n").append(out.toString(2));
         return textContent(sb.toString());
@@ -2796,7 +2796,7 @@ public final class McpCore {
                 .put("has_ttl", args.has("ttl_ms")).put("has_remember", args.has("remember")));
         return textContent("已废弃且不会生效：agent_confirm_action 不能再签发动作授权（设备端已移除远程签发能力）。"
                 + "需要确认的动作在 NEED_CONFIRMATION 时已由设备端弹出手机确认卡片/通知："
-                + "请让用户在手机上点『允许一次』，设备端会在本地绑定 task_id + plan_id + action_id + 动作摘要并签发单次授权"
+                + "请让用户在手机上点『允许一次』，设备端会在本地绑定 task_instance_id + plan_fingerprint + action_index + action_digest（及 task_id / plan_id / action_id）并签发单次授权（不能跨任务实例/动作位置/参数复用）"
                 + "（默认 120 秒有效），随后原样重发同一计划即可执行该动作。"
                 + "可用 agent_get_pending_confirmation 查看待确认项与状态，agent_cancel_confirmation 取消。"
                 + "ttl_ms / note / remember / remember_ms 参数均已失效，不能创建或扩大信任。");
