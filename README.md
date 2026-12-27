@@ -17,6 +17,14 @@
   - **信任分级 L0/L1/L2**：L1 应用白名单（按「包名 + 应用签名 SHA-256」绑定，重装/换签自动失效）、L2 受信任调用方令牌都**只能豁免中低风险**；发送/删除/支付/发布/授权/敏感输入/回车提交等不可逆高风险动作永不豁免（`matched_rule=high_risk_never_exempt`）；应用护栏 `confirm` 覆盖一切信任
   - **隐私统一**：审计 / 轨迹 / Trace / 目标摘要统一经 `PrivacySanitizer` 白名单 + 不可逆摘要，短文本（如「明天见」）也不留原文；轨迹保存输入原文必须由设备端用户在设置页授权（最长 24 小时），审计保留 14 天 / 上限 8MB
   - **设备端设置页新入口**：允许旧协议计划（仅低风险）、允许轨迹保存输入原文（最长 24h）、一键撤销（会话信任/动作授权/待确认/应用白名单）；新增 45 个纯 JVM 单元测试（`./gradlew :app:testDebugUnitTest`）覆盖授权闭环、隐私、任务隔离、版本绑定与信任分级
+- **Skill 标准 v1 · 技能包与技能仓库（v1.29）**：把「技能」从零散 SQLite 记录升级为**可分发、可版本化、最小权限**的标准技能包（目录示例：`manifest.json` / `input.schema.json` / `workflow.json` / `verifier.json` / `skill.md`），第三方无需改核心代码即可扩展能力：
+  - **Skill Registry（`filesDir/skills/`）**：`registry.json` 索引 + `<id>/<version>/` 版本隔离并存；`current` 指向当前生效版本，可安装新版本、切回旧版本（`activate`）、按版本或整包卸载；默认**拒绝降级安装**（`SKILL_VERSION_DOWNGRADE`，显式 `allow_downgrade=true` 才回退）；写入为临时目录 → 原子替换，索引损坏自动回退为空并重建
+  - **Manifest 强校验**：必填 `schema_version`(1.0)/`id`(2~64，小写字母数字 `. _ -`)/`name`/`version`(semver)/`runtime`(workflow)/`permissions`（数组，无权限写 `[]`），可选 `author`/`description`/`risk`(low/medium/high，默认 medium)/`tags`/`min_runtime_version`/`compatibility{min_android_sdk, packages}`/`entry`；**严格拒绝未知字段**
+  - **声明式最小权限**：权限词表仅 `ui.launch` / `ui.automation` / `ui.gesture` / `ui.input` / `ui.navigation` / `ui.capture`（**没有 Shell / 文件 / 网络权限**）；每个动作映射最小权限，工作流用到的权限必须由 manifest 显式声明，否则安装失败（`SKILL_PERMISSION_OR_PARAM_UNDECLARED`）
+  - **Input Schema（严格 JSON Schema 子集）**：object/string/integer/number/boolean/array 嵌套、required、enum、default、minLength/maxLength/pattern、minimum/maximum、minItems/maxItems/items，未知关键字直接报错；`agent_skill_run` 执行带 schema 的技能包时先校验并**补齐默认值**，未知参数/缺参/类型或范围不符返回 `SKILL_PRECONDITION_FAILED`（拒绝执行）
+  - **Workflow / 前后置条件 / 失败策略**：步骤模板与 `agent_execute_plan.actions` 同构（1~20 步，可含 `{param}`），支持 `precondition`、步级 `postcondition`、`verifier.json` 终态校验、`fallback{on_failure: replan|abort, auto_reset_retry}`、`timeout_ms`/`max_replays`/`max_fail_streak`；`{param}` 在 workflow/precondition/verifier 中出现但未在 input_schema 声明即拒绝安装
+  - **安全边界不变**：技能包只是「计划模板 + 参数约束 + 权限声明」，执行仍走 `agent_skill_run` → 公共计划路径，逐动作 RiskPolicy、设备端确认卡片、AppGuard、状态版本校验、副作用保护与防重放全部保留，**技能包不能绕过授权或自我提权**；`agent_skill_save`/`agent_skill_delete` 不能改写已安装技能包（文件包为源，须走技能包工具）
+  - **工具与单测**：新增 `agent_skill_package_validate`（dry-run）/`_install`/`_list`/`_activate`/`_export`/`_uninstall`；新增 64 个 Skill 标准 JVM 单元测试（版本、Manifest、Input Schema、Workflow、SkillPackage 交叉校验、SkillRegistry 生命周期与路径穿越防护）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -30,7 +38,7 @@
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.28，共 39 个）
+## MCP 工具一览（v1.29，共 45 个）
 
 **基础操控**
 
@@ -76,6 +84,9 @@
 | `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符，可配 `precondition`/`max_replays`/`max_fail_streak`/`total_timeout_ms`） |
 | `agent_skill_run` | 传参秒级重放技能；校验参数/过期/重放上限/熔断/前置条件，副作用动作重走风险确认；`auto_reset_retry` 仅对无副作用技能生效 |
 | `agent_skill_delete` / `agent_skill_cleanup` | 删除技能 / 清理过期与超量的 recorded 轨迹 |
+| `agent_skill_package_validate` | **Skill 标准 v1 技能包** dry-run 校验（不落盘）：返回 `valid`/`errors`/`warnings`、manifest 摘要（id/version/risk/permissions/steps/params）、`required_permissions`、`already_installed`/`would_downgrade`；安装第三方包前先调用并展示权限与风险给用户确认 |
+| `agent_skill_package_install` | 安装（或同版本覆盖）技能包到 `filesDir/skills/<id>/<version>/`；`activate=false` 仅并存不切换，`allow_downgrade=true` 才允许回退；安装后同步轨迹库镜像，执行仍走设备端 RiskPolicy |
+| `agent_skill_package_list` / `_activate` / `_export` / `_uninstall` | 列出已安装技能包（版本/权限/参数/统计） / 切换生效版本 / 导出标准包 JSON / 按版本或整包卸载 |
 
 ## 快速开始
 
@@ -116,7 +127,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性改造：授权闭环 / 隐私 / 任务隔离 / 版本绑定 / 信任分级，共 45 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例，共 109 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

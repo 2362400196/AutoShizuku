@@ -7,6 +7,9 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.util.Log;
 
+import com.shizuku.toolbox.agent.skill.SkillPackage;
+import com.shizuku.toolbox.agent.skill.SkillRegistry;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -24,6 +27,8 @@ import java.util.List;
  *   taught   —— 云端通过 agent_skill_save 显式教入（参数化模板，可复用）；
  *   recorded —— 计划执行成功后自动录制的原始轨迹（agent_execute_plan 成功即写，
  *               skill_id = "recorded/<plan_id>"，供云端观察后提炼升级为 taught 技能）。
+ *   package  —— v1.29 Skill 标准 v1 技能包（SkillRegistry 安装的 manifest/schema/workflow/verifier），
+ *               本表仅作为 agent_skill_run 查询用的镜像 + 执行统计；文件包为源（filesDir/skills/）。
  * - 第二轮改造：
  *   · 录制默认脱敏：input_text 的实际文本替换为 {text} 占位符并登记参数，敏感字段直接打码；
  *   · recorded 技能默认保留 7 天（expires_ms），自动清理过期与超量记录；
@@ -34,7 +39,7 @@ public final class TrajectoryStore {
     private static final String TAG = "TrajectoryStore";
     private static final String DB_NAME = "agent_trajectories.db";
     private static final String TABLE = "skills";
-    private static final int DB_VERSION = 3;
+    private static final int DB_VERSION = 4;
 
     /** recorded 技能默认保留期：7 天 */
     public static final long RECORDED_TTL_MS = 7L * 24L * 3600L * 1000L;
@@ -143,7 +148,7 @@ public final class TrajectoryStore {
                         + "steps TEXT NOT NULL DEFAULT '[]',"       // 动作模板数组（可含 {param} 占位）
                         + "verify TEXT NOT NULL DEFAULT '{}',"      // 终态校验条件（JSON 条件）
                         + "notes TEXT NOT NULL DEFAULT '',"
-                        + "source TEXT NOT NULL DEFAULT 'taught',"  // taught | recorded
+                        + "source TEXT NOT NULL DEFAULT 'taught',"  // taught | recorded | package
                         + "auto_reset_retry INTEGER NOT NULL DEFAULT 0," // 失败自动强杀冷启动重跑（无副作用技能用）
                         + "success_count INTEGER NOT NULL DEFAULT 0,"
                         + "fail_count INTEGER NOT NULL DEFAULT 0,"
@@ -158,7 +163,11 @@ public final class TrajectoryStore {
                         + "fail_streak INTEGER NOT NULL DEFAULT 0,"
                         + "max_fail_streak INTEGER NOT NULL DEFAULT " + DEFAULT_MAX_FAIL_STREAK + ","
                         + "redacted INTEGER NOT NULL DEFAULT 0,"
-                        + "expires_ms INTEGER NOT NULL DEFAULT 0)");
+                        + "expires_ms INTEGER NOT NULL DEFAULT 0,"
+                        // ---- v4（Skill 标准 v1 技能包镜像）
+                        + "input_schema TEXT NOT NULL DEFAULT '',"   // input.schema.json（空=无 schema）
+                        + "package_version TEXT NOT NULL DEFAULT ''," // 技能包 semver（source=package）
+                        + "permissions TEXT NOT NULL DEFAULT '[]')"); // manifest.permissions（声明式最小权限）
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_" + TABLE + "_app ON " + TABLE + "(app_package)");
             }
 
@@ -182,6 +191,19 @@ public final class TrajectoryStore {
                             "max_fail_streak INTEGER NOT NULL DEFAULT " + DEFAULT_MAX_FAIL_STREAK,
                             "redacted INTEGER NOT NULL DEFAULT 0",
                             "expires_ms INTEGER NOT NULL DEFAULT 0"
+                    };
+                    for (String c : cols) {
+                        try {
+                            db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + c);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (oldVersion < 4) {
+                    String[] cols = {
+                            "input_schema TEXT NOT NULL DEFAULT ''",
+                            "package_version TEXT NOT NULL DEFAULT ''",
+                            "permissions TEXT NOT NULL DEFAULT '[]'"
                     };
                     for (String c : cols) {
                         try {
@@ -247,6 +269,22 @@ public final class TrajectoryStore {
                 : (existing != null ? existing.optLong("expires_ms", 0L)
                 : ("recorded".equals(source) ? now + RECORDED_TTL_MS : 0L));
         cv.put("expires_ms", expires);
+        // v4：技能包镜像字段（input_schema / package_version / permissions）
+        JSONObject inputSchema = skill.optJSONObject("input_schema");
+        String schemaStr;
+        if (inputSchema != null) {
+            schemaStr = inputSchema.length() == 0 ? "" : inputSchema.toString();
+        } else {
+            JSONObject exSchema = existing == null ? null : existing.optJSONObject("input_schema");
+            schemaStr = exSchema == null ? "" : exSchema.toString();
+        }
+        cv.put("input_schema", schemaStr);
+        cv.put("package_version", skill.optString("package_version",
+                existing == null ? "" : existing.optString("package_version", "")));
+        JSONArray perms = skill.optJSONArray("permissions");
+        JSONArray exPerms = existing == null ? null : existing.optJSONArray("permissions");
+        cv.put("permissions", perms != null ? perms.toString()
+                : (exPerms == null ? "[]" : exPerms.toString()));
         cv.put("updated_ms", now);
         if (existing == null) {
             cv.put("created_ms", now);
@@ -268,6 +306,130 @@ public final class TrajectoryStore {
             cv.put("fail_streak", 0);
             helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
         }
+    }
+
+    /**
+     * 技能包镜像入库（SkillRegistry 安装/激活/回滚时调用）：
+     * - 不存在：按普通技能插入（source=package，version=1，统计为 0）；
+     * - 已存在且同为 package 源、package_version 一致（同版本重装）：仅刷新定义内容，
+     *   保留执行统计 / SQLite version / 重放计数与熔断状态；
+     * - 版本变化（升级/回退/切换）或覆盖了非 package 技能：走 upsertSkill（version+1，重置重放计数与熔断）。
+     */
+    public JSONObject upsertPackageSkill(JSONObject record) throws Exception {
+        String id = record.optString("skill_id", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        record.put("source", "package");
+        record.put("expires_ms", 0L);
+        JSONObject existing = getSkill(id);
+        if (existing == null) {
+            upsertSkill(record);
+            return getSkill(id);
+        }
+        String oldVer = existing.optString("package_version", "");
+        String newVer = record.optString("package_version", "");
+        if (!"package".equals(existing.optString("source", "")) || !oldVer.equals(newVer)) {
+            upsertSkill(record);
+            return getSkill(id);
+        }
+        JSONArray steps = record.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) {
+            throw new IllegalArgumentException("缺少 steps（动作模板数组）");
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("app_package", record.optString("app_package", existing.optString("app_package", "")));
+        cv.put("intent_desc", record.optString("intent_desc", existing.optString("intent_desc", "")));
+        JSONArray params = record.optJSONArray("params");
+        cv.put("params", params == null ? existing.optString("params", "[]") : params.toString());
+        cv.put("steps", steps.toString());
+        JSONObject verify = record.optJSONObject("verify");
+        cv.put("verify", verify == null ? existing.optString("verify", "{}") : verify.toString());
+        cv.put("notes", record.optString("notes", existing.optString("notes", "")));
+        cv.put("source", "package");
+        cv.put("expires_ms", 0L);
+        cv.put("auto_reset_retry", record.optBoolean("auto_reset_retry", false) ? 1 : 0);
+        JSONObject precondition = record.optJSONObject("precondition");
+        cv.put("precondition", precondition != null ? precondition.toString()
+                : existing.optString("precondition", ""));
+        cv.put("total_timeout_ms", record.optInt("total_timeout_ms",
+                existing.optInt("total_timeout_ms", 0)));
+        cv.put("max_replays", record.optInt("max_replays", existing.optInt("max_replays", 0)));
+        cv.put("max_fail_streak", record.optInt("max_fail_streak",
+                existing.optInt("max_fail_streak", DEFAULT_MAX_FAIL_STREAK)));
+        JSONObject schema = record.optJSONObject("input_schema");
+        cv.put("input_schema", schema == null || schema.length() == 0 ? "" : schema.toString());
+        cv.put("package_version", newVer);
+        JSONArray perms = record.optJSONArray("permissions");
+        JSONArray exPerms = existing.optJSONArray("permissions");
+        cv.put("permissions", perms != null ? perms.toString()
+                : (exPerms == null ? "[]" : exPerms.toString()));
+        cv.put("updated_ms", System.currentTimeMillis());
+        helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
+        return getSkill(id);
+    }
+
+    /**
+     * 启动时把 SkillRegistry 已安装技能包的当前版本同步进本表（镜像 + 统计），
+     * 并清理仓库中已不存在的 package 镜像。返回变更条数。
+     */
+    public int syncPackages() {
+        int changed = 0;
+        SkillRegistry reg;
+        try {
+            reg = SkillRegistry.get();
+        } catch (Throwable t) {
+            return 0;
+        }
+        java.util.Set<String> keep = new java.util.HashSet<>();
+        try {
+            JSONArray list = reg.list();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String id = item.optString("skill_id", "");
+                if (id.isEmpty()) {
+                    continue;
+                }
+                keep.add(id);
+                try {
+                    SkillPackage pkg = reg.get(id, null);
+                    JSONObject rec = pkg.toSkillRecord();
+                    JSONObject existing = getSkill(id);
+                    if (existing != null && "package".equals(existing.optString("source", ""))
+                            && rec.optString("package_version", "")
+                            .equals(existing.optString("package_version", ""))) {
+                        continue;
+                    }
+                    upsertPackageSkill(rec);
+                    changed++;
+                } catch (Throwable ignored) {
+                }
+            }
+            Cursor c = helper.getWritableDatabase().query(TABLE, new String[]{"skill_id"},
+                    "source='package'", null, null, null, null);
+            List<String> stale = new ArrayList<>();
+            try {
+                while (c.moveToNext()) {
+                    String id = c.getString(0);
+                    if (!keep.contains(id)) {
+                        stale.add(id);
+                    }
+                }
+            } finally {
+                c.close();
+            }
+            for (String id : stale) {
+                if (deleteSkill(id)) {
+                    changed++;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "syncPackages", t);
+        }
+        return changed;
     }
 
     public JSONObject getSkill(String id) {
@@ -681,6 +843,21 @@ public final class TrajectoryStore {
         o.put("max_fail_streak", optIntCol(c, "max_fail_streak", DEFAULT_MAX_FAIL_STREAK));
         o.put("redacted", optIntCol(c, "redacted", 0) == 1);
         o.put("expires_ms", optLongCol(c, "expires_ms", 0));
+        // v4：技能包镜像字段
+        o.put("package_version", optStringCol(c, "package_version", ""));
+        String permsStr = optStringCol(c, "permissions", "[]");
+        try {
+            o.put("permissions", new JSONArray(permsStr == null || permsStr.isEmpty() ? "[]" : permsStr));
+        } catch (Exception pe) {
+            o.put("permissions", new JSONArray());
+        }
+        String inputSchemaStr = optStringCol(c, "input_schema", "");
+        if (inputSchemaStr != null && !inputSchemaStr.isEmpty()) {
+            try {
+                o.put("input_schema", new JSONObject(inputSchemaStr));
+            } catch (Exception ignored) {
+            }
+        }
         // steps 体积较大：list 接口不返回，getSkill 单独附带
         return o;
     }

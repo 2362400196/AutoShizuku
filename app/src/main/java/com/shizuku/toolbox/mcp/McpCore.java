@@ -35,6 +35,11 @@ import com.shizuku.toolbox.agent.TraceRecorder;
 import com.shizuku.toolbox.agent.TrajectoryStore;
 import com.shizuku.toolbox.agent.Verifier;
 import com.shizuku.toolbox.agent.VoiceInputSwitcher;
+import com.shizuku.toolbox.agent.skill.SkillInputSchema;
+import com.shizuku.toolbox.agent.skill.SkillManifest;
+import com.shizuku.toolbox.agent.skill.SkillPackage;
+import com.shizuku.toolbox.agent.skill.SkillRegistry;
+import com.shizuku.toolbox.agent.skill.SkillValidationException;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
 import com.shizuku.toolbox.service.UiTreeService;
@@ -139,6 +144,10 @@ public final class McpCore {
                     + "审计 / 轨迹 / Trace / goal 一律脱敏不保留原文（短文本也不留原文）；保存输入原文必须由用户在手机端设备授权（带范围与期限），save_input_text=true 只是请求、不构成授权；"
                     + "agent_skill_run 重放前会校验参数完整性、页面前置条件（precondition）与所属应用，不匹配返回 SKILL_PRECONDITION_FAILED；"
                     + "连续失败过多会熔断（SKILL_CIRCUIT_OPEN），重放次数超限返回 SKILL_REPLAY_LIMIT；用 agent_skill_cleanup 清理过期 recorded 轨迹，agent_metrics 查看端到端指标。"
+                    + "Skill 标准 v1 技能包（v1.29，source=package）：标准包=manifest.json（id/semver/risk/permissions/min_runtime_version）+ input.schema.json（参数 Schema）+ workflow.json（动作模板+前置/后置条件+fallback）+ verifier.json + skill.md，版本隔离并存、声明式最小权限（ui.launch/ui.automation/ui.gesture/ui.input/ui.navigation/ui.capture）；"
+                    + "agent_skill_package_list 查看已安装技能包，agent_skill_package_validate 只校验不落盘（返回权限清单/风险/步骤/参数/警告），安装第三方技能包前必须先 validate 并把权限与风险展示给用户、征得同意后再 agent_skill_package_install（activate=false 仅并存不切换，allow_downgrade=true 仅用户明确要求回退时使用）；"
+                    + "技能包同样用 agent_skill_run 执行：带 input_schema 时按 Schema 校验参数并自动补默认值（未知参数/缺参/类型或范围不符返回 SKILL_PRECONDITION_FAILED），执行仍走 public 计划路径，逐动作 RiskPolicy/设备端确认/AppGuard/状态版本校验一个都不能绕过；"
+                    + "agent_skill_package_activate 切换生效版本，agent_skill_package_export 导出标准包，agent_skill_package_uninstall 卸载（可按版本或整包）。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "微信等屏蔽无障碍、控件树为空的应用（agent_get_state 返回 node_count=1 / a11y_tree_empty=true / text_source=ocr）：这只说明控件树不可读，不代表页面空白或任务失败，严禁因此停止或放弃任务；"
                     + "平台已做 OCR 自动兜底（依赖独立 OCR 插件 App ShizukuOCR）：agent_get_state 自动用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y，可直接 tap），ui_dump 返回 OCR 文字坐标清单，find_element 自动改用 OCR 匹配；"
@@ -515,6 +524,74 @@ public final class McpCore {
             + "  }"
             + "},"
             + "{"
+            + "  \"name\": \"agent_skill_package_validate\","
+            + "  \"description\": \"【Skill 包 · Skill 标准 v1】只校验不落盘（dry-run）。输入标准技能包 {manifest, input_schema, workflow, verifier?, skill_md?}，校验：manifest 必填字段（schema_version/id/name/version semver/runtime/permissions）、input_schema（JSON Schema 严格子集）、workflow 步骤与前置/后置条件、workflow/verifier 中的 {param} 占位符必须在 input_schema.properties 声明、工作流所需权限必须由 manifest.permissions 完整声明（最小权限，未声明即非法）、运行环境兼容性（min_runtime_version / compatibility.min_android_sdk）以及是否已安装/是否降级。返回 {valid, errors[], warnings[], manifest{...}, required_permissions[]}。安装第三方技能包前必须先调用本工具，并把权限清单/风险等级/步骤数展示给用户确认。错误码：SKILL_PACKAGE_INVALID / SKILL_MANIFEST_INVALID / SKILL_SCHEMA_INVALID / SKILL_WORKFLOW_INVALID / SKILL_PERMISSION_OR_PARAM_UNDECLARED / SKILL_RUNTIME_INCOMPATIBLE。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"package\": {\"type\": \"object\", \"description\": \"技能包对象 {manifest, input_schema, workflow, verifier?, skill_md?}；权限词表 ui.launch/ui.automation/ui.gesture/ui.input/ui.navigation/ui.capture\"}"
+            + "    },"
+            + "    \"required\": [\"package\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_package_install\","
+            + "  \"description\": \"【Skill 包】安装（或同版本覆盖）标准技能包到设备端技能仓库（filesDir/skills/<id>/<version>/，含 manifest.json / input.schema.json / workflow.json / verifier.json / skill.md）：先完整校验（同 agent_skill_package_validate，含环境兼容性），再原子写入版本目录并更新索引。默认安装即设为当前生效版本（activate=true）；activate=false 仅并存新版本不切换。同 id 多版本并存互不覆盖；默认拒绝降级安装（目标 semver 低于当前生效版本返回 SKILL_VERSION_DOWNGRADE，仅当用户明确要求回退才传 allow_downgrade=true，更推荐直接 agent_skill_package_activate 激活已装旧版本）。安装前请先 agent_skill_package_validate 并把 permissions/risk/步骤数展示给用户征得同意。manifest.permissions 只是该包执行所需能力声明，不构成动作授权：执行仍走 agent_skill_run → 公共计划路径，逐动作 RiskPolicy、设备端确认、AppGuard、状态版本校验与副作用保护全部保留，技能包不能获得 Shell/文件访问权限。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"package\": {\"type\": \"object\", \"description\": \"同上标准技能包对象\"},"
+            + "      \"activate\": {\"type\": \"boolean\", \"description\": \"可选：是否设为当前生效版本，默认 true；首次安装始终生效\"},"
+            + "      \"allow_downgrade\": {\"type\": \"boolean\", \"description\": \"可选：默认 false；目标版本低于当前版本时拒绝安装（SKILL_VERSION_DOWNGRADE），仅在用户明确要求回退时传 true\"}"
+            + "    },"
+            + "    \"required\": [\"package\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_package_list\","
+            + "  \"description\": \"【Skill 包】列出设备端技能仓库中已安装的标准技能包（按 skill_id 排序）：每条含 skill_id、current（当前生效版本）、versions（全部已装版本）、name/version/author/description/risk/permissions/tags、app_package、steps（步骤数）、params（schema 属性名）。用 agent_skill_run(skill_id, params, based_on_state_version) 执行（不传版本时使用 current）。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {}"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_package_activate\","
+            + "  \"description\": \"【Skill 包】切换某个已安装技能包的当前生效版本（current），用于回退/灰度并存；会把该版本同步进轨迹库并重置重放计数与熔断状态。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill_id\": {\"type\": \"string\"},"
+            + "      \"version\": {\"type\": \"string\", \"description\": \"已安装的 semver 版本号（如 1.0.0）\"}"
+            + "    },"
+            + "    \"required\": [\"skill_id\", \"version\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_package_export\","
+            + "  \"description\": \"【Skill 包】导出已安装技能包的标准 JSON（{manifest, input_schema, workflow, verifier, skill_md}），可直接交给他人用 agent_skill_package_install 安装或再分发/归档。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill_id\": {\"type\": \"string\"},"
+            + "      \"version\": {\"type\": \"string\", \"description\": \"可选：省略=当前生效版本\"}"
+            + "    },"
+            + "    \"required\": [\"skill_id\"]"
+            + "  }"
+            + "},"
+            + "{"
+            + "  \"name\": \"agent_skill_package_uninstall\","
+            + "  \"description\": \"【Skill 包】卸载技能包：省略 version=删除整包（全部版本与目录）；指定 version=仅删除该版本，若删的是当前生效版本则自动切到剩余最高版本，无剩余则整包移除；同步清理/更新轨迹库镜像。\","
+            + "  \"inputSchema\": {"
+            + "    \"type\": \"object\","
+            + "    \"properties\": {"
+            + "      \"skill_id\": {\"type\": \"string\"},"
+            + "      \"version\": {\"type\": \"string\", \"description\": \"可选：只卸载该版本；省略=卸载整包\"}"
+            + "    },"
+            + "    \"required\": [\"skill_id\"]"
+            + "  }"
+            + "},"
+            + "{"
             + "  \"name\": \"agent_get_state\","
             + "  \"description\": \"获取当前设备结构化状态快照（Agent 感知层）：前台应用包名、焦点输入框、可见文本列表、state_version（状态版本，内容/结构不变则复用同一版本，页面结构变化才递增；计数/时间/弹幕/按钮状态/长文案等动态文本已从指纹剔除，抖音等信息流页不会因内容轮播频繁过期）、state_hash（内容指纹）与动作白名单说明。规划 ActionPlan 前先调用它拿到真实状态，并把 state_version 原样填入计划的 based_on_state_version。可选参数：display 指定目标屏（virtual=虚拟屏：无控件树，前台包名取自 dumpsys，可见文本为截图 OCR，text_source=ocr）；主屏应用屏蔽无障碍时（如微信，控件树只有空节点）自动改用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y）、text_source=ocr、a11y_tree_empty=true 与 hint——这只是控件树不可读，不代表页面空白，可用 visible_items 坐标 tap 或 visible_text 条件继续规划；selector 返回匹配控件的详细信息（NEED_MORE_OBSERVATION 时用；虚拟屏不可用）；screenshot=true 附带截图（视觉兜底）；since_version 查询页面是否变化。\","
             + "  \"inputSchema\": {"
@@ -776,6 +853,18 @@ public final class McpCore {
                     content = toolAgentSkillCleanup(args);
                 } else if ("agent_skill_adopt".equals(name)) {
                     content = toolAgentSkillAdopt(args);
+                } else if ("agent_skill_package_validate".equals(name)) {
+                    content = toolAgentSkillPackageValidate(args);
+                } else if ("agent_skill_package_install".equals(name)) {
+                    content = toolAgentSkillPackageInstall(args);
+                } else if ("agent_skill_package_list".equals(name)) {
+                    content = toolAgentSkillPackageList(args);
+                } else if ("agent_skill_package_activate".equals(name)) {
+                    content = toolAgentSkillPackageActivate(args);
+                } else if ("agent_skill_package_export".equals(name)) {
+                    content = toolAgentSkillPackageExport(args);
+                } else if ("agent_skill_package_uninstall".equals(name)) {
+                    content = toolAgentSkillPackageUninstall(args);
                 } else {
                     throw new ToolFailure("未知工具：" + name);
                 }
@@ -1470,6 +1559,32 @@ public final class McpCore {
         JSONObject params = args.optJSONObject("params");
         int display = displayIdFromArgs(args);
 
+        // 0) 技能包（Skill 标准 v1）：带 input_schema 时按 Schema 校验参数并补默认值
+        //    （未知参数 / 缺必填 / 类型或范围不符 / 枚举外 一律拒绝，不进入执行路径）
+        JSONObject schemaJson = skill.optJSONObject("input_schema");
+        if (schemaJson != null && schemaJson.length() > 0) {
+            SkillInputSchema schema;
+            try {
+                schema = SkillInputSchema.parse(schemaJson);
+            } catch (SkillValidationException e) {
+                return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                        "技能 " + id + " 的 input_schema 不合法：" + e.getMessage(),
+                        new JSONObject().put("skill_id", id).put("schema_error", e.getMessage()), null);
+            }
+            SkillInputSchema.Result vr = schema.validate(params == null ? new JSONObject() : params);
+            if (!vr.ok()) {
+                return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                        "技能 " + id + " 参数校验失败：" + vr.errors
+                                + "（声明参数=" + schema.propertyNames()
+                                + "，必填=" + schema.requiredNames() + "）",
+                        new JSONObject().put("skill_id", id)
+                                .put("param_errors", new JSONArray(vr.errors))
+                                .put("declared_params", new JSONArray(schema.propertyNames()))
+                                .put("required_params", schema.requiredNames()), null);
+            }
+            params = vr.params;
+        }
+
         // 1) 参数完整性：技能声明的 params 必须齐全，缺参直接拒绝
         List<String> missing = TrajectoryStore.missingParams(skill, params);
         if (!missing.isEmpty()) {
@@ -1764,6 +1879,16 @@ public final class McpCore {
             if (s.optBoolean("redacted", false)) {
                 sb.append(" 已脱敏");
             }
+            if ("package".equals(s.optString("source", ""))) {
+                String pv = s.optString("package_version", "");
+                if (!pv.isEmpty()) {
+                    sb.append(" 技能包v").append(pv);
+                }
+                JSONArray perms = s.optJSONArray("permissions");
+                if (perms != null && perms.length() > 0) {
+                    sb.append(" 权限").append(perms);
+                }
+            }
             long exp = s.optLong("expires_ms", 0);
             if (exp > 0) {
                 sb.append(" 过期=").append(exp);
@@ -1782,6 +1907,7 @@ public final class McpCore {
         sb.append("agent_skill_cleanup 清理过期/超量的 recorded 轨迹。\n");
         sb.append("recorded 轨迹是技能草稿（review_state=draft，7 天后过期）：先向用户展示意图/步骤/参数并征得同意，");
         sb.append("再用 agent_skill_adopt(draft_id, action=accept) 收下转为长期 taught 技能（可带改写的 intent_desc/skill_id），或 action=discard 丢弃。");
+        sb.append("\nsource=package 为 Skill 标准 v1 技能包：用 agent_skill_package_list 查看/agent_skill_package_install 安装/agent_skill_package_uninstall 卸载，同样用 agent_skill_run 执行。");
         content.put(textObject(sb.toString()));
         return content;
     }
@@ -1792,8 +1918,12 @@ public final class McpCore {
             throw new IllegalArgumentException("缺少 skill 对象（{skill_id, steps, ...}）");
         }
         TrajectoryStore store = TrajectoryStore.get();
-        store.upsertSkill(skill);
         String sid = skill.optString("skill_id", "").trim();
+        if (isInstalledPackageSkill(sid)) {
+            throw new ToolFailure("skill_id「" + sid + "」已被已安装技能包占用（source=package，文件包为源）："
+                    + "请换一个 skill_id，或先用 agent_skill_package_uninstall 卸载该技能包");
+        }
+        store.upsertSkill(skill);
         JSONObject saved = store.getSkill(sid);
         int maxR = saved == null || saved.optInt("max_replays", 0) <= 0
                 ? TrajectoryStore.DEFAULT_MAX_REPLAYS : saved.optInt("max_replays", 0);
@@ -1822,10 +1952,306 @@ public final class McpCore {
         if (id.isEmpty()) {
             throw new IllegalArgumentException("缺少 skill_id");
         }
+        if (isInstalledPackageSkill(id)) {
+            throw new ToolFailure("「" + id + "」是已安装技能包（source=package，文件包为源），不能用 agent_skill_delete 删除；"
+                    + "请使用 agent_skill_package_uninstall（可只卸某个版本或整包）");
+        }
         boolean ok = TrajectoryStore.get().deleteSkill(id);
         JSONArray content = new JSONArray();
         content.put(textObject(ok ? "已删除技能：" + id : "技能不存在：" + id));
         return content;
+    }
+
+    // ------------------------------------------------------------ Skill 标准 v1 技能包（Skill Registry）
+
+    /** 该 skill_id 是否属于 SkillRegistry 已安装技能包（文件包为源，不能用 save/delete 直接改 SQLite 镜像） */
+    private static boolean isInstalledPackageSkill(String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        try {
+            return SkillRegistry.get().isInstalled(id);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static SkillRegistry skillRegistry() throws ToolFailure {
+        try {
+            return SkillRegistry.get();
+        } catch (Throwable t) {
+            throw new ToolFailure("技能仓库未初始化（SkillRegistry 不可用）");
+        }
+    }
+
+    private static JSONObject requirePackageArg(JSONObject args) {
+        JSONObject pkg = args == null ? null : args.optJSONObject("package");
+        if (pkg == null) {
+            throw new IllegalArgumentException("缺少 package 对象（标准技能包 {manifest, input_schema, workflow, verifier?, skill_md?}）");
+        }
+        return pkg;
+    }
+
+    /** 技能包 dry-run 校验：不落盘、不改索引，返回结构/权限/占位符/环境/升降级报告 */
+    private JSONArray toolAgentSkillPackageValidate(JSONObject args) throws Exception {
+        JSONObject bundle = requirePackageArg(args);
+        SkillRegistry reg = skillRegistry();
+        JSONObject report = reg.dryRun(bundle);
+        boolean valid = report.optBoolean("valid", false);
+        StringBuilder sb = new StringBuilder();
+        sb.append(valid ? "技能包校验通过（可用 agent_skill_package_install 安装）" : "技能包校验未通过");
+        JSONObject mf = report.optJSONObject("manifest");
+        if (mf != null) {
+            sb.append("\nid=").append(mf.optString("id"))
+                    .append("  version=").append(mf.optString("version"))
+                    .append("  name=").append(mf.optString("name"))
+                    .append("  risk=").append(mf.optString("risk"))
+                    .append("  steps=").append(mf.optInt("steps", 0));
+            String desc = mf.optString("description", "");
+            if (!desc.isEmpty()) {
+                sb.append("\n说明：").append(desc);
+            }
+            String author = mf.optString("author", "");
+            if (!author.isEmpty()) {
+                sb.append("\n作者：").append(author);
+            }
+            sb.append("\n声明权限：").append(mf.optJSONArray("permissions"))
+                    .append("\n工作流需要权限：").append(report.optJSONArray("required_permissions"))
+                    .append("\n参数（必填）：").append(mf.optJSONArray("required_params"))
+                    .append("  全部：").append(mf.optJSONArray("params"))
+                    .append("\n所属应用：").append(mf.optString("app_package", ""))
+                    .append("\n已安装该版本=").append(mf.optBoolean("already_installed", false))
+                    .append("  会降级=").append(mf.optBoolean("would_downgrade", false))
+                    .append("  已装版本=").append(mf.optJSONArray("installed_versions"));
+        }
+        JSONArray errs = report.optJSONArray("errors");
+        if (errs != null && errs.length() > 0) {
+            sb.append("\n错误：\n").append(errs.toString(2));
+        }
+        JSONArray warns = report.optJSONArray("warnings");
+        if (warns != null && warns.length() > 0) {
+            sb.append("\n提示：\n").append(warns.toString(2));
+        }
+        if (valid && mf != null) {
+            sb.append("\n提醒：安装前请把权限/风险等级/步骤数展示给用户并征得同意；manifest.permissions 只是能力声明，执行时仍由设备端 RiskPolicy 逐动作判定与确认。");
+        }
+        sb.append("\n完整结果 JSON：\n").append(report.toString(2));
+        return textContent(sb.toString());
+    }
+
+    /** 安装技能包：完整校验 → 原子写入版本目录 → 更新索引 → 同步轨迹库镜像（当前生效版本时） */
+    private JSONArray toolAgentSkillPackageInstall(JSONObject args) throws Exception {
+        JSONObject bundle = requirePackageArg(args);
+        boolean activate = args == null || args.optBoolean("activate", true);
+        boolean allowDowngrade = args != null && args.optBoolean("allow_downgrade", false);
+        SkillRegistry reg = skillRegistry();
+        SkillPackage pkg;
+        try {
+            pkg = reg.install(bundle, activate, allowDowngrade);
+        } catch (SkillValidationException e) {
+            throw new ToolFailure("技能包安装失败（" + e.code + "）：" + e.getMessage());
+        }
+        SkillManifest m = pkg.manifest();
+        String id = m.id;
+        String ver = m.version;
+        String current = reg.currentVersion(id);
+        JSONArray versions = reg.versions(id);
+        boolean isCurrent = ver.equals(current);
+        boolean synced = false;
+        if (isCurrent) {
+            try {
+                TrajectoryStore.get().upsertPackageSkill(pkg.toSkillRecord());
+                synced = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "skill package store sync failed", t);
+            }
+        }
+        try {
+            AuditLog.write("skill_package_install", new JSONObject()
+                    .put("skill_id", id).put("version", ver).put("current", current)
+                    .put("activate", activate).put("allow_downgrade", allowDowngrade)
+                    .put("risk", m.risk).put("permissions", new JSONArray(m.permissions)));
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("技能包已安装：").append(id).append('@').append(ver)
+                .append("（name=").append(m.name)
+                .append("，risk=").append(m.risk)
+                .append("，权限=").append(m.permissions)
+                .append("，步骤=").append(pkg.workflow().steps.length())
+                .append("，参数=").append(pkg.schema().propertyNames())
+                .append("，当前生效版本=").append(current)
+                .append("，已装版本=").append(versions).append("）。");
+        if (!isCurrent) {
+            sb.append("\n注意：activate=false，本次安装的 ").append(ver)
+                    .append(" 未生效（当前仍为 ").append(current)
+                    .append("）；需要时可 agent_skill_package_activate(skill_id=").append(id)
+                    .append(", version=").append(ver).append(") 切换。");
+        }
+        if (!pkg.warnings().isEmpty()) {
+            sb.append("\n提示：").append(pkg.warnings());
+        }
+        sb.append("\n执行：agent_skill_run(skill_id=\"").append(id)
+                .append("\", params={...}, based_on_state_version=...)（不传版本时使用当前生效版本）。");
+        sb.append("\n说明：manifest.permissions 仅为该包所需能力声明，不构成动作授权；执行仍走公共计划路径，"
+                + "逐动作 RiskPolicy、设备端确认、AppGuard、状态版本校验与副作用保护全部保留，技能包不具备 Shell/文件权限。");
+        if (isCurrent && !synced) {
+            sb.append("\n注意：轨迹库镜像同步失败，执行前请重启 App 以完成同步（否则 agent_skill_run 可能暂不可用）。");
+        }
+        return textContent(sb.toString());
+    }
+
+    /** 列出已安装技能包（含版本并存情况、权限、参数与执行统计） */
+    private JSONArray toolAgentSkillPackageList(JSONObject args) throws Exception {
+        SkillRegistry reg = skillRegistry();
+        JSONArray list = reg.list();
+        if (list.length() == 0) {
+            return textContent("技能仓库为空（filesDir/skills）。标准技能包 = manifest.json + input.schema.json + workflow.json "
+                    + "+ verifier.json + skill.md；先用 agent_skill_package_validate 校验，再 agent_skill_package_install 安装。");
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("技能仓库已安装 ").append(list.length()).append(" 个标准技能包（Skill 标准 v1）：\n");
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject it = list.optJSONObject(i);
+            if (it == null) {
+                continue;
+            }
+            sb.append(i + 1).append(". ").append(it.optString("skill_id"))
+                    .append(" current=").append(it.optString("current"))
+                    .append(" versions=").append(it.optJSONArray("versions"))
+                    .append("  ").append(it.optString("name"))
+                    .append(" risk=").append(it.optString("risk"))
+                    .append(" steps=").append(it.optInt("steps", 0))
+                    .append(" 权限=").append(it.optJSONArray("permissions"))
+                    .append(" 参数=").append(it.optJSONArray("params"));
+            if (it.has("error")) {
+                sb.append(" 错误=").append(it.optString("error"));
+            }
+            JSONObject st = null;
+            try {
+                st = TrajectoryStore.get().getSkill(it.optString("skill_id"));
+            } catch (Throwable ignored) {
+            }
+            if (st != null) {
+                sb.append(" 成功").append(st.optInt("success_count", 0))
+                        .append("/失败").append(st.optInt("fail_count", 0))
+                        .append(" 重放").append(st.optInt("replay_count", 0));
+            }
+            String desc = it.optString("description", "");
+            if (!desc.isEmpty()) {
+                sb.append("  ").append(desc.length() > 40 ? desc.substring(0, 40) + "…" : desc);
+            }
+            sb.append('\n');
+        }
+        sb.append("执行用 agent_skill_run（不传版本 = current）；版本切换 agent_skill_package_activate；"
+                + "导出 agent_skill_package_export；卸载 agent_skill_package_uninstall。\n");
+        sb.append("完整结果 JSON：\n").append(list.toString(2));
+        return textContent(sb.toString());
+    }
+
+    /** 切换当前生效版本（回退/灰度并存），并把该版本同步进轨迹库（重置重放计数与熔断） */
+    private JSONArray toolAgentSkillPackageActivate(JSONObject args) throws Exception {
+        String id = args == null ? "" : args.optString("skill_id", "").trim();
+        String ver = args == null ? "" : args.optString("version", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        if (ver.isEmpty()) {
+            throw new IllegalArgumentException("缺少 version（已安装的 semver 版本号，如 1.0.0）");
+        }
+        SkillRegistry reg = skillRegistry();
+        SkillPackage pkg;
+        try {
+            pkg = reg.activate(id, ver);
+        } catch (SkillValidationException e) {
+            throw new ToolFailure("切换版本失败（" + e.code + "）：" + e.getMessage());
+        }
+        boolean synced = false;
+        try {
+            TrajectoryStore.get().upsertPackageSkill(pkg.toSkillRecord());
+            synced = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "skill package store sync failed", t);
+        }
+        try {
+            AuditLog.write("skill_package_activate", new JSONObject()
+                    .put("skill_id", id).put("version", ver));
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("已切换当前生效版本：").append(id).append(" → ").append(ver)
+                .append("（已装版本=").append(reg.versions(id)).append("）。");
+        if (!synced) {
+            sb.append("\n注意：轨迹库镜像同步失败，请重启 App 完成同步。");
+        }
+        sb.append("\n用 agent_skill_run(skill_id=\"").append(id)
+                .append("\", params={...}, based_on_state_version=...) 执行。");
+        return textContent(sb.toString());
+    }
+
+    /** 导出技能包标准 JSON（可再分发/归档/作为 install 入参） */
+    private JSONArray toolAgentSkillPackageExport(JSONObject args) throws Exception {
+        String id = args == null ? "" : args.optString("skill_id", "").trim();
+        String ver = args == null ? "" : args.optString("version", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        SkillRegistry reg = skillRegistry();
+        JSONObject bundle;
+        try {
+            bundle = reg.exportBundle(id, ver.isEmpty() ? null : ver);
+        } catch (SkillValidationException e) {
+            throw new ToolFailure("导出失败（" + e.code + "）：" + e.getMessage());
+        }
+        String used = ver.isEmpty() ? reg.currentVersion(id) : ver;
+        return textContent("技能包 " + id + "@" + used + " 导出 JSON（{manifest, input_schema, workflow, verifier, skill_md}，"
+                + "可直接作为 agent_skill_package_install 的 package 入参）：\n" + bundle.toString(2));
+    }
+
+    /** 卸载技能包（按版本或整包），并同步轨迹库镜像 */
+    private JSONArray toolAgentSkillPackageUninstall(JSONObject args) throws Exception {
+        String id = args == null ? "" : args.optString("skill_id", "").trim();
+        String ver = args == null ? "" : args.optString("version", "").trim();
+        if (id.isEmpty()) {
+            throw new IllegalArgumentException("缺少 skill_id");
+        }
+        SkillRegistry reg = skillRegistry();
+        JSONObject res;
+        try {
+            res = reg.uninstall(id, ver.isEmpty() ? null : ver);
+        } catch (SkillValidationException e) {
+            throw new ToolFailure("卸载失败（" + e.code + "）：" + e.getMessage());
+        }
+        try {
+            TrajectoryStore store = TrajectoryStore.get();
+            String cur = res.optString("current", "");
+            if (cur.isEmpty()) {
+                JSONObject existing = store.getSkill(id);
+                if (existing != null && "package".equals(existing.optString("source", ""))) {
+                    store.deleteSkill(id);
+                }
+            } else {
+                try {
+                    store.upsertPackageSkill(reg.get(id, cur).toSkillRecord());
+                } catch (SkillValidationException ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "skill package store sync failed", t);
+        }
+        try {
+            AuditLog.write("skill_package_uninstall", new JSONObject()
+                    .put("skill_id", id).put("version", ver).put("removed_all", res.optBoolean("removed_all", false)));
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("技能包已卸载：").append(id)
+                .append("（移除版本=").append(res.optJSONArray("removed_versions"))
+                .append("，剩余版本=").append(res.optJSONArray("remaining_versions"))
+                .append("，当前生效版本=").append(res.optString("current", ""))
+                .append("，整包移除=").append(res.optBoolean("removed_all", false)).append("）。");
+        sb.append("\n完整结果 JSON：\n").append(res.toString(2));
+        return textContent(sb.toString());
     }
 
     /** 结果格式化：截图 / 错误 / 待确认 / 重规划提示 → content。executePlanJson 之后调用 */

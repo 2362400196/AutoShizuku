@@ -9,6 +9,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **信任分级 L0/L1/L2**：L1 应用白名单（按「包名 + 应用签名」绑定，重装/换签自动失效）、L2 受信任调用方令牌，都**只能豁免中低风险**的逐动作确认；发送/删除/支付/发布/授权/敏感输入/回车提交等不可逆高风险动作永不豁免（`matched_rule=high_risk_never_exempt`，`exempted=false`）。
 > - **隐私统一**：审计 / 轨迹 / Trace / 目标摘要统一经 `PrivacySanitizer` 字段白名单 + 不可逆摘要，短文本（如「明天见」）也不留原文；轨迹保存输入原文必须由设备端用户在设置页授权（最长 24 小时），`save_input_text=true` 只是请求。审计保留 14 天、总量上限 8MB。
 > - **设备端新入口**（App「设置」页）：允许旧协议计划（仅低风险）、允许轨迹保存输入原文（最长 24h）、一键撤销（会话信任/动作授权/待确认/应用白名单）。
+>
+> **v1.29 Skill 标准 v1 · 技能包与技能仓库（Skill Registry）**
+> - **标准技能包**：`manifest.json`（id / semver / risk / permissions / min_runtime_version）+ `input.schema.json`（参数 Schema）+ `workflow.json`（动作模板 + precondition + fallback）+ `verifier.json`（终态校验）+ `skill.md`（说明），目录示例 `filesDir/skills/<id>/<version>/`；同 id 多版本并存，`current` 为当前生效版本。
+> - **最小权限声明**：权限词表仅 `ui.launch` / `ui.automation` / `ui.gesture` / `ui.input` / `ui.navigation` / `ui.capture`（**无 Shell / 文件 / 网络权限**）；工作流中每个动作映射最小权限，用到的权限必须在 `manifest.permissions` 显式声明，否则安装被拒（`SKILL_PERMISSION_OR_PARAM_UNDECLARED`）。
+> - **执行边界不变**：技能包只是计划模板 + 参数约束 + 权限声明；`agent_skill_run` 执行时仍走公共计划路径，逐动作 RiskPolicy、设备端确认卡片、AppGuard、状态版本校验、副作用保护与防重放全部保留。
+> - 新增工具：`agent_skill_package_validate` / `_install` / `_list` / `_activate` / `_export` / `_uninstall`；`agent_skill_run` 对带 `input_schema` 的技能包先校验参数并补默认值，未知参数/缺参/类型范围不符返回 `SKILL_PRECONDITION_FAILED`。
 
 ## 1. 快速开始
 
@@ -80,6 +86,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `agent_skill_delete` | `skill_id` | 删除一条技能。 |
 | `agent_skill_cleanup` | `keep_days`（可选，只保留最近 N 天的 recorded 轨迹；默认按 7 天过期清理） | 清理过期或超过 40 条的 recorded 自动录制轨迹；taught 技能不受影响。 |
 | `agent_skill_adopt` | `draft_id`，`action`（`accept` / `discard`），`skill_id`（可选，accept 时改名），`intent_desc`（可选，accept 时改写意图），`auto_reset_retry`（可选） | **【技能草稿审阅】（v1.24）** 自动录制的 recorded 轨迹是技能草稿（`review_state=draft`，7 天保留）：`accept` 收下并转为长期 `taught` 技能（去保留期、版本 +1、重置重放计数/熔断），`discard` 丢弃删除。请先把草稿的意图/步骤/参数展示给用户并征得同意再调用；改动写审计 `skill_draft_review`。 |
+| `agent_skill_package_validate` | `package`（对象：`{manifest, input_schema, workflow, verifier?, skill_md?}`） | **【Skill 标准 v1 · dry-run】（v1.29）** 只校验不落盘：结构、占位符与 input_schema 交叉引用、工作流权限是否被 manifest 声明、运行环境兼容性、是否已装/是否降级；返回 `valid`/`errors[]`/`warnings[]`、`manifest{id,name,version,risk,permissions,declared_required_permissions,steps,app_package,params,required_params,already_installed,would_downgrade,installed_versions}` 与 `required_permissions[]`。安装第三方包前先调用并展示权限/风险/步骤给用户确认。错误码：`SKILL_PACKAGE_INVALID` / `SKILL_MANIFEST_INVALID` / `SKILL_SCHEMA_INVALID` / `SKILL_WORKFLOW_INVALID` / `SKILL_PERMISSION_OR_PARAM_UNDECLARED` / `SKILL_RUNTIME_INCOMPATIBLE`。 |
+| `agent_skill_package_install` | `package`（同上），`activate`（默认 true），`allow_downgrade`（默认 false） | **【Skill 包安装】** 完整校验（含 `min_runtime_version` / `compatibility.min_android_sdk`）→ 原子写入 `filesDir/skills/<id>/<version>/` 与 `registry.json` → 同步轨迹库镜像（`source=package`）。同 id 多版本并存；默认拒绝降级（`SKILL_VERSION_DOWNGRADE`），仅用户明确要求回退时传 `allow_downgrade=true`（更推荐 `activate` 已装旧版本）。`activate=false` 仅并存不切换。权限只是能力声明，不构成授权。 |
+| `agent_skill_package_list` | 无 | **【Skill 包列表】** 按 skill_id 排序列出已安装技能包：`current`、`versions`、name/author/description/risk/permissions/tags、`app_package`、`steps`、`params`，并附执行统计（成功/失败/重放）。 |
+| `agent_skill_package_activate` | `skill_id`，`version` | **【版本切换】** 切换当前生效版本（回退/灰度并存），并把该版本同步进轨迹库（重置重放计数与熔断）。 |
+| `agent_skill_package_export` | `skill_id`，`version`（可选，省略=当前生效版本） | **【导出】** 输出标准包 JSON（`{manifest, input_schema, workflow, verifier, skill_md}`），可直接再分发给他人用 `agent_skill_package_install` 安装。 |
+| `agent_skill_package_uninstall` | `skill_id`，`version`（可选，省略=整包卸载） | **【卸载】** 指定版本仅删该版本；删的是当前版本则自动切到剩余最高版本，无剩余则整包移除；同步清理/更新轨迹库镜像。 |
 | `agent_get_state` | `display`（可选）、`selector`、`screenshot`、`since_version` | 获取结构化状态快照：前台应用包名、焦点输入框、可见文本列表、`state_version`（内容不变复用、变化才递增）与动作白名单说明。规划前先调用，并用返回的 `state_version` 作为计划的 `based_on_state_version`。`display="virtual"` 时返回虚拟屏前台包名与 OCR 可见文本（`text_source=ocr`，无焦点控件/控件树）。 |
 | `agent_verify_condition` | `condition`（JSON 条件）、`display`（可选） | 本地验证一个状态条件是否成立（不操作设备），用于确认上一步是否真的生效。`display="virtual"` 时按虚拟屏 OCR 文本与前台包名求值（`resource_id`/`focused_edit` 不可用）。 |
 | `agent_confirm_action` | `task_id`，`action_id`（`ttl_ms`/`remember` 等参数仅兼容保留，均已失效） | **【已废弃·仅兼容】（v1.28）** 远程工具不能再签发动作授权：调用一律返回「已废弃且不会生效」并审计 `agent_confirm_action_rejected`。需要确认的动作在 `NEED_CONFIRMATION` 时已由设备端弹出手机确认卡片/通知：请让用户在手机上点『允许一次』（设备端本地绑定 task_id + plan_id + action_id + 动作摘要签发一次性授权，默认 120 秒有效、单次消费），随后原样重发同一计划即可执行该动作。 |
@@ -438,6 +450,66 @@ curl -s "$URL" \
 **重放安全校验（v1.20，`agent_skill_run`）**：按顺序校验参数完整性 → 过期 → 重放上限（`replay_count >= max_replays` → `SKILL_REPLAY_LIMIT`）→ 连续失败熔断（`fail_streak >= max_fail_streak` → `SKILL_CIRCUIT_OPEN`）→ 技能 `precondition` 页面条件与前台包名 → 展开步骤走计划执行公共路径。含副作用的动作在重放时**重走设备端 RiskPolicy 与动作级确认**（`auto_reset_retry` 对副作用技能自动禁用并提示）；计划级拒绝（`STALE_PLAN`/`DEVICE_BUSY` 等）不计入技能失败统计。返回首行摘要包含 `replay_count`/`fail_streak`。
 
 **端到端指标（`agent_metrics`）**：`snapshot` 返回 `mcp_roundtrips`、`screenshot_count`、`action_count`、`wait_count`、`action_avg_ms`、`verify_avg_ms`、`wait_avg_ms`、`tasks_total/success/failed/cancelled`、`success_rate`、`task_p50_ms`/`task_p95_ms`、`device_busy`、`stale_plans`、`need_confirmation`、`confirm_granted`/`confirm_denied`、`replan_events`、`skill_replays`；`reset` 清零，用于改造前后对比与回归基线。
+
+### 8.8 Skill 标准 v1：技能包（manifest / input.schema / workflow / verifier）与 Skill Registry
+
+v1.29 起，设备端提供标准化的技能包格式与本地技能仓库（`SkillRegistry`，落盘 `filesDir/skills/`），用于承载「模型无关、接口标准、最小权限、本地执行」的扩展能力。技能包优点：**结构化校验、版本化、可分发、声明式权限、参数 Schema 校验**，且执行仍走公共计划路径（不绕过任何设备端安全边界）。
+
+**标准包结构**（`agent_skill_package_install` 的 `package` 入参；目录布局同 `filesDir/skills/<id>/<version>/`）：
+
+| 文件 | 说明 |
+|---|---|
+| `manifest.json` | 必填：`schema_version`=`"1.0"`、`id`（2~64，小写字母/数字与 `. _ -`）、`name`、`version`（semver，可 `-beta.1`/`+build`）、`runtime`=`"workflow"`、`permissions`（字符串数组，无权限写 `[]`）。可选：`author`、`description`（≤500）、`risk`（`low`/`medium`/`high`，默认 `medium`）、`tags`（≤10）、`min_runtime_version`（semver，低于当前 App 版本拒绝安装）、`compatibility{min_android_sdk, packages[]}`、`entry`（仅 `workflow.json`）。**未知字段直接拒绝**。 |
+| `input.schema.json` | 严格 JSON Schema 子集：顶层 `type=object`，支持 `properties`/`required`/`additionalProperties`（默认 `false`，未知参数拒绝）、`type`（string/integer/number/boolean/array/object）、`enum`/`default`/`minLength`/`maxLength`/`pattern`/`minimum`/`maximum`/`minItems`/`maxItems`/`items`；未知关键字直接报错。 |
+| `workflow.json` | `app_package`（可选）、`precondition`（可选，结构同 ActionPlan 条件）、`steps`（1~20 步，结构与 `agent_execute_plan.actions` 相同，可含 `{param}`）、`timeout_ms`（1000~180000）、`max_replays`（1~1000）、`max_fail_streak`（1~100）、`fallback{on_failure: replan|abort, auto_reset_retry}`（`abort` 与 `auto_reset_retry=true` 互斥）。 |
+| `verifier.json` | 可选，终态校验条件（结构同 ActionPlan 条件；空对象表示不额外校验）。 |
+| `skill.md` | 可选，Markdown 说明；缺省时按 manifest/workflow 自动生成占位说明（导出时带上）。 |
+
+```json
+{
+  "manifest": {
+    "schema_version": "1.0", "id": "demo.send_text", "name": "发送文本消息",
+    "version": "1.0.0", "author": "example", "runtime": "workflow",
+    "risk": "medium", "permissions": ["ui.launch", "ui.automation", "ui.input"],
+    "min_runtime_version": "1.29.0", "description": "在指定应用找到输入框并输入文本"
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "text": {"type": "string", "minLength": 1, "maxLength": 200},
+      "app": {"type": "string", "default": "com.tencent.mm"}
+    },
+    "required": ["text"]
+  },
+  "workflow": {
+    "app_package": "com.tencent.mm",
+    "steps": [
+      {"id": "s1", "type": "launch_app", "args": {"package": "{app}"}},
+      {"id": "s2", "type": "click_node", "selector": {"text": "输入框", "editable": true}, "timeout_ms": 5000},
+      {"id": "s3", "type": "input_text", "args": {"text": "{text}"}, "postcondition": {"text_equals": "{text}"}}
+    ],
+    "max_replays": 20, "max_fail_streak": 2, "fallback": {"on_failure": "replan"}
+  },
+  "verifier": {"foreground_package": "{app}"}
+}
+```
+
+**权限词表与推导**（声明式最小权限，不提供 Shell / 文件 / 网络权限）：
+
+| 权限 | 覆盖动作 |
+|---|---|
+| `ui.launch` | `launch_app` |
+| `ui.automation` | `click_node` / `long_click_node` / `find_node` |
+| `ui.gesture` | `scroll` / `tap` / `swipe` |
+| `ui.input` | `input_text` |
+| `ui.navigation` | `press_back` |
+| `ui.capture` | `capture_screen` |
+
+`wait_until`、`request_confirmation` 不需要权限。**校验规则**：① workflow（含 precondition）与 verifier 中出现的 `{param}` 必须在 `input_schema.properties` 声明；② 工作流用到的权限必须被 `manifest.permissions` 完整包含；违者安装被拒，返回 `SKILL_PERMISSION_OR_PARAM_UNDECLARED`（明细到字段）。
+
+**Registry 生命周期**：`dryRun`（不落盘）→ `install`（写版本目录 → 原子替换 → 更新 `registry.json`；默认拒绝降级 `SKILL_VERSION_DOWNGRADE`）→ `activate`（在已装版本间切换 `current`）→ `uninstall`（按版本或整包；删当前版本自动切到剩余最高版本）→ `export`（标准包 JSON）。版本目录互不覆盖；路径片段经正则 + `getCanonicalFile` 校验，拒绝 `..` / 路径分隔符；`registry.json` 损坏时回退为空索引（可重新安装重建）。
+
+**与轨迹库的关系**：技能包安装/激活后同步为 `source=package` 的技能记录（SQLite 镜像 + 执行统计），`agent_skill_run` 以当前生效版本执行：带 `input_schema` 时先校验参数并补默认值（错误明细 `param_errors`/`declared_params`/`required_params`，返回 `SKILL_PRECONDITION_FAILED`，不执行任何动作）。`agent_skill_save` / `agent_skill_delete` 不允许改写已安装技能包（文件包为源）。技能包同样受 `max_replays`、`max_fail_streak`、`precondition`、前台包名校验、副作用动作保护约束。
 
 ### 视觉定位（无控件树应用）
 
