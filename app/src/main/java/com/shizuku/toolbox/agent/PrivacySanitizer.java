@@ -39,6 +39,9 @@ public final class PrivacySanitizer {
             "effect_status", "verified", "saved", "redacted", "review_state", "source",
             "outcome", "action_dispatched", "dispatch_threw",
             "raw_text_authorized", "save_input_text", "keep_raw_input_text",
+            // 隐私授权范围/用途（固定枚举常量，供审计定位范围；不含原文）
+            "raw_input_allowed", "raw_input_scope", "raw_input_purpose", "raw_input_expires_at",
+            "requested_scope", "requested_scope_allowed",
             // 状态版本绑定
             "based_on_state_version", "based_on_state_hash", "state_version", "state_hash",
             "expected_state_version", "actual_state_version", "replan_required",

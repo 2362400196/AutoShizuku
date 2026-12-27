@@ -149,4 +149,25 @@ public class PrivacySanitizerTest {
         assertFalse(PrivacySanitizer.isSafeKey("title"));
         assertFalse(PrivacySanitizer.isSafeKey(null));
     }
+
+    @Test
+    public void p1_consentAuditKeepsScopeEnumButStillRedactsFreeText() throws Exception {
+        // P1 raw_text_save_denied 审计：固定 scope/purpose 枚举需原样保留，方便定位范围
+        JSONObject src = new JSONObject();
+        src.put("raw_input_allowed", true);
+        src.put("raw_input_scope", PrivacyConsent.SCOPE_DEBUG_SCREENSHOT_RAW);
+        src.put("raw_input_purpose", PrivacyConsent.PURPOSE_DEBUG_SCREENSHOT);
+        src.put("raw_input_expires_at", 123456789L);
+        src.put("requested_scope", PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW);
+        src.put("requested_scope_allowed", false);
+        src.put("note", "用户自由文本不得保留");
+
+        JSONObject out = PrivacySanitizer.sanitize(src);
+        assertEquals(PrivacyConsent.SCOPE_DEBUG_SCREENSHOT_RAW, out.optString("raw_input_scope"));
+        assertEquals(PrivacyConsent.PURPOSE_DEBUG_SCREENSHOT, out.optString("raw_input_purpose"));
+        assertEquals(PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW, out.optString("requested_scope"));
+        assertFalse(out.optBoolean("requested_scope_allowed", true));
+        assertEquals(123456789L, out.optLong("raw_input_expires_at"));
+        assertTrue("其它自由文本仍须脱敏", out.optString("note").startsWith("<redacted"));
+    }
 }

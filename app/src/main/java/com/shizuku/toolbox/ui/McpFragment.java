@@ -216,12 +216,19 @@ public class McpFragment extends Fragment {
         });
 
         switchRawInputConsent.setChecked(
-                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(requireContext()));
+                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(requireContext(),
+                        com.shizuku.toolbox.agent.PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW));
         switchRawInputConsent.setOnCheckedChangeListener((buttonView, checked) -> {
-            com.shizuku.toolbox.agent.PrivacyConsent.setRawInputConsent(requireContext(), checked,
-                    "trajectory_input_text", 24L * 3600 * 1000);
+            boolean written = com.shizuku.toolbox.agent.PrivacyConsent.setRawInputConsent(
+                    requireContext(), checked,
+                    com.shizuku.toolbox.agent.PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW,
+                    24L * 3600 * 1000);
+            if (checked && !written) {
+                toast("授权范围无效，已拒绝（未写入任何授权）");
+                return;
+            }
             toast(checked
-                    ? "已授权 24 小时内轨迹可保存输入原文（到期自动恢复脱敏）"
+                    ? "已授权 24 小时内轨迹可保存输入原文（仅 trajectory.input_text.raw 范围，到期自动恢复脱敏）"
                     : "已关闭：轨迹/审计/Trace 一律脱敏");
         });
 
@@ -274,7 +281,8 @@ public class McpFragment extends Fragment {
         switchTaskIsland.setChecked(McpConfig.isTaskIslandEnabled(ctx));
         switchLegacyPlans.setChecked(McpConfig.isLegacyPlanAllowed(ctx));
         switchRawInputConsent.setChecked(
-                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(ctx));
+                com.shizuku.toolbox.agent.PrivacyConsent.isRawInputAllowed(ctx,
+                        com.shizuku.toolbox.agent.PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW));
         refreshWhitelist();
         refreshCallerTokens();
         updateUi();

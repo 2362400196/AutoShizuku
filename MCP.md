@@ -27,6 +27,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **未派发即退出释放**：`DEVICE_BUSY`、风险/前置校验失败、未派发即取消/超时/异常等确定无副作用退出时 `releaseIfOwned` 释放占位，允许原样重提（不再被误判 `DUPLICATE_PLAN`）；`finally` 不再无条件释放。
 > - **已派发不释放**：首次动作派发前 `markDispatched`（占位过期/被其他实例占据时拒绝派发并返回 `DUPLICATE_PLAN`，`plan_claim_lost` 审计）；已派发后的失败/取消/超时保留 `DISPATCHED`；派发调用抛异常或动作效果 `uncertain` 标 `UNCERTAIN`；全部成功且无不确定效果标 `COMPLETED`。重放同一指纹一律 `DUPLICATE_PLAN`（直到 TTL 过期）。
 > - 任务结束写审计 `replay_finalize`（`outcome`：`released`/`completed`/`uncertain_dispatch_exception`/`uncertain_success`/`uncertain_failed`/`kept_dispatched`/`release_failed`）。
+>
+> **v1.32 隐私授权范围校验（下一轮改进方案 P1）**
+> - 设备端轨迹保存输入原文的授权从「布尔开关」升级为四要素校验：**用户明确开启 + 未过期 + scope 完全匹配 + 用途一致**（fail-closed）；scope 由代码固定常量定义（`trajectory.input_text.raw` / `trajectory.ocr_text.raw` / `debug.screenshot.raw`），模型与 MCP 参数不能指定，`save_input_text=true` 仍只是请求。
+> - **一个 scope 的授权不能放行另一个范围**：例如仅授权 `debug.screenshot.raw` 时请求 `trajectory.input_text.raw` 仍被拒绝；未知/空 scope、授权记录缺失或损坏、已过期、开关关闭一律拒绝；过期授权自动清理并恢复脱敏。
+> - **旧记录兼容**：仅旧别名 `trajectory_input_text` 原地迁移为 `trajectory.input_text.raw`（用途 `trajectory_replay`），绝不迁移或放行其他范围。
+> - 拒绝保存时写审计 `raw_text_save_denied`，带 `requested_scope` / `requested_scope_allowed` / 当前 `raw_input_scope` / `raw_input_purpose`（固定枚举元数据，不含原文）；新增 9 个 `PrivacyConsentTest` 单测覆盖范围匹配、跨范围拒绝、缺失/损坏记录、过期边界、关闭即拒、未知 scope、用途不符与旧别名迁移。
 
 ## 1. 快速开始
 

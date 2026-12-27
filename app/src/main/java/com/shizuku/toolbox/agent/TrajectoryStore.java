@@ -590,10 +590,12 @@ public final class TrajectoryStore {
             }
             // 模型参数 save_input_text=true 不构成授权（第三轮改造 Stage 2）：
             // 只有设备端显式授权（PrivacyConsent，带范围/用途/期限）时才允许保存输入原文，否则一律脱敏。
-            boolean deviceConsent = PrivacyConsent.isRawInputAllowed(appContext);
+            boolean deviceConsent = PrivacyConsent.isRawInputAllowed(appContext,
+                    PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW);
             boolean rawAllowed = saveInputText && deviceConsent;
             if (saveInputText && !deviceConsent) {
-                AuditLog.write("raw_text_save_denied", PrivacyConsent.describe(appContext));
+                AuditLog.write("raw_text_save_denied", PrivacyConsent.describe(appContext,
+                        PrivacyConsent.SCOPE_TRAJECTORY_INPUT_RAW));
             }
             String skillId = "recorded/" + planId;
             JSONArray params = new JSONArray();

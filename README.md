@@ -35,6 +35,11 @@
   - **未派发任何动作即退出可安全释放**：`DEVICE_BUSY`、预检失败、未派发即取消/超时/异常 → `releaseIfOwned` 原子 compare-and-remove，释放后允许原样重提（不再误报 `DUPLICATE_PLAN`）
   - **已派发动作绝不释放**：首次动作派发前先 `markDispatched`（失败则拒绝派发，防占位过期/被抢占后继续执行）；已派发后的失败/取消/超时保留 `DISPATCHED`；派发抛异常或动作效果未核实标 `UNCERTAIN`；全部成功且无不确定效果标 `COMPLETED` 并保留记录阻止重放
   - **竞态安全**：TTL 过期与并发 `claim` / `mark*` / `releaseIfOwned` 无竞态（同一 key 原子 compute）；`finally` 不再无条件释放；写审计 `replay_finalize`（`outcome`=`released`/`completed`/`uncertain_*`/`kept_dispatched`/`release_failed`）；新增 6 个 JVM 单元测试（非 owner/已派发不可释放、状态迁移仅 owner、`UNCERTAIN` 粘滞、过期不可迁移、release 与 markDispatched 互斥、过期并发 claim 竞态）
+- **隐私授权范围校验（v1.32，下一轮改进方案 P1）**：`PrivacyConsent` 从「单一开关」升级为「开关 + 固定范围（scope）+ 用途（purpose）+ 期限」四要素校验，所有原始数据访问必须显式传入 scope：
+  - **固定 scope 常量**：`trajectory.input_text.raw`（轨迹保存 input_text 原文）/ `trajectory.ocr_text.raw` / `debug.screenshot.raw`，由代码定义，模型与远程参数不能指定；`isRawInputAllowed(context, requestedScope)` 对 null/空/未知 scope 直接拒绝（`setRawInputConsent` 对未知 scope 拒绝写入）
+  - **fail-closed 规则**：用户明确开启、未过期（过期即清理陈旧授权并恢复脱敏）、scope 完全匹配（一个 scope 不能放行另一个）、用途与 scope 固定用途一致；记录缺失/损坏/缺 purpose/缺 expires_at 一律拒绝
+  - **旧记录迁移**：仅旧别名 `trajectory_input_text`（v1.30 及之前）原地迁移为 `trajectory.input_text.raw`（用途 `trajectory_replay`），绝不映射或放行其他范围
+  - **调用方全部显式传 scope**：`TrajectoryStore.recordRun`、设置页开关/状态回显；拒绝保存时写审计 `raw_text_save_denied`（含 `requested_scope`、`requested_scope_allowed`、`raw_input_scope`/`raw_input_purpose`/`raw_input_expires_at` 固定枚举元数据，不含原文）；新增 10 个 JVM 单元测试（`PrivacyConsentTest` 9 例 + 审计白名单 1 例）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -137,7 +142,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例，共 129 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例，共 139 例）
 ./gradlew :app:testDebugUnitTest
 ```
 
