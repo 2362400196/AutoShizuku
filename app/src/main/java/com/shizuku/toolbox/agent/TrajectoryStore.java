@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 import android.util.Log;
 
 import com.shizuku.toolbox.agent.skill.SkillPackage;
+import com.shizuku.toolbox.agent.skill.SkillParams;
 import com.shizuku.toolbox.agent.skill.SkillRegistry;
 
 import org.json.JSONArray;
@@ -39,7 +40,7 @@ public final class TrajectoryStore {
     private static final String TAG = "TrajectoryStore";
     private static final String DB_NAME = "agent_trajectories.db";
     private static final String TABLE = "skills";
-    private static final int DB_VERSION = 4;
+    private static final int DB_VERSION = 5;
 
     /** recorded 技能默认保留期：7 天 */
     public static final long RECORDED_TTL_MS = 7L * 24L * 3600L * 1000L;
@@ -167,7 +168,9 @@ public final class TrajectoryStore {
                         // ---- v4（Skill 标准 v1 技能包镜像）
                         + "input_schema TEXT NOT NULL DEFAULT '',"   // input.schema.json（空=无 schema）
                         + "package_version TEXT NOT NULL DEFAULT ''," // 技能包 semver（source=package）
-                        + "permissions TEXT NOT NULL DEFAULT '[]')"); // manifest.permissions（声明式最小权限）
+                        + "permissions TEXT NOT NULL DEFAULT '[]'," // manifest.permissions（声明式最小权限）
+                        // ---- v5（Skill Runtime 语义）
+                        + "fallback_on_failure TEXT NOT NULL DEFAULT 'replan')"); // fallback.on_failure: replan|abort
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_" + TABLE + "_app ON " + TABLE + "(app_package)");
             }
 
@@ -210,6 +213,13 @@ public final class TrajectoryStore {
                             db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN " + c);
                         } catch (Exception ignored) {
                         }
+                    }
+                }
+                if (oldVersion < 5) {
+                    try {
+                        db.execSQL("ALTER TABLE " + TABLE
+                                + " ADD COLUMN fallback_on_failure TEXT NOT NULL DEFAULT 'replan'");
+                    } catch (Exception ignored) {
                     }
                 }
             }
@@ -285,6 +295,12 @@ public final class TrajectoryStore {
         JSONArray exPerms = existing == null ? null : existing.optJSONArray("permissions");
         cv.put("permissions", perms != null ? perms.toString()
                 : (exPerms == null ? "[]" : exPerms.toString()));
+        String fallbackOnFailure = skill.optString("fallback_on_failure",
+                existing == null ? "replan" : existing.optString("fallback_on_failure", "replan"));
+        if (!"abort".equals(fallbackOnFailure)) {
+            fallbackOnFailure = "replan";
+        }
+        cv.put("fallback_on_failure", fallbackOnFailure);
         cv.put("updated_ms", now);
         if (existing == null) {
             cv.put("created_ms", now);
@@ -364,6 +380,9 @@ public final class TrajectoryStore {
         JSONArray exPerms = existing.optJSONArray("permissions");
         cv.put("permissions", perms != null ? perms.toString()
                 : (exPerms == null ? "[]" : exPerms.toString()));
+        String fb = record.optString("fallback_on_failure",
+                existing.optString("fallback_on_failure", "replan"));
+        cv.put("fallback_on_failure", "abort".equals(fb) ? "abort" : "replan");
         cv.put("updated_ms", System.currentTimeMillis());
         helper.getWritableDatabase().update(TABLE, cv, "skill_id=?", new String[]{id});
         return getSkill(id);
@@ -730,57 +749,7 @@ public final class TrajectoryStore {
      * 其余在字符串内部做子串替换。
      */
     public static JSONArray applyParams(JSONArray steps, JSONObject params) throws Exception {
-        JSONObject p = params == null ? new JSONObject() : params;
-        JSONArray out = new JSONArray();
-        for (int i = 0; i < steps.length(); i++) {
-            out.put(substitute(steps.get(i), p));
-        }
-        return out;
-    }
-
-    private static Object substitute(Object value, JSONObject params) throws Exception {
-        if (value instanceof JSONObject) {
-            JSONObject src = (JSONObject) value;
-            JSONObject dst = new JSONObject();
-            java.util.Iterator<String> it = src.keys();
-            while (it.hasNext()) {
-                String k = it.next();
-                dst.put(k, substitute(src.opt(k), params));
-            }
-            return dst;
-        }
-        if (value instanceof JSONArray) {
-            JSONArray src = (JSONArray) value;
-            JSONArray dst = new JSONArray();
-            for (int i = 0; i < src.length(); i++) {
-                dst.put(substitute(src.opt(i), params));
-            }
-            return dst;
-        }
-        if (value instanceof String) {
-            String s = (String) value;
-            java.util.regex.Matcher m =
-                    java.util.regex.Pattern.compile("\\{([A-Za-z_][A-Za-z0-9_]*)\\}").matcher(s);
-            // 整串单占位 → 尝试类型透传
-            if (m.matches()) {
-                Object v = params.opt(m.group(1));
-                if (v instanceof Integer || v instanceof Long || v instanceof Double
-                        || v instanceof Boolean || v instanceof JSONObject || v instanceof JSONArray) {
-                    return v;
-                }
-            }
-            StringBuffer sb = new StringBuffer();
-            m.reset();
-            while (m.find()) {
-                Object v = params.opt(m.group(1));
-                m.appendReplacement(sb,
-                        java.util.regex.Matcher.quoteReplacement(
-                                v == null ? m.group(0) : String.valueOf(v)));
-            }
-            m.appendTail(sb);
-            return sb.toString();
-        }
-        return value;
+        return SkillParams.apply(steps, params);
     }
 
     /** 检查必填参数是否齐全（返回缺失的参数名列表） */
@@ -858,6 +827,9 @@ public final class TrajectoryStore {
             } catch (Exception ignored) {
             }
         }
+        // v5：Skill Runtime fallback.on_failure（replan | abort）
+        String fb = optStringCol(c, "fallback_on_failure", "replan");
+        o.put("fallback_on_failure", "abort".equals(fb) ? "abort" : "replan");
         // steps 体积较大：list 接口不返回，getSkill 单独附带
         return o;
     }

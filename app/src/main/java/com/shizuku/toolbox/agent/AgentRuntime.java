@@ -53,6 +53,8 @@ public final class AgentRuntime {
     public static final String ST_REPLAN_REQUIRED = "REPLAN_REQUIRED";
     /** 旧协议兼容（允许缺失 stateVersion 的计划）：仅低风险动作可执行，否则 INVALID_PLAN */
     public static final String ST_INVALID_PLAN = "INVALID_PLAN";
+    /** 技能总超时（total_timeout_ms）到达：停止剩余动作并返回结构化超时状态 */
+    public static final String ST_TOTAL_TIMEOUT = "TOTAL_TIMEOUT";
 
     /** 外部 task_id → 当前活跃任务实例 ID（UUID）；putIfAbsent 原子占位，finally 按实例释放 */
     private static final ConcurrentHashMap<String, String> ACTIVE_IDS = new ConcurrentHashMap<>();
@@ -327,7 +329,7 @@ public final class AgentRuntime {
     // ------------------------------------------------------------ 主流程
 
     public JSONObject executePlan(AgentModels.ActionPlan plan) throws Exception {
-        return executePlan(plan, 0);
+        return executePlan(plan, 0, 0L);
     }
 
     /**
@@ -335,7 +337,16 @@ public final class AgentRuntime {
      * （无控件树：感知走 dumpsys + OCR，动作走 input -d N / am start --display N / 宿主截屏）。
      */
     public JSONObject executePlan(AgentModels.ActionPlan plan, int display) throws Exception {
+        return executePlan(plan, display, 0L);
+    }
+
+    /**
+     * @param totalTimeoutMs 总超时预算（毫秒，≤0 表示不限制）。来自技能包 workflow.timeout_ms：
+     *                       到期后取消等待/确认/验证并在剩余动作前停止，final_status=TOTAL_TIMEOUT。
+     */
+    public JSONObject executePlan(AgentModels.ActionPlan plan, int display, long totalTimeoutMs) throws Exception {
         display = Math.max(0, display);
+        final long totalTimeoutBudgetMs = Math.max(0L, totalTimeoutMs);
         final PerceptionProvider perception = perception(display);
         final ConditionEvaluator evaluator = evaluator(display);
         final ActionDispatcher dispatcher = display <= 0
@@ -348,6 +359,10 @@ public final class AgentRuntime {
         plan.taskId = taskId;
         final String planId = plan.planId == null ? "" : plan.planId;
         final long startedAt = System.currentTimeMillis();
+        final long uptimeDeadline = totalTimeoutBudgetMs > 0
+                ? android.os.SystemClock.uptimeMillis() + totalTimeoutBudgetMs : 0L;
+        final java.util.function.BooleanSupplier timedOut = () -> uptimeDeadline > 0
+                && android.os.SystemClock.uptimeMillis() >= uptimeDeadline;
         final String instanceId = java.util.UUID.randomUUID().toString();
         final boolean legacyAllowedByDevice = McpConfig.isLegacyPlanAllowed(appContext);
 
@@ -621,11 +636,15 @@ public final class AgentRuntime {
                 putQuiet(taskRec, "cancellable", true);
                 putQuiet(taskRec, "based_on_state_version", plan.basedOnStateVersion);
                 putQuiet(taskRec, "legacy_no_state_binding", legacyNoBinding);
+                if (totalTimeoutBudgetMs > 0) {
+                    putQuiet(taskRec, "total_timeout_ms", totalTimeoutBudgetMs);
+                }
             }
             ACTIVE_TASKS.put(taskId, taskRec);
             // 顶部「灵动岛」任务胶囊：开始显示执行进度（设置关闭 / 无悬浮窗权限时静默忽略）
             TaskIsland.taskStart(appContext, plan.goal == null ? "" : plan.goal, plan.actions.size());
-            BooleanSupplier cancelled = cancelFlag::get;
+            BooleanSupplier cancelled = () ->
+                    cancelFlag.get() || timedOut.getAsBoolean();
             dispatcher.setCancelHook(cancelled);
 
             trace.modelActionsPlanned = plan.actions.size();
@@ -648,6 +667,11 @@ public final class AgentRuntime {
             // ---- 7) 动作循环
             String expectedFg = initialFg;
             for (int i = 0; i < plan.actions.size(); i++) {
+                if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                    finalStatus = ST_TOTAL_TIMEOUT;
+                    finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（第 " + (i + 1) + " 步前）";
+                    break;
+                }
                 if (cancelled.getAsBoolean()) {
                     finalStatus = ST_CANCELLED;
                     finalError = "第 " + (i + 1) + " 步前任务被取消";
@@ -752,6 +776,23 @@ public final class AgentRuntime {
                         AuditLog.write("confirmation_granted",
                                 confirmationPayload(taskId, planId, a, decision, digest, reason));
                         continue;
+                    }
+                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        step.status = ST_TOTAL_TIMEOUT;
+                        step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（等待确认期间）";
+                        trace.steps.add(step);
+                        JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
+                                System.currentTimeMillis(), timeout, null, step.error);
+                        putQuiet(to, "timeout_kind", "total_timeout");
+                        results.put(to);
+                        RuntimeMetrics.recordConfirmation(false);
+                        AuditLog.write("total_timeout", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId)
+                                .put("action_id", a.id).put("phase", "confirmation")
+                                .put("total_timeout_ms", totalTimeoutBudgetMs));
+                        finalStatus = ST_TOTAL_TIMEOUT;
+                        finalError = a.id + "：" + step.error;
+                        break;
                     }
                     String st = "timeout".equals(verdict) ? "NEED_CONFIRMATION" : "CANCELLED";
                     step.status = st;
@@ -879,8 +920,13 @@ public final class AgentRuntime {
                 }
 
                 if (dr == null) {
-                    finalStatus = ST_CANCELLED;
-                    finalError = "第 " + (i + 1) + " 步取消";
+                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        finalStatus = ST_TOTAL_TIMEOUT;
+                        finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（第 " + (i + 1) + " 步执行中）";
+                    } else {
+                        finalStatus = ST_CANCELLED;
+                        finalError = "第 " + (i + 1) + " 步取消";
+                    }
                     break;
                 }
                 JSONObject actionResult = AgentModels.result(taskId, a, dr.status,
@@ -984,6 +1030,14 @@ public final class AgentRuntime {
                     expectedFg = lp;
                 }
                 if (!"SUCCESS".equals(dr.status)) {
+                    // 技能总超时：取消谓词到期导致动作返回 CANCELLED，也统一标记 TOTAL_TIMEOUT
+                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        finalStatus = ST_TOTAL_TIMEOUT;
+                        finalError = a.id + " (" + a.type + ")：超过技能总超时上限 "
+                                + totalTimeoutBudgetMs + "ms（动作执行/等待期间）";
+                        putQuiet(actionResult, "timeout_kind", "total_timeout");
+                        break;
+                    }
                     // 失败策略：停止并给出重规划依据
                     finalStatus = dr.status;
                     finalError = a.id + " (" + a.type + ")：" + (dr.error == null ? dr.status : dr.error);
@@ -1002,13 +1056,24 @@ public final class AgentRuntime {
                     step.verifyLevel = post.level;
                     RuntimeMetrics.recordVerify(step.verifyMs);
                     if (!post.success) {
-                        step.status = "POSTCONDITION_FAILED";
-                        step.error = post.detail;
-                        results.put(AgentModels.result(taskId, a, "POSTCONDITION_FAILED",
-                                System.currentTimeMillis(), post.waitedMs, dr.resolvedTarget,
-                                "后置条件未满足：" + post.detail));
-                        finalStatus = "POSTCONDITION_FAILED";
-                        finalError = a.id + " 后置条件未满足：" + post.detail;
+                        if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                            step.status = ST_TOTAL_TIMEOUT;
+                            step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（后置条件验证期间）";
+                            JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
+                                    System.currentTimeMillis(), post.waitedMs, dr.resolvedTarget, step.error);
+                            putQuiet(to, "timeout_kind", "total_timeout");
+                            results.put(to);
+                            finalStatus = ST_TOTAL_TIMEOUT;
+                            finalError = a.id + "：" + step.error;
+                        } else {
+                            step.status = "POSTCONDITION_FAILED";
+                            step.error = post.detail;
+                            results.put(AgentModels.result(taskId, a, "POSTCONDITION_FAILED",
+                                    System.currentTimeMillis(), post.waitedMs, dr.resolvedTarget,
+                                    "后置条件未满足：" + post.detail));
+                            finalStatus = "POSTCONDITION_FAILED";
+                            finalError = a.id + " 后置条件未满足：" + post.detail;
+                        }
                         break;
                     }
                 }
@@ -1020,8 +1085,14 @@ public final class AgentRuntime {
                     && !plan.completion.isEmpty()) {
                 Verifier.VerifyResult comp = verifier.verifyWait(plan.completion, 5000, 300, cancelled);
                 if (!comp.success) {
-                    finalStatus = "COMPLETION_UNVERIFIED";
-                    finalError = "动作全部执行成功，但计划完成条件未满足：" + comp.detail;
+                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        finalStatus = ST_TOTAL_TIMEOUT;
+                        finalError = "动作已执行，但超过技能总超时上限 " + totalTimeoutBudgetMs
+                                + "ms（终态条件校验期间）";
+                    } else {
+                        finalStatus = "COMPLETION_UNVERIFIED";
+                        finalError = "动作全部执行成功，但计划完成条件未满足：" + comp.detail;
+                    }
                 }
             }
         } finally {
@@ -1084,6 +1155,12 @@ public final class AgentRuntime {
             out.put("error", finalError);
         }
         out.put("final_status", finalStatus);
+        if (totalTimeoutBudgetMs > 0) {
+            out.put("total_timeout_ms", totalTimeoutBudgetMs);
+            if (ST_TOTAL_TIMEOUT.equals(finalStatus)) {
+                out.put("timeout_kind", "total_timeout");
+            }
+        }
         if (legacyNoBinding) {
             out.put("legacy_no_state_binding", true);
         }

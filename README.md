@@ -25,6 +25,12 @@
   - **Workflow / 前后置条件 / 失败策略**：步骤模板与 `agent_execute_plan.actions` 同构（1~20 步，可含 `{param}`），支持 `precondition`、步级 `postcondition`、`verifier.json` 终态校验、`fallback{on_failure: replan|abort, auto_reset_retry}`、`timeout_ms`/`max_replays`/`max_fail_streak`；`{param}` 在 workflow/precondition/verifier 中出现但未在 input_schema 声明即拒绝安装
   - **安全边界不变**：技能包只是「计划模板 + 参数约束 + 权限声明」，执行仍走 `agent_skill_run` → 公共计划路径，逐动作 RiskPolicy、设备端确认卡片、AppGuard、状态版本校验、副作用保护与防重放全部保留，**技能包不能绕过授权或自我提权**；`agent_skill_save`/`agent_skill_delete` 不能改写已安装技能包（文件包为源，须走技能包工具）
   - **工具与单测**：新增 `agent_skill_package_validate`（dry-run）/`_install`/`_list`/`_activate`/`_export`/`_uninstall`；新增 64 个 Skill 标准 JVM 单元测试（版本、Manifest、Input Schema、Workflow、SkillPackage 交叉校验、SkillRegistry 生命周期与路径穿越防护）
+- **Skill Runtime 执行期语义闭环（v1.30）**：把 v1.29 只做校验/存储的三项标准语义真正落到运行时（`agent_skill_run` 路径，技能包与教入技能一致生效）：
+  - **总超时强制执行**：`workflow.timeout_ms` / `total_timeout_ms`（1000~180000ms）作为整次技能执行的预算，覆盖计划执行、等待/确认、`auto_reset_retry` 重试与 verifier 终态校验；超时立即中止（取消谓词合并超时判定），`final_status=TOTAL_TIMEOUT`、`timeout_kind=total_timeout`，不再自动重试，并写审计 `total_timeout`
+  - **`verifier.json` 执行后自动终态校验**：执行成功后按实际参数替换 `{param}` 占位符并轮询校验终态条件（最多 5s，且受总超时预算约束）；通过则 `verifier_ok=true`；不通过 `final_status=SKILL_VERIFIER_FAILED`、`verifier_ok=false`、带 `verifier_detail` 与 `replan_hint`、返回 `current_state`，并计入失败统计与熔断；verifier 配置非法则在执行前拒绝（不产生任何动作）
+  - **`fallback.on_failure` 实际生效**：`replan`（默认）失败返回 `replan_required=true` 与技能级 `replan_hint`（提示基于 `current_state` 重新观察规划）；`abort` 返回 `aborted=true`、`replan_required=false`、替换为中止说明，并禁用 `auto_reset_retry`（`auto_reset_retry_disabled=fallback_abort`），需用户确认后再发起；技能包 `fallback.on_failure` 落库到 `fallback_on_failure`（轨迹库 DB v5，旧库原地升级默认 `replan`）
+  - **技能重放不再生成噪音草稿**：`agent_skill_run` 成功执行不再自动录成 `recorded` 草稿（技能已在库中；也避免 verifier 未通过的执行被记成"成功草稿"），自动录制仅保留给 `agent_execute_plan`
+  - 新增 14 个 JVM 单元测试（`SkillParamsTest` 占位符替换/类型透传、`SkillRuntimePolicyTest` fallback 语义与 verifier 模板替换、`SkillWorkflowTest` 的 `fallback_on_failure` 断言）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -38,7 +44,7 @@
 - **离屏虚拟屏**：自动化可跑在独立虚拟屏里（`virtual_display` 创建 / 所有操控与感知工具与 Agent Runtime 传 `display="virtual"`），截图、OCR、点击、启动 App、Agent 计划都在离屏屏完成，不占主屏、不抢焦点，手机主屏可同时正常使用；虚拟屏输入时自动临时屏蔽主屏输入法（避免键盘弹到主屏，空闲约 6 秒自动恢复）；App「操控」页可直接开启、点「在虚拟屏打开应用」选 App，预览与点按/拖动/按键会自动切到虚拟屏并持续刷新画面；App「设置」页可设 **默认目标屏 = 虚拟屏**，未传 `display` 的 AI/MCP 调用自动作用于虚拟屏（关闭或未开启时回落主屏）；操控页点「悬浮小窗」可在桌面 / 其他应用上方叠加一个可拖动、可缩放（点标题栏尺寸标签展开「小 / 中 / 大 / 球」选择行，直接点选目标尺寸；「球」与悬浮球同大，点球恢复为进入球之前的小窗、可再点标签选回球；长按球关闭）的小窗实时查看虚拟屏画面
 - **插件管理**：内置「插件」页，实时从 GitHub Releases 检查 ShizukuOCR 插件的最新版本并支持下载安装（调起系统安装器）
 
-## MCP 工具一览（v1.29，共 45 个）
+## MCP 工具一览（v1.30，共 45 个）
 
 **基础操控**
 
@@ -81,8 +87,8 @@
 |---|---|
 | `agent_skill_list` | 列出已沉淀技能（taught=教入的参数化技能 / recorded=自动录制的轨迹），含版本/重放/连败/脱敏/过期与 `review_state`（recorded 为 `draft` 待审阅） |
 | `agent_skill_adopt` | 技能草稿审阅：`action=accept` 把 recorded 草稿收下转为长期 taught 技能（去 7 天保留期、版本 +1、可带 `skill_id`/`intent_desc` 改写），`action=discard` 丢弃草稿；请先向用户展示并征得同意 |
-| `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符，可配 `precondition`/`max_replays`/`max_fail_streak`/`total_timeout_ms`） |
-| `agent_skill_run` | 传参秒级重放技能；校验参数/过期/重放上限/熔断/前置条件，副作用动作重走风险确认；`auto_reset_retry` 仅对无副作用技能生效 |
+| `agent_skill_save` | 保存/覆盖参数化技能（步骤模板支持 `{param}` 占位符，可配 `precondition`/`verify`/`fallback_on_failure`(replan\|abort)/`max_replays`/`max_fail_streak`/`total_timeout_ms`） |
+| `agent_skill_run` | 传参秒级重放技能；校验参数/过期/重放上限/熔断/前置条件，副作用动作重走风险确认；运行时强制执行技能总超时（`TOTAL_TIMEOUT`）、执行成功后自动用 `verifier` 做终态校验（不通过 `SKILL_VERIFIER_FAILED` 并计入失败统计）、失败按 `fallback.on_failure` 返回 `replan_required` 或 `aborted`（abort 时禁用 `auto_reset_retry`）；`auto_reset_retry` 仅对无副作用技能生效 |
 | `agent_skill_delete` / `agent_skill_cleanup` | 删除技能 / 清理过期与超量的 recorded 轨迹 |
 | `agent_skill_package_validate` | **Skill 标准 v1 技能包** dry-run 校验（不落盘）：返回 `valid`/`errors`/`warnings`、manifest 摘要（id/version/risk/permissions/steps/params）、`required_permissions`、`already_installed`/`would_downgrade`；安装第三方包前先调用并展示权限与风险给用户确认 |
 | `agent_skill_package_install` | 安装（或同版本覆盖）技能包到 `filesDir/skills/<id>/<version>/`；`activate=false` 仅并存不切换，`allow_downgrade=true` 才允许回退；安装后同步轨迹库镜像，执行仍走设备端 RiskPolicy |
@@ -127,7 +133,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例，共 109 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例，共 123 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

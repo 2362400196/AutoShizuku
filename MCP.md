@@ -15,6 +15,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **最小权限声明**：权限词表仅 `ui.launch` / `ui.automation` / `ui.gesture` / `ui.input` / `ui.navigation` / `ui.capture`（**无 Shell / 文件 / 网络权限**）；工作流中每个动作映射最小权限，用到的权限必须在 `manifest.permissions` 显式声明，否则安装被拒（`SKILL_PERMISSION_OR_PARAM_UNDECLARED`）。
 > - **执行边界不变**：技能包只是计划模板 + 参数约束 + 权限声明；`agent_skill_run` 执行时仍走公共计划路径，逐动作 RiskPolicy、设备端确认卡片、AppGuard、状态版本校验、副作用保护与防重放全部保留。
 > - 新增工具：`agent_skill_package_validate` / `_install` / `_list` / `_activate` / `_export` / `_uninstall`；`agent_skill_run` 对带 `input_schema` 的技能包先校验参数并补默认值，未知参数/缺参/类型范围不符返回 `SKILL_PRECONDITION_FAILED`。
+>
+> **v1.30 Skill Runtime 执行期语义闭环**（技能包与教入技能一致生效，详见 §8.9）
+> - **总超时强制执行**：`workflow.timeout_ms` / `total_timeout_ms` 作为整次技能执行预算（覆盖计划执行、等待/确认、自动复位重试、verifier 校验），超时 `final_status=TOTAL_TIMEOUT`、`timeout_kind=total_timeout`，不自动重试。
+> - **verifier 自动终态校验**：执行成功后按实际参数替换 `{param}` 并轮询校验终态条件；不通过 `final_status=SKILL_VERIFIER_FAILED`（`verifier_ok=false`、`verifier_detail`、`replan_hint`、`current_state`）并计入失败统计/熔断；verifier 配置非法在执行前拒绝。
+> - **fallback.on_failure 生效**：`replan`（默认）→ `replan_required=true` + 技能级 `replan_hint`；`abort` → `aborted=true`、`replan_required=false`、禁用 `auto_reset_retry`（`auto_reset_retry_disabled=fallback_abort`）。
+> - 技能重放成功不再自动生成 `recorded` 草稿（避免噪音草稿与"verifier 失败却记成功草稿"）。
 
 ## 1. 快速开始
 
@@ -81,8 +87,8 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 | `recording_delete` | `name` | 删除指定录制。 |
 | `agent_execute_plan` | `plan`（ActionPlan JSON，**必填整数 `based_on_state_version`**）、`display`（可选，按屏参数）、`save_input_text`（默认 false，**仅请求**保存输入原文，须设备端「设置」页另行授权） | **【Agent Runtime·推荐】** 提交受约束的动作计划（见第 8 节），手机端本地连续执行、逐步验证、失败即停并返回真实设备状态。缺失/非整数/负数的 `based_on_state_version` → `INVALID_PLAN`；版本过期 → `STALE_PLAN`；同一 `task_id` 并发 → `TASK_ALREADY_RUNNING`；执行中前台变化 → `REPLAN_REQUIRED`。高风险动作返回 `NEED_CONFIRMATION`（设备端同时弹确认卡片/通知，用户点『允许一次』后原样重发）。执行 SUCCESS 后自动录制**脱敏**轨迹入库（`recorded/<plan_id>`，7 天过期；原文未落库）。`display="virtual"` 时在虚拟屏执行（无控件树：感知走 dumpsys 前台包名 + 截图 OCR，动作走 `input -d` / `am start --display`）。 |
 | `agent_skill_list` | 无 | **【轨迹库】** 列出已保存技能（skill_id、来源 taught/recorded、版本、参数、成功/失败统计、重放次数、连败、是否脱敏、过期时间、`review_state`；recorded 为 `draft` 待审阅）。 |
-| `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`、`precondition`（重放前页面条件）、`total_timeout_ms`、`max_replays`（默认 50）、`max_fail_streak`（默认 3）、`auto_reset_retry`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
-| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），**`based_on_state_version`（v1.28 起必填）**，`task_id` / `plan_id`（可选，副作用技能重放建议传新值），`confirmed`（已废弃），`save_input_text`（仅请求），`display`（可选） | 按参数替换展开模板 → 校验参数完整性/过期/重放上限/熔断/前置条件/前台包名 → 走计划执行公共路径（副作用动作重走设备端 RiskPolicy）→ 回写成功/失败统计。`display="virtual"` 时整套技能在虚拟屏重放。 |
+| `agent_skill_save` | `skill`（对象：`skill_id`、`app_package`、`intent_desc`、`params[]`、`steps[]`（动作模板，可含 `{param}` 占位）、`verify`（终态校验，执行成功后自动校验）、`precondition`（重放前页面条件）、`total_timeout_ms`、`fallback_on_failure`（`replan`\|`abort`，默认 `replan`）、`max_replays`（默认 50）、`max_fail_streak`（默认 3）、`auto_reset_retry`、`notes`） | 教入/覆盖一条参数化技能，本地 SQLite 持久化（跨重装保留）。 |
+| `agent_skill_run` | `skill_id`，`params`（对象，按技能参数表传入；数值占位可放坐标），**`based_on_state_version`（v1.28 起必填）**，`task_id` / `plan_id`（可选，副作用技能重放建议传新值），`confirmed`（已废弃），`save_input_text`（仅请求），`display`（可选） | 按参数替换展开模板 → 校验参数完整性/过期/重放上限/熔断/前置条件/前台包名 → 走计划执行公共路径（副作用动作重走设备端 RiskPolicy）→（v1.30）执行期强制执行总超时（`TOTAL_TIMEOUT`）、成功后自动用 `verifier` 做终态校验（不通过 `SKILL_VERIFIER_FAILED` 并计入失败统计）、失败按 `fallback.on_failure` 输出 `replan_required`/`aborted`（abort 禁用 `auto_reset_retry`）→ 回写成功/失败统计；重放成功不再生成 recorded 草稿。`display="virtual"` 时整套技能在虚拟屏重放。 |
 | `agent_skill_delete` | `skill_id` | 删除一条技能。 |
 | `agent_skill_cleanup` | `keep_days`（可选，只保留最近 N 天的 recorded 轨迹；默认按 7 天过期清理） | 清理过期或超过 40 条的 recorded 自动录制轨迹；taught 技能不受影响。 |
 | `agent_skill_adopt` | `draft_id`，`action`（`accept` / `discard`），`skill_id`（可选，accept 时改名），`intent_desc`（可选，accept 时改写意图），`auto_reset_retry`（可选） | **【技能草稿审阅】（v1.24）** 自动录制的 recorded 轨迹是技能草稿（`review_state=draft`，7 天保留）：`accept` 收下并转为长期 `taught` 技能（去保留期、版本 +1、重置重放计数/熔断），`discard` 丢弃删除。请先把草稿的意图/步骤/参数展示给用户并征得同意再调用；改动写审计 `skill_draft_review`。 |
@@ -447,7 +453,7 @@ curl -s "$URL" \
 - 保留期：recorded 轨迹默认 7 天过期，每个技能最多保留 40 条（超出清理最旧），`agent_skill_list` 展示过期时间，`agent_skill_cleanup` 可手动清理；升级前遗留的旧 recorded 轨迹会迁移为已脱敏并补上过期时间。taught 技能不受影响。
 - 审计日志保留 14 天、目录总量上限 8MB（`init` 与写入时自动轮转清理）；只读查看：`recorded` 轨迹可删除/清理，不会被自动冷启动重放。
 
-**重放安全校验（v1.20，`agent_skill_run`）**：按顺序校验参数完整性 → 过期 → 重放上限（`replay_count >= max_replays` → `SKILL_REPLAY_LIMIT`）→ 连续失败熔断（`fail_streak >= max_fail_streak` → `SKILL_CIRCUIT_OPEN`）→ 技能 `precondition` 页面条件与前台包名 → 展开步骤走计划执行公共路径。含副作用的动作在重放时**重走设备端 RiskPolicy 与动作级确认**（`auto_reset_retry` 对副作用技能自动禁用并提示）；计划级拒绝（`STALE_PLAN`/`DEVICE_BUSY` 等）不计入技能失败统计。返回首行摘要包含 `replay_count`/`fail_streak`。
+**重放安全校验（v1.20，`agent_skill_run`）**：按顺序校验参数完整性 → 过期 → 重放上限（`replay_count >= max_replays` → `SKILL_REPLAY_LIMIT`）→ 连续失败熔断（`fail_streak >= max_fail_streak` → `SKILL_CIRCUIT_OPEN`）→ 技能 `precondition` 页面条件与前台包名 → 展开步骤走计划执行公共路径。含副作用的动作在重放时**重走设备端 RiskPolicy 与动作级确认**（`auto_reset_retry` 对副作用技能自动禁用并提示）；计划级拒绝（`STALE_PLAN`/`DEVICE_BUSY` 等）不计入技能失败统计。返回首行摘要包含 `replay_count`/`fail_streak`。v1.30 起执行期还强制总超时、自动做 verifier 终态校验并按 `fallback.on_failure` 处理失败（见 §8.9）。
 
 **端到端指标（`agent_metrics`）**：`snapshot` 返回 `mcp_roundtrips`、`screenshot_count`、`action_count`、`wait_count`、`action_avg_ms`、`verify_avg_ms`、`wait_avg_ms`、`tasks_total/success/failed/cancelled`、`success_rate`、`task_p50_ms`/`task_p95_ms`、`device_busy`、`stale_plans`、`need_confirmation`、`confirm_granted`/`confirm_denied`、`replan_events`、`skill_replays`；`reset` 清零，用于改造前后对比与回归基线。
 
@@ -510,6 +516,23 @@ v1.29 起，设备端提供标准化的技能包格式与本地技能仓库（`S
 **Registry 生命周期**：`dryRun`（不落盘）→ `install`（写版本目录 → 原子替换 → 更新 `registry.json`；默认拒绝降级 `SKILL_VERSION_DOWNGRADE`）→ `activate`（在已装版本间切换 `current`）→ `uninstall`（按版本或整包；删当前版本自动切到剩余最高版本）→ `export`（标准包 JSON）。版本目录互不覆盖；路径片段经正则 + `getCanonicalFile` 校验，拒绝 `..` / 路径分隔符；`registry.json` 损坏时回退为空索引（可重新安装重建）。
 
 **与轨迹库的关系**：技能包安装/激活后同步为 `source=package` 的技能记录（SQLite 镜像 + 执行统计），`agent_skill_run` 以当前生效版本执行：带 `input_schema` 时先校验参数并补默认值（错误明细 `param_errors`/`declared_params`/`required_params`，返回 `SKILL_PRECONDITION_FAILED`，不执行任何动作）。`agent_skill_save` / `agent_skill_delete` 不允许改写已安装技能包（文件包为源）。技能包同样受 `max_replays`、`max_fail_streak`、`precondition`、前台包名校验、副作用动作保护约束。
+
+### 8.9 Skill Runtime 执行期语义（v1.30）：总超时 / verifier 终态校验 / fallback
+
+v1.29 已定义并校验 `workflow.timeout_ms`、`verifier.json`、`fallback.on_failure`，但只在安装时校验与落库；**v1.30 起在 `agent_skill_run` 执行期真正生效**（技能包与教入技能走同一公共路径，语义一致）：
+
+| 语义 | 运行时行为 | 结果字段 / 状态码 |
+|---|---|---|
+| 总超时（`workflow.timeout_ms` / `total_timeout_ms`，1000~180000ms） | 进入执行前建立整次技能执行的 `deadline`（`uptimeMillis` 预算）：计划执行、`wait_until` 等待、`request_confirmation` 等待、步骤后置验证、`completion` 校验、`auto_reset_retry` 二次执行与 verifier 终态校验都受同一预算约束；超时立即中止（AgentRuntime 取消谓词合并超时判定），不再自动重试；写审计 `total_timeout`（含 task_id/plan_id/action_id/phase/total_timeout_ms） | `final_status=TOTAL_TIMEOUT`、`status=TOTAL_TIMEOUT`、`timeout_kind=total_timeout`、`total_timeout_ms`；计入失败统计（fail_count/fail_streak） |
+| verifier 终态校验（`verifier.json` / 教入技能 `verify`） | 执行成功后（含自动复位重试成功）用**实际参数**替换 `{param}` 占位符（`SkillParams`，整串单占位保留数值/布尔/对象类型），`Verifier.verifyWait` 轮询校验（最长 5s，且不超过剩余总超时预算）；通过 `verifier_ok=true` 并返回 `verifier{success,detail,waited_ms,level}`；不通过 `final_status=SKILL_VERIFIER_FAILED`、`verifier_ok=false`、`verifier_detail`、`replan_hint`、`current_state`，计入失败统计与熔断；verifier 模板非法则**执行前**拒绝（`SKILL_PRECONDITION_FAILED`，不产生动作） | `verifier_ok`、`verifier`、`verifier_detail`、`verifier_condition`；状态码 `SUCCESS` / `SKILL_VERIFIER_FAILED` / `TOTAL_TIMEOUT` |
+| 失败恢复策略（`fallback.on_failure` / `fallback_on_failure`） | 仅在工作流执行失败且非前置拒绝（`STALE_PLAN`/`DEVICE_BUSY`/`DUPLICATE_PLAN`/`INVALID_PLAN`/未执行的 `NEED_CONFIRMATION` 不计入）时生效：`replan`（默认）→ 返回 `replan_required=true` 并在 `replan_hint` 前加技能级说明（保留 `current_state` 供重新规划）；`abort` → 返回 `aborted=true`、`replan_required=false`，`replan_hint` 替换为中止说明，且禁用 `auto_reset_retry`（`auto_reset_retry_disabled=fallback_abort`），需用户确认后再发起 | `fallback_on_failure`、`fallback_action`、`replan_required`、`aborted`、`replan_hint` |
+
+**实现要点**：
+
+- 轨迹库 DB 升到 **v5**，`skills` 表新增 `fallback_on_failure TEXT NOT NULL DEFAULT 'replan'`（旧库 `ALTER TABLE` 原地升级，旧技能自动按 `replan` 处理）；技能包 `toSkillRecord` 写入该字段；`agent_skill_save` 支持同名可选字段（未知值 fail-safe 回落 `replan`）。
+- 取消谓词合并：`cancel = 用户取消 || 总超时`，因此所有阻塞点（动作等待、确认等待、postcondition、completion、verifier）都能被总超时打断；超时结果带 `timeout_kind=total_timeout`，用户取消仍为 `CANCELLED`。
+- `agent_skill_run` 成功执行**不再自动录制 `recorded` 草稿**（技能本身已在库中；也避免 verifier 终态未通过的执行被记成「成功草稿」）；自动录制仅保留给 `agent_execute_plan`。
+- 本文档中 `agent_skill_run` 的所有前置校验（参数 Schema、保留期、重放上限、熔断、precondition、前台包名、副作用保护、逐动作 RiskPolicy/确认）顺序与语义不变，架构仍是"公共计划路径 + Skill 层策略"。
 
 ### 视觉定位（无控件树应用）
 

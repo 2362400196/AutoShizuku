@@ -534,6 +534,7 @@ public final class SkillWorkflow {
         if (autoResetRetry) {
             putQuiet(rec, "auto_reset_retry", true);
         }
+        putQuiet(rec, "fallback_on_failure", "abort".equals(onFailure) ? "abort" : "replan");
         if (schema != null) {
             putQuiet(rec, "input_schema", schema.toJson());
         }

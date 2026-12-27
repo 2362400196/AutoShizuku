@@ -39,6 +39,7 @@ import com.shizuku.toolbox.agent.skill.SkillInputSchema;
 import com.shizuku.toolbox.agent.skill.SkillManifest;
 import com.shizuku.toolbox.agent.skill.SkillPackage;
 import com.shizuku.toolbox.agent.skill.SkillRegistry;
+import com.shizuku.toolbox.agent.skill.SkillRuntimePolicy;
 import com.shizuku.toolbox.agent.skill.SkillValidationException;
 import com.shizuku.toolbox.record.RecordingStore;
 import com.shizuku.toolbox.service.AutomationOverlayService;
@@ -148,6 +149,9 @@ public final class McpCore {
                     + "agent_skill_package_list 查看已安装技能包，agent_skill_package_validate 只校验不落盘（返回权限清单/风险/步骤/参数/警告），安装第三方技能包前必须先 validate 并把权限与风险展示给用户、征得同意后再 agent_skill_package_install（activate=false 仅并存不切换，allow_downgrade=true 仅用户明确要求回退时使用）；"
                     + "技能包同样用 agent_skill_run 执行：带 input_schema 时按 Schema 校验参数并自动补默认值（未知参数/缺参/类型或范围不符返回 SKILL_PRECONDITION_FAILED），执行仍走 public 计划路径，逐动作 RiskPolicy/设备端确认/AppGuard/状态版本校验一个都不能绕过；"
                     + "agent_skill_package_activate 切换生效版本，agent_skill_package_export 导出标准包，agent_skill_package_uninstall 卸载（可按版本或整包）。"
+                    + "Skill Runtime（v1.30）执行期语义：workflow.timeout_ms 作为技能总超时上限在运行时强制执行（覆盖计划执行/自动复位重试/终态校验，超时 final_status=TOTAL_TIMEOUT、timeout_kind=total_timeout，不自动重试）；"
+                    + "verifier.json 在执行成功后自动做终态校验（占位符用实际参数替换；不通过 final_status=SKILL_VERIFIER_FAILED，结果带 verifier_ok/verifier_detail/replan_hint，并计入失败统计）；"
+                    + "fallback.on_failure=replan（默认）失败返回 replan_required=true 与技能级 replan_hint 供重新规划；=abort 返回 aborted=true、replan_required=false、禁用 auto_reset_retry 并停止自动重规划，需由用户确认后重新发起。"
                     + "备用路径：单步调试可用 tap / swipe / screenshot / find_element / ui_dump；连续原子动作可用 actions；"
                     + "微信等屏蔽无障碍、控件树为空的应用（agent_get_state 返回 node_count=1 / a11y_tree_empty=true / text_source=ocr）：这只说明控件树不可读，不代表页面空白或任务失败，严禁因此停止或放弃任务；"
                     + "平台已做 OCR 自动兜底（依赖独立 OCR 插件 App ShizukuOCR）：agent_get_state 自动用屏幕 OCR 填充 visible_texts 与 visible_items（含 center_x/center_y，可直接 tap），ui_dump 返回 OCR 文字坐标清单，find_element 自动改用 OCR 匹配；"
@@ -447,7 +451,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_save\","
-            + "  \"description\": \"【轨迹库】教入/覆盖一条参数化技能（覆盖会递增版本号并重置重放计数/熔断）。skill 对象：{skill_id(建议 'douyin.动作' 风格), app_package, intent_desc(一句话意图), params:[参数名], steps:[动作模板数组，可含 {param} 占位符，数值占位可放坐标], verify:{终态校验条件}, precondition?:{页面前置条件}, total_timeout_ms?, max_replays?, max_fail_streak?, notes?}。steps 中的动作结构与 agent_execute_plan 的 actions 相同。含发送/删除/支付等副作用动作的技能不会自动重跑（auto_reset_retry 无效），重放需逐动作确认。\","
+            + "  \"description\": \"【轨迹库】教入/覆盖一条参数化技能（覆盖会递增版本号并重置重放计数/熔断）。skill 对象：{skill_id(建议 'douyin.动作' 风格), app_package, intent_desc(一句话意图), params:[参数名], steps:[动作模板数组，可含 {param} 占位符，数值占位可放坐标], verify:{终态校验条件，执行成功后自动校验}, precondition?:{页面前置条件}, total_timeout_ms?, fallback_on_failure?:'replan'|'abort', max_replays?, max_fail_streak?, notes?}。steps 中的动作结构与 agent_execute_plan 的 actions 相同。含发送/删除/支付等副作用动作的技能不会自动重跑（auto_reset_retry 无效），重放需逐动作确认。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -457,9 +461,10 @@ public final class McpCore {
             + "        \"intent_desc\": {\"type\": \"string\"},"
             + "        \"params\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},"
             + "        \"steps\": {\"type\": \"array\", \"items\": {\"type\": \"object\"}},"
-            + "        \"verify\": {\"type\": \"object\"},"
+            + "        \"verify\": {\"type\": \"object\", \"description\": \"可选：终态校验条件（结构同 postcondition，可用 {param} 占位符）；执行成功后自动校验，不通过 final_status=SKILL_VERIFIER_FAILED\"},"
             + "        \"precondition\": {\"type\": \"object\", \"description\": \"可选：重放前必须满足的页面条件（结构同 postcondition），不匹配返回 SKILL_PRECONDITION_FAILED\"},"
-            + "        \"total_timeout_ms\": {\"type\": \"integer\", \"description\": \"可选：单次重放总超时上限（毫秒）\"},"
+            + "        \"total_timeout_ms\": {\"type\": \"integer\", \"minimum\": 1000, \"maximum\": 180000, \"description\": \"可选：技能总超时上限（毫秒，1000~180000），运行时强制执行，超时 final_status=TOTAL_TIMEOUT\"},"
+            + "        \"fallback_on_failure\": {\"type\": \"string\", \"enum\": [\"replan\", \"abort\"], \"description\": \"可选：失败恢复策略，默认 replan（返回 replan_required=true 供重新规划）；abort 表示失败即中止（aborted=true、不再自动重规划、禁用 auto_reset_retry）\"},"
             + "        \"max_replays\": {\"type\": \"integer\", \"description\": \"可选：最大重放次数，默认 50，超过返回 SKILL_REPLAY_LIMIT\"},"
             + "        \"max_fail_streak\": {\"type\": \"integer\", \"description\": \"可选：连续失败熔断阈值，默认 3，达到后返回 SKILL_CIRCUIT_OPEN\"},"
             + "        \"notes\": {\"type\": \"string\"},"
@@ -471,7 +476,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_skill_run\","
-            + "  \"description\": \"【轨迹库】执行一条已保存的技能：本地查库 → 参数完整性/前置条件/重放上限校验 → 参数替换 → 走计划执行公共路径 → 回写统计。前置不匹配返回 SKILL_PRECONDITION_FAILED，连续失败熔断返回 SKILL_CIRCUIT_OPEN，超重放次数返回 SKILL_REPLAY_LIMIT。必须传 based_on_state_version（取自 agent_get_state，缺失返回 INVALID_PLAN）；高风险/副作用动作返回 NEED_CONFIRMATION 后由用户在手机确认卡片/通知点『允许一次』，再用相同 skill_id/params/task_id/plan_id 原样重发（远程 agent_confirm_action 不能签发授权）。支持 display 参数。\","
+            + "  \"description\": \"【轨迹库 / Skill Runtime】执行一条已保存的技能（含标准技能包）：本地查库 → 参数完整性/前置条件/重放上限校验 → 参数替换 → 走计划执行公共路径 → verifier 终态校验 → 回写统计。前置不匹配返回 SKILL_PRECONDITION_FAILED，连续失败熔断返回 SKILL_CIRCUIT_OPEN，超重放次数返回 SKILL_REPLAY_LIMIT。运行时强制执行技能总超时（workflow.timeout_ms → 超时 final_status=TOTAL_TIMEOUT、timeout_kind=total_timeout，不自动重试）；执行成功后自动用 verifier.json 做终态校验（占位符替换为实际参数），不通过返回 SKILL_VERIFIER_FAILED（带 verifier_ok/verifier_detail/replan_hint）并计入失败统计；失败时按 fallback.on_failure 处理：replan（默认）返回 replan_required=true 供重新规划，abort 返回 aborted=true/replan_required=false 并禁用 auto_reset_retry，需用户确认后再发起。必须传 based_on_state_version（取自 agent_get_state，缺失返回 INVALID_PLAN）；高风险/副作用动作返回 NEED_CONFIRMATION 后由用户在手机确认卡片/通知点『允许一次』，再用相同 skill_id/params/task_id/plan_id 原样重发（远程 agent_confirm_action 不能签发授权）。支持 display 参数。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1494,6 +1499,21 @@ public final class McpCore {
     }
 
     private JSONObject executePlanJson(JSONObject planJson, int display, boolean saveInputText) throws Exception {
+        return executePlanJson(planJson, display, saveInputText, 0L, true);
+    }
+
+    /** totalTimeoutMs > 0 时作为本次计划执行的总超时预算（Skill Runtime 的 workflow.timeout_ms） */
+    private JSONObject executePlanJson(JSONObject planJson, int display, boolean saveInputText,
+                                       long totalTimeoutMs) throws Exception {
+        return executePlanJson(planJson, display, saveInputText, totalTimeoutMs, true);
+    }
+
+    /**
+     * recordDraft=false 时不把本次执行录成 recorded 技能草稿（技能重放专用：
+     * 技能本身已在库中，且 verifier 终态未通过的技能执行不应被记成"成功草稿"）
+     */
+    private JSONObject executePlanJson(JSONObject planJson, int display, boolean saveInputText,
+                                       long totalTimeoutMs, boolean recordDraft) throws Exception {
         // Shizuku 就绪检查下沉到动作层：request_confirmation / a11y 动作等
         // 不依赖 shell 的计划也能执行；shell 动作执行时自会返回 PERMISSION_DENIED
         AgentModels.ActionPlan plan;
@@ -1504,12 +1524,14 @@ public final class McpCore {
         }
         JSONObject out;
         try {
-            out = agentRuntime.executePlan(plan, display);
+            out = totalTimeoutMs > 0
+                    ? agentRuntime.executePlan(plan, display, totalTimeoutMs)
+                    : agentRuntime.executePlan(plan, display);
         } catch (Exception e) {
             throw new ToolFailure("计划执行异常：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
         }
         // 成功的计划自动录制进轨迹库（source=recorded；input_text 原文默认不落库，仅替换为 {text}）
-        if ("SUCCESS".equals(out.optString("final_status"))) {
+        if (recordDraft && "SUCCESS".equals(out.optString("final_status"))) {
             try {
                 JSONObject rec = TrajectoryStore.get().recordRun(planJson, saveInputText);
                 if (rec != null && rec.length() > 0) {
@@ -1702,7 +1724,46 @@ public final class McpCore {
         boolean autoResetAllowed = autoResetRequested && !sideEffects && !appPkg.isEmpty();
         boolean autoResetDisabled = autoResetRequested && sideEffects;
 
-        JSONObject out = executePlanJson(planJson, display, false);
+        // 6.1) Skill Runtime：总超时预算（workflow.timeout_ms；覆盖计划执行 + 自动复位重试 + 终态校验）
+        int totalTimeoutMs = Math.max(0, Math.min(180000, skill.optInt("total_timeout_ms", 0)));
+        final long deadlineUptime = totalTimeoutMs > 0
+                ? android.os.SystemClock.uptimeMillis() + totalTimeoutMs : 0L;
+        // 6.2) Skill Runtime：verifier.json 终态校验（占位符用实际参数替换；配置非法则执行前拒绝，不产生动作）
+        JSONObject verifyTemplate = skill.optJSONObject("verify");
+        JSONObject verifyResolved = null;
+        AgentModels.Condition verifyCond = null;
+        if (verifyTemplate != null && verifyTemplate.length() > 0) {
+            try {
+                verifyResolved = SkillRuntimePolicy.resolveVerifier(verifyTemplate, params);
+                if (verifyResolved.length() > 0) {
+                    verifyCond = AgentModels.parseCondition(verifyResolved);
+                }
+            } catch (Exception ve) {
+                return skillRunFailure("SKILL_PRECONDITION_FAILED",
+                        "技能 " + id + " 的 verifier 不合法："
+                                + (ve.getMessage() == null ? ve.toString() : ve.getMessage()),
+                        new JSONObject().put("skill_id", id).put("verifier", verifyTemplate), null);
+            }
+        }
+        // 6.3) Skill Runtime：fallback.on_failure（replan=失败后重新规划；abort=中止并禁用自动冷启动重试）
+        String onFailure = SkillRuntimePolicy.normalizeOnFailure(
+                skill.optString("fallback_on_failure", SkillRuntimePolicy.ON_FAILURE_REPLAN));
+        boolean abortOnFailure = SkillRuntimePolicy.ON_FAILURE_ABORT.equals(onFailure);
+
+        JSONObject out;
+        long firstRemain = totalTimeoutMs > 0 ? deadlineUptime - android.os.SystemClock.uptimeMillis() : 0L;
+        if (totalTimeoutMs > 0 && firstRemain <= 0) {
+            out = new JSONObject()
+                    .put("final_status", AgentRuntime.ST_TOTAL_TIMEOUT)
+                    .put("timeout_kind", "total_timeout")
+                    .put("total_timeout_ms", totalTimeoutMs)
+                    .put("task_id", taskId).put("plan_id", planId)
+                    .put("error", "超过技能总超时上限 " + totalTimeoutMs + "ms（执行前）");
+        } else {
+            out = totalTimeoutMs > 0
+                    ? executePlanJson(planJson, display, false, firstRemain, false)
+                    : executePlanJson(planJson, display, false, 0L, false);
+        }
         String fs = out.optString("final_status", "");
         JSONArray resArr = out.optJSONArray("results");
         int doneSteps = resArr == null ? 0 : resArr.length();
@@ -1710,34 +1771,57 @@ public final class McpCore {
                 || "DUPLICATE_PLAN".equals(fs) || "INVALID_PLAN".equals(fs)
                 || ("NEED_CONFIRMATION".equals(fs) && doneSteps == 0);
         boolean success = "SUCCESS".equals(fs);
+        // 执行成功后做 verifier 终态校验：不通过改判 SKILL_VERIFIER_FAILED（或总超时 TOTAL_TIMEOUT）
+        if (success && verifyCond != null && !verifyCond.isEmpty()) {
+            success = applySkillVerifier(out, id, verifyResolved, verifyCond, display,
+                    deadlineUptime, totalTimeoutMs);
+        }
 
-        // 失败自愈：仅无副作用技能且非前置拒绝时，强杀目标应用冷启动后自动重跑一次
+        // 失败自愈：仅无副作用技能、非前置拒绝且 fallback.on_failure≠abort 时，强杀目标应用冷启动后自动重跑一次
         boolean retried = false;
-        if (!success && !preReject && autoResetAllowed) {
-            JSONArray stepsRetry = new JSONArray(steps.toString());
-            injectForceStop(stepsRetry, appPkg);
-            JSONArray actions2 = TrajectoryStore.applyParams(stepsRetry, params);
-            long ts2 = System.currentTimeMillis();
-            JSONObject planJson2 = new JSONObject()
-                    .put("protocol_version", "1.0")
-                    .put("task_id", taskId + "-reset" + ts2)
-                    .put("plan_id", planId + "-reset" + ts2)
-                    .put("goal", skill.optString("intent_desc", id))
-                    .put("actions", actions2);
-            if (planJson.has("based_on_state_version")) {
-                planJson2.put("based_on_state_version", planJson.opt("based_on_state_version"));
-            }
-            JSONObject out2 = executePlanJson(planJson2, display, false);
-            if ("SUCCESS".equals(out2.optString("final_status"))) {
-                out = out2.put("auto_reset_retry", true);
-                success = true;
-                retried = true;
+        if (!success && !preReject && autoResetAllowed && !abortOnFailure) {
+            long retryRemain = totalTimeoutMs > 0 ? deadlineUptime - android.os.SystemClock.uptimeMillis() : 0L;
+            if (totalTimeoutMs > 0 && retryRemain <= 0) {
+                out.put("auto_reset_retry_error", "超过技能总超时上限 " + totalTimeoutMs + "ms（自动复位重试前）");
             } else {
-                out.put("auto_reset_retry_error", out2.optString("error", out2.optString("final_status", "")));
+                JSONArray stepsRetry = new JSONArray(steps.toString());
+                injectForceStop(stepsRetry, appPkg);
+                JSONArray actions2 = TrajectoryStore.applyParams(stepsRetry, params);
+                long ts2 = System.currentTimeMillis();
+                JSONObject planJson2 = new JSONObject()
+                        .put("protocol_version", "1.0")
+                        .put("task_id", taskId + "-reset" + ts2)
+                        .put("plan_id", planId + "-reset" + ts2)
+                        .put("goal", skill.optString("intent_desc", id))
+                        .put("actions", actions2);
+                if (planJson.has("based_on_state_version")) {
+                    planJson2.put("based_on_state_version", planJson.opt("based_on_state_version"));
+                }
+                JSONObject out2 = totalTimeoutMs > 0
+                        ? executePlanJson(planJson2, display, false, retryRemain, false)
+                        : executePlanJson(planJson2, display, false, 0L, false);
+                boolean ok2 = "SUCCESS".equals(out2.optString("final_status"));
+                if (ok2 && verifyCond != null && !verifyCond.isEmpty()) {
+                    ok2 = applySkillVerifier(out2, id, verifyResolved, verifyCond, display,
+                            deadlineUptime, totalTimeoutMs);
+                }
+                if (ok2) {
+                    out = out2.put("auto_reset_retry", true);
+                    success = true;
+                    retried = true;
+                } else {
+                    out.put("auto_reset_retry_error", out2.optString("error", out2.optString("final_status", "")));
+                }
             }
         }
         if (autoResetDisabled) {
             out.put("auto_reset_retry_disabled", "side_effect_skill");
+        } else if (abortOnFailure && autoResetAllowed && !out.has("auto_reset_retry_disabled")) {
+            out.put("auto_reset_retry_disabled", "fallback_abort");
+        }
+        // 失败恢复策略：非前置拒绝且执行失败时写入 fallback_on_failure / aborted / replan_required / replan_hint
+        if (!success && !preReject) {
+            SkillRuntimePolicy.applyFailureFallback(out, onFailure);
         }
 
         // 7) 回写统计（前置拒绝不计入重放次数/失败熔断）
@@ -1761,6 +1845,26 @@ public final class McpCore {
         }
         if (autoResetDisabled) {
             sb.append("\nauto_reset_retry 已忽略：技能包含发送/删除/支付/发布等副作用动作，禁止冷启动自动重放；副作用动作需逐动作确认。");
+        } else if ("fallback_abort".equals(out.optString("auto_reset_retry_disabled", ""))) {
+            sb.append("\nauto_reset_retry 已忽略：技能 fallback.on_failure=abort，本次失败已中止，不再自动冷启动重试。");
+        }
+        if (totalTimeoutMs > 0) {
+            sb.append("\n总超时上限：").append(totalTimeoutMs).append("ms");
+            if (out.has("timeout_kind")) {
+                sb.append("（已触发总超时 timeout_kind=").append(out.optString("timeout_kind")).append("）");
+            }
+        }
+        if (out.has("verifier_ok")) {
+            sb.append("\n终态校验（verifier）：").append(out.optBoolean("verifier_ok", false) ? "通过" : "未通过");
+            if (out.has("verifier_detail")) {
+                sb.append("，detail=").append(out.optString("verifier_detail"));
+            }
+        }
+        if (out.has("fallback_on_failure")) {
+            sb.append("\n失败恢复策略 fallback.on_failure=").append(out.optString("fallback_on_failure"))
+                    .append(out.optBoolean("aborted", false)
+                            ? "：本次技能执行已中止（aborted=true），不再自动重新规划"
+                            : "：请基于 current_state 重新观察并规划后续动作（replan_required=true）");
         }
         JSONObject content0 = new JSONObject();
         content0.put("skill_id", id)
@@ -1773,9 +1877,28 @@ public final class McpCore {
         }
         if (autoResetDisabled) {
             content0.put("auto_reset_retry_disabled", "side_effect_skill");
+        } else if ("fallback_abort".equals(out.optString("auto_reset_retry_disabled", ""))) {
+            content0.put("auto_reset_retry_disabled", "fallback_abort");
         }
         if (retried) {
             content0.put("auto_reset_retry", true);
+        }
+        if (totalTimeoutMs > 0) {
+            content0.put("total_timeout_ms", totalTimeoutMs);
+        }
+        if (out.has("timeout_kind")) {
+            content0.put("timeout_kind", out.optString("timeout_kind"));
+        }
+        if (out.has("verifier_ok")) {
+            content0.put("verifier_ok", out.optBoolean("verifier_ok", false));
+        }
+        if (out.has("fallback_on_failure")) {
+            content0.put("fallback_on_failure", out.optString("fallback_on_failure"));
+            content0.put("fallback_action", out.optString("fallback_action"));
+            content0.put("replan_required", out.optBoolean("replan_required", false));
+            if (out.optBoolean("aborted", false)) {
+                content0.put("aborted", true);
+            }
         }
         sb.append('\n').append(content0);
         JSONArray content = new JSONArray();
@@ -1785,6 +1908,61 @@ public final class McpCore {
             content.put(more.opt(i));
         }
         return content;
+    }
+
+    /**
+     * Skill Runtime：verifier.json 终态校验（计划执行成功或自动复位重试成功后调用）。
+     * 通过返回 true；不通过时改写 out.final_status（SKILL_VERIFIER_FAILED / TOTAL_TIMEOUT）并返回 false。
+     */
+    private boolean applySkillVerifier(JSONObject out, String skillId, JSONObject verifyResolved,
+                                       AgentModels.Condition cond, int display,
+                                       long deadlineUptime, int totalTimeoutMs) {
+        long remain = deadlineUptime > 0
+                ? deadlineUptime - android.os.SystemClock.uptimeMillis() : 5000L;
+        try {
+            if (deadlineUptime > 0 && remain <= 0) {
+                out.put("final_status", AgentRuntime.ST_TOTAL_TIMEOUT);
+                out.put("status", AgentRuntime.ST_TOTAL_TIMEOUT);
+                out.put("timeout_kind", "total_timeout");
+                out.put("total_timeout_ms", totalTimeoutMs);
+                out.put("verifier_ok", false);
+                if (verifyResolved != null) out.put("verifier_condition", verifyResolved);
+                out.put("error", "动作已执行，但超过技能总超时上限 " + totalTimeoutMs + "ms（终态校验前）");
+                return false;
+            }
+            int waitMs = (int) Math.min(5000L, Math.max(0L, remain));
+            final long dl = deadlineUptime;
+            java.util.function.BooleanSupplier timeoutCancel =
+                    () -> dl > 0 && android.os.SystemClock.uptimeMillis() >= dl;
+            Verifier.VerifyResult vr = agentRuntime.verifier(display).verifyWait(cond, waitMs, 300, timeoutCancel);
+            boolean timedOut = dl > 0 && android.os.SystemClock.uptimeMillis() >= dl;
+            out.put("verifier", vr.toJson());
+            out.put("verifier_ok", vr.success);
+            if (verifyResolved != null) out.put("verifier_condition", verifyResolved);
+            if (vr.success) {
+                return true;
+            }
+            String detail = vr.detail == null ? "" : vr.detail;
+            out.put("verifier_detail", detail);
+            if (timedOut) {
+                out.put("final_status", AgentRuntime.ST_TOTAL_TIMEOUT);
+                out.put("status", AgentRuntime.ST_TOTAL_TIMEOUT);
+                out.put("timeout_kind", "total_timeout");
+                out.put("total_timeout_ms", totalTimeoutMs);
+                out.put("error", "动作已执行，但超过技能总超时上限 " + totalTimeoutMs + "ms（终态校验期间）");
+            } else {
+                out.put("final_status", "SKILL_VERIFIER_FAILED");
+                out.put("status", "SKILL_VERIFIER_FAILED");
+                out.put("error", "技能 " + skillId + " 终态校验（verifier）未通过：" + detail);
+                out.put("replan_hint", "技能 verifier 终态条件未满足（detail=" + detail
+                        + "）：动作已执行完毕但页面未达到目标状态，请依据 current_state 重新观察后再决定后续动作；"
+                        + "若涉及副作用，请先向用户确认再继续，不要直接重放。");
+                PerceptionProvider.Snapshot snap = safeSnapshot(display);
+                if (snap != null) out.put("current_state", snap.toJson());
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     private PerceptionProvider.Snapshot safeSnapshot(int display) {
@@ -1935,7 +2113,9 @@ public final class McpCore {
                 .append(" 步，参数 ").append(skill.optJSONArray("params") == null ? "[]" : skill.optJSONArray("params").toString())
                 .append("，版本 v").append(saved == null ? 1 : saved.optInt("version", 1))
                 .append("，重放上限 ").append(maxR)
-                .append("，熔断阈值 ").append(maxF);
+                .append("，熔断阈值 ").append(maxF)
+                .append("，失败恢复 ").append(saved == null ? "replan"
+                        : saved.optString("fallback_on_failure", "replan"));
         if (saved != null && saved.optBoolean("redacted", false)) {
             sb.append("，已脱敏");
         }

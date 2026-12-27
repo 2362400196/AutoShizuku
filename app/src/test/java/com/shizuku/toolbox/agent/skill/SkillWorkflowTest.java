@@ -329,6 +329,8 @@ public class SkillWorkflowTest {
         assertEquals(60000, rec.getInt("total_timeout_ms"));
         assertEquals(20, rec.getInt("max_replays"));
         assertEquals(2, rec.getInt("max_fail_streak"));
+        // 未配置 fallback 时默认 replan（运行时据此决定是否继续自动重新规划）
+        assertEquals("replan", rec.getString("fallback_on_failure"));
         JSONObject schemaOut = rec.getJSONObject("input_schema");
         assertTrue(schemaOut.has("properties"));
         assertEquals("{app}", rec.getJSONObject("verify").getString("foreground_package"));
@@ -338,5 +340,42 @@ public class SkillWorkflowTest {
         assertFalse(rec.has("precondition"));
         assertFalse(rec.has("auto_reset_retry"));
         assertTrue(rec.getString("notes").contains("skill-package " + SkillTestFixtures.SKILL_ID + "@1.0.0"));
+    }
+
+    @Test
+    public void toSkillRecordCarriesFallbackAbort() throws Exception {
+        JSONObject wfJson = SkillTestFixtures.workflow()
+                .put("fallback", new JSONObject().put("on_failure", "abort"));
+        SkillWorkflow wf = SkillWorkflow.parse(wfJson);
+        SkillManifest m = SkillManifest.parse(SkillTestFixtures.manifest());
+        SkillInputSchema schema = SkillInputSchema.parse(SkillTestFixtures.schema());
+        JSONObject rec = wf.toSkillRecord(m, schema, SkillTestFixtures.verifier());
+        assertEquals("abort", rec.getString("fallback_on_failure"));
+    }
+
+    @Test
+    public void parseRejectsInvalidFallbackOnFailure() {
+        JSONObject wfJson;
+        try {
+            wfJson = SkillTestFixtures.workflow()
+                    .put("fallback", new JSONObject().put("on_failure", "retry"));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        expectInvalid(wfJson, "SKILL_WORKFLOW_INVALID");
+    }
+
+    @Test
+    public void parseRejectsAbortWithAutoResetRetry() {
+        JSONObject wfJson;
+        try {
+            wfJson = SkillTestFixtures.workflow()
+                    .put("fallback", new JSONObject()
+                            .put("on_failure", "abort")
+                            .put("auto_reset_retry", true));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+        expectInvalid(wfJson, "SKILL_WORKFLOW_INVALID");
     }
 }
