@@ -262,6 +262,8 @@ public final class AgentModels {
         public boolean stateVersionProvided = false;
         /** 可选：计划基于的状态指纹（state_hash），提供时与版本一并校验 */
         public String basedOnStateHash = "";
+        /** 可选：任务类型标签（APERT Runtime P5，仅用于指标分组统计，不参与执行/安全判定） */
+        public String taskType = "";
 
         public int totalTimeoutMs() {
             int sum = 0;
@@ -310,6 +312,7 @@ public final class AgentModels {
             }
         }
         plan.basedOnStateHash = root.optString("based_on_state_hash", "").trim();
+        plan.taskType = RuntimeMetrics.sanitizeTaskType(root.optString("task_type", ""));
         JSONArray actions = root.optJSONArray("actions");
         if (actions == null || actions.length() == 0) {
             throw new ProtocolException("计划缺少 actions 数组（至少一个动作）");

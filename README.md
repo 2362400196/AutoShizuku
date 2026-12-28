@@ -73,6 +73,13 @@
   - **禁止无限切模式**：同一页面状态选择结果确定、不随一次失败自动轮换策略；恢复受任务级预算约束（同一 `task_id` 跨重规划累计最多 3 次，成功清零），预算耗尽或总 deadline 到期即拒绝继续恢复并返回原因；耗尽后新计划直接返回 `RECOVERY_LIMIT_EXCEEDED`（`recovery_budget_exhausted=true`、`recovery_limit_hint`）
   - **接入真实调用链**：每步派发前选择策略并把 `strategy`/`strategy_reason` 写入 `StepResult`、`step_results`、`TraceRecorder.Step`、`action`/`step_result` 审计与 `strategy_selected` 审计；`execute_plan` 结果返回 `recovery_count`/`recovery_required`；副作用动作恢复时保留副作用保护（授权确认不降级）
   - **单测**：新增 `ExecutionStrategyTest` 11 例（native 优先/非法包名降级/语义首选/语义不足升级 vision/恢复预算内允许/预算耗尽与 deadline 拒绝/单次失败不轮换策略/动作分类/null 安全恢复预算生命周期/决策与步级 JSON），全量 217 例 0 失败
+- **性能指标与 Trace（v1.39，APERT Runtime 性能与可靠性改造 P5）**：`RuntimeMetrics` 升级为 task/step 两级、`trace_id` 贯穿（模型/规划 → 感知 → 派发 → 事件等待 → 验证 → 恢复 → 步骤明细）：
+  - **12 项指标**：`task_total_latency_ms / planning_latency_ms / model_call_count / snapshot_latency_ms / ui_tree_latency_ms / dispatch_latency_ms / event_wait_latency_ms / verification_latency_ms / replan_count / recovery_count / task_success_rate / uncertain_side_effect_count`，均给出 count/total/avg 与 P50/P90/P95（保留旧字段 `tasks_total / success_rate / task_p50_ms / task_p95_ms / action_avg_ms` 等兼容）
+  - **单调时钟**：所有耗时改用 `SystemClock.uptimeMillis()`（总耗时、审计 `total_ms`、任务状态 `total_ms`、`TaskIsland` 同步改为单调时钟差值；时间戳字段仍为墙上时钟仅作绝对定位）
+  - **真实调用链接入**：感知耗时在 `PerceptionProvider.snapshotLight()` 内按命中（近 0）/重建记录并单列控件树采集耗时；派发耗时在 `AgentRuntime` 实际 `dispatcher.dispatch` 返回处记录（含每次重试尝试）；事件等待耗时由 `EventWaiter.finish()` 记录（动作 settle / wait_until / 后置验证等待）；验证耗时含步骤后置条件与 `completion` 终态验证；`planning_latency_ms` 为设备端观测的最近一次 `agent_get_state` 到本次 `execute_plan` 间隔，`model_call_count` 按每次计划提交记 1（技能重放不调用模型记 0）；任务可按计划可选 `task_type` 或按动作组合推断（`app_launch / ui_flow / text_input / message_send / wait / confirmation / general`）
+  - **分组与关联**：`agent_metrics` 返回 `groups.by_task_type / by_device_model / by_android_version`（各含成功率、耗时 P50/P90/P95、模型调用/恢复/不确定副作用计数）与 `recent_tasks`（按 `trace_id` 汇总任务级全部计数与步骤明细）；`execute_plan` 结果新增 `runtime_metrics`（与 `task_end`/`perception_stats`/`step_result` 审计、`TraceRecorder`、轨迹录制摘要同一 `trace_id`）；`agent_metrics action=reset` 同步清空全部新旧统计
+  - **单测**：新增 `RuntimeMetricsTest` 15 例（单调时钟总耗时、12 项指标与 trace 关联、P50/P90/P95、样本窗口截断但计数不丢、按任务类型/设备型号/Android 版本分组、8 线程并发无损、线程上下文不串任务、规划间隔武装/消费一次与过期窗口、提前失败计入成功率、任务外记录只入全局、步骤状态与策略分布、旧字段兼容与重置、task_type 清洗），全量 232 例 0 失败
+  - **Benchmark**：见 `docs/APERT_Runtime_Benchmark.md`（Baseline/Candidate 对比、设备环境、成功率与限制说明）
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -175,7 +182,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例 + v1.37 感知分层缓存 PerceptionCache 15 例 + v1.38 自适应执行策略 ExecutionStrategySelector 11 例，共 217 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例 + v1.37 感知分层缓存 PerceptionCache 15 例 + v1.38 自适应执行策略 ExecutionStrategySelector 11 例 + v1.39 性能指标与 Trace RuntimeMetrics 15 例，共 232 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

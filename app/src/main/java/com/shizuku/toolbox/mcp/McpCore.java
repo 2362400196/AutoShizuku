@@ -646,7 +646,7 @@ public final class McpCore {
             + "},"
             + "{"
             + "  \"name\": \"agent_metrics\","
-            + "  \"description\": \"端到端运行指标：任务总数/成功/失败/取消、成功率、任务耗时 P50/P95、动作/验证/等待平均耗时、MCP 往返次数、截图次数、DEVICE_BUSY/STALE_PLAN/NEED_CONFIRMATION/确认结果/重规划事件/技能重放次数。可选 action=reset 重置统计。\","
+            + "  \"description\": \"端到端运行指标（task/step 两级，trace_id 贯穿）：12 项指标 task_total_latency_ms / planning_latency_ms / model_call_count / snapshot_latency_ms / ui_tree_latency_ms / dispatch_latency_ms / event_wait_latency_ms / verification_latency_ms / replan_count / recovery_count / task_success_rate / uncertain_side_effect_count，均用单调时钟并给出 P50/P90/P95；groups 按任务类型(task_type)/设备型号/Android 版本分组的成功率与耗时分布；recent_tasks 按 trace_id 关联模型调用/感知/派发/等待/验证/恢复与步骤明细；同时保留旧字段（tasks_total/success_rate/task_p50_ms/task_p95_ms/action_count 等）兼容。可选 action=reset 重置统计。\","
             + "  \"inputSchema\": {"
             + "    \"type\": \"object\","
             + "    \"properties\": {"
@@ -1490,7 +1490,14 @@ public final class McpCore {
         }
         int display = displayIdFromArgs(args);
         boolean saveInputText = args.optBoolean("save_input_text", false);
-        return formatPlanResult(executePlanJson(planJson, display, saveInputText));
+        // APERT Runtime P5：本次计划提交对应一次外部规划（model_call_count=1），
+        // 规划耗时用最近一次 agent_get_state 到本次提交的间隔估算（planning_latency_ms）
+        RuntimeMetrics.armPlanningFromState();
+        try {
+            return formatPlanResult(executePlanJson(planJson, display, saveInputText));
+        } finally {
+            RuntimeMetrics.clearPendingPlanning();
+        }
     }
 
     /** 计划执行公共路径：解析 → 执行 → 成功自动录制脱敏轨迹。agent_execute_plan 与 agent_skill_run 共用 */
@@ -1536,6 +1543,12 @@ public final class McpCore {
                 JSONObject rec = TrajectoryStore.get().recordRun(planJson, saveInputText);
                 if (rec != null && rec.length() > 0) {
                     JSONObject brief = new JSONObject();
+                    // APERT Runtime P5：轨迹录制摘要携带同一 trace_id，保证执行结果/Trace/Audit/Metrics/Trajectory 标识一致
+                    String recTraceId = out.optString("trace_id", "");
+                    if (!recTraceId.isEmpty()) {
+                        brief.put("trace_id", recTraceId);
+                        rec.put("trace_id", recTraceId);
+                    }
                     brief.put("skill_id", rec.optString("skill_id", ""));
                     brief.put("saved", rec.optBoolean("saved", false));
                     brief.put("redacted", rec.optBoolean("redacted", true));
@@ -2627,6 +2640,11 @@ public final class McpCore {
         sb.append("uncertain 动作列在 uncertain_actions，必须先用 agent_get_state 核实是否已生效，不要直接重放；");
         sb.append("命中应用级护栏 user_only 会返回 NEEDS_USER（needs_user/handoff_hint），请交还用户手动完成。");
         content.put(textObject(sb.toString()));
+        // APERT Runtime P5：登记状态服务时刻，供下一次 execute_plan 估算外部规划耗时（planning_latency_ms）
+        try {
+            RuntimeMetrics.noteStateServed();
+        } catch (Throwable ignored) {
+        }
         return content;
     }
 

@@ -71,6 +71,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **策略选择**：`native`（系统 Intent/已授权 API，优先；`launch_app` 校验包名）→ `semantic`（无障碍控件树可用，UI 首选）→ `vision`（语义不足时升级截图/OCR 坐标模式）→ `recovery`（页面偏离/前置后置失败/不确定副作用时重新感知定位规划）；每步选择的 `strategy`/`strategy_reason` 写入 `step_results`、Trace 与 `action`/`step_result`/`strategy_selected` 审计。
 > - **恢复预算**：同一 `task_id` 累计最多 3 次恢复（成功清零），预算耗尽或总 deadline 到期拒绝恢复；耗尽后新计划返回 `final_status=RECOVERY_LIMIT_EXCEEDED`（`recovery_budget_exhausted=true`）；`execute_plan` 结果新增 `recovery_count`/`recovery_required`；不随一次失败自动轮换策略，副作用动作恢复不降级确认授权。
 > - **单测**：新增 `ExecutionStrategyTest` 11 例，全量 217 例 0 失败。
+>
+> **v1.39 性能指标与 Trace RuntimeMetrics（APERT Runtime 性能与可靠性改造 P5）**
+> - **task/step 两级 + trace_id 贯穿**：12 项指标 `task_total_latency_ms / planning_latency_ms / model_call_count / snapshot_latency_ms / ui_tree_latency_ms / dispatch_latency_ms / event_wait_latency_ms / verification_latency_ms / replan_count / recovery_count / task_success_rate / uncertain_side_effect_count`，全部耗时用单调时钟（`uptimeMillis`），输出 count/total/avg 与 P50/P90/P95；旧字段（`tasks_total / success_rate / task_p50_ms / task_p95_ms / action_avg_ms` 等）保持兼容。
+> - **真实调用链接入**：`PerceptionProvider` 记录快照/控件树耗时；`AgentRuntime` 在真实派发返回处记录 dispatch 耗时（含重试尝试）、完成条件验证耗时、恢复计数并写入 `runtime_metrics`；`EventWaiter` 记录事件/条件等待耗时；`planning_latency_ms` 取最近一次 `agent_get_state` 到本次 `execute_plan` 的间隔，`model_call_count` 每次计划提交记 1（技能重放 0）；计划可选 `task_type`，未提供时按动作组合推断。
+> - **分组与标识一致**：`agent_metrics` 新增 `groups.by_task_type / by_device_model / by_android_version` 与 `recent_tasks`（按 `trace_id` 汇总任务指标与步骤明细）；`execute_plan` 结果、`TraceRecorder`、`AuditLog`（`task_end`/`perception_stats`/`step_result`）、轨迹录制摘要使用同一 `trace_id`。
+> - **单测**：新增 `RuntimeMetricsTest` 15 例，全量 232 例 0 失败。
 
 ## 1. 快速开始
 

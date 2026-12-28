@@ -78,12 +78,16 @@ public final class PerceptionProvider {
         if (hit instanceof Snapshot) {
             // 缓存命中：返回保留原版本号/采集时间的不可变副本，不修改缓存对象，同步登记 hash 历史
             Snapshot s = ((Snapshot) hit).copy();
+            // P5：命中只消耗一次极短的缓存查找耗时（snapshot_latency_ms），不重建控件树
+            RuntimeMetrics.recordPerception(android.os.SystemClock.uptimeMillis() - now, 0, false);
             rememberHash(s.stateVersion, s.stateHash);
             return s;
         }
         Snapshot s = display > 0
                 ? buildVirtualSnapshotLayered(now, windowEpoch, ocrGen)
                 : buildSnapshotLayered(now, windowEpoch, ocrGen);
+        // P5：记录本次感知耗时（快照总耗时 + 控件树采集耗时），关联当前任务 trace
+        RuntimeMetrics.recordPerception(s.captureMs, s.uiTreeMs, s.uiTreeCaptured);
         assignVersion(s);
         layers.putSemantic(s.copy(), now, epoch, windowEpoch, semGen);
         rememberHash(s.stateVersion, s.stateHash);
@@ -219,6 +223,9 @@ public final class PerceptionProvider {
         public List<String> editableTexts = new ArrayList<>();     // 输入框当前内容
         public int nodeCount;
         public long captureMs;
+        /** APERT Runtime P5：控件树采集耗时（仅语义层实际采集时有效）与是否采集了控件树 */
+        public long uiTreeMs;
+        public boolean uiTreeCaptured;
         /** 页面内容指纹：前台包名 + 可见文本（Phase 7 变更检测） */
         public String stateHash = "";
         /** 采集时间（单调时钟 uptimeMillis；缓存命中保持原始采集时间，不随读取刷新） */
@@ -253,6 +260,8 @@ public final class PerceptionProvider {
             c.editableTexts = new ArrayList<>(editableTexts);
             c.nodeCount = nodeCount;
             c.captureMs = captureMs;
+            c.uiTreeMs = uiTreeMs;
+            c.uiTreeCaptured = uiTreeCaptured;
             c.stateHash = stateHash;
             return c;
         }
@@ -379,9 +388,12 @@ public final class PerceptionProvider {
         Snapshot s = new Snapshot();
         s.display = display;
         s.capturedAt = now;
+        long treeT0 = android.os.SystemClock.uptimeMillis();
         PerceptionCache.recordUiTree();
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
+            s.uiTreeMs = android.os.SystemClock.uptimeMillis() - treeT0;
+            s.uiTreeCaptured = true;
             s.a11yConnected = false;
             s.a11yEmpty = true;
             s.foregroundPackage = foregroundPackageFallback();
@@ -400,6 +412,8 @@ public final class PerceptionProvider {
         } finally {
             root.recycle();
         }
+        s.uiTreeMs = android.os.SystemClock.uptimeMillis() - treeT0;
+        s.uiTreeCaptured = true;
         // 控件树只有根节点/空节点（微信等屏蔽无障碍的应用）：页面并非空白，改用屏幕 OCR 兜底
         if (s.nodeCount <= 1) {
             s.a11yEmpty = true;
@@ -576,6 +590,8 @@ public final class PerceptionProvider {
         s.display = display;
         s.capturedAt = now;
         s.a11yConnected = false;
+        s.uiTreeCaptured = false;
+        s.uiTreeMs = 0L;
         s.foregroundPackage = foregroundPackageVirtual(display);
         s.foregroundWindow = foregroundWindowVirtual(display);
         applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);

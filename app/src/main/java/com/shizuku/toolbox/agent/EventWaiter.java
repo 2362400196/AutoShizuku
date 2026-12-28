@@ -391,6 +391,8 @@ public final class EventWaiter {
             M_FALLBACK_USED.incrementAndGet();
         }
         M_WAIT_MS.addAndGet(Math.max(0L, waitedMs));
+        // APERT Runtime P5：事件/条件等待耗时关联到当前任务 trace（event_wait_latency_ms）
+        RuntimeMetrics.recordEventWait(waitedMs);
         return new WaitResult(status, waitedMs, events, fallbackUsed, detail);
     }
 

@@ -94,6 +94,12 @@ public final class AgentRuntime {
         this.verifier = new Verifier(evaluator, perception);
         AuditLog.init(appContext);
         TrajectoryStore.init(appContext);
+        try {
+            String vn = appContext.getPackageManager()
+                    .getPackageInfo(appContext.getPackageName(), 0).versionName;
+            RuntimeMetrics.noteAppVersion(vn);
+        } catch (Throwable ignored) {
+        }
     }
 
     // ------------------------------------------------------------ 任务状态查询
@@ -326,6 +332,49 @@ public final class AgentRuntime {
      * 防重放登记交给原子 PlanReplayGuard.claim（检查与登记合并，无竞态）。
      */
 
+    /** APERT Runtime P5：任务类型标签（计划显式 task_type 优先；否则按动作组合推断，仅用于指标分组统计） */
+    private static String resolveTaskType(AgentModels.ActionPlan plan) {
+        if (plan == null) return "general";
+        String explicit = RuntimeMetrics.sanitizeTaskType(plan.taskType);
+        if (!explicit.isEmpty()) return explicit;
+        boolean launch = false, input = false, submit = false, ui = false, wait = false, confirm = false;
+        for (AgentModels.Action a : plan.actions) {
+            if (a.type == null) continue;
+            switch (a.type) {
+                case "launch_app":
+                    launch = true;
+                    break;
+                case "input_text":
+                    input = true;
+                    if (a.argBool("submit", false)) submit = true;
+                    break;
+                case "click_node":
+                case "long_click_node":
+                case "tap":
+                case "long_press":
+                case "swipe":
+                case "scroll":
+                    ui = true;
+                    break;
+                case "wait_until":
+                    wait = true;
+                    break;
+                case "request_confirmation":
+                    confirm = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (input && submit) return "message_send";
+        if (input) return "text_input";
+        if (launch && !ui && !input) return "app_launch";
+        if (ui || input) return "ui_flow";
+        if (wait) return "wait";
+        if (confirm) return "confirmation";
+        return "general";
+    }
+
     // ------------------------------------------------------------ 主流程
 
     public JSONObject executePlan(AgentModels.ActionPlan plan) throws Exception {
@@ -362,6 +411,11 @@ public final class AgentRuntime {
         trace.traceId = traceId;
         final String planId = plan.planId == null ? "" : plan.planId;
         final long startedAt = System.currentTimeMillis();
+        // APERT Runtime P5：单调时钟起点（耗时统计不用墙上时钟） + task/step 两级指标作用域（trace_id 贯穿）
+        final long startUptimeMs = android.os.SystemClock.uptimeMillis();
+        final String taskTypeLabel = resolveTaskType(plan);
+        RuntimeMetrics.beginTask(traceId, taskId, taskTypeLabel);
+        JSONObject taskMetricsSummary = null;
         final long uptimeDeadline = totalTimeoutBudgetMs > 0
                 ? android.os.SystemClock.uptimeMillis() + totalTimeoutBudgetMs : 0L;
         final java.util.function.BooleanSupplier timedOut = () -> uptimeDeadline > 0
@@ -422,6 +476,7 @@ public final class AgentRuntime {
                 AuditLog.write("task_already_running", new JSONObject().put("task_id", taskId)
                         .put("plan_id", planId).put("display_id", display));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", finalError);
                 o.put("replan_required", false);
                 return o;
@@ -464,6 +519,7 @@ public final class AgentRuntime {
                         .put("plan_id", planId).put("task_instance_id", instanceId)
                         .put("reason", e.getMessage()));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", e.getMessage());
                 if (plan.stateBindingError != null && !plan.stateBindingError.isEmpty()) {
                     o.put("expected_state_version", plan.basedOnStateVersion >= 0
@@ -506,6 +562,7 @@ public final class AgentRuntime {
                             .put("expected_state_version", plan.basedOnStateVersion)
                             .put("actual_state_version", s0.stateVersion));
                     JSONObject o = planResult(taskId, plan, finalStatus, results, s0, display, instanceId);
+                    o.put("trace_id", traceId);
                     o.put("error", finalError);
                     o.put("expected_state_version", plan.basedOnStateVersion);
                     o.put("actual_state_version", s0.stateVersion);
@@ -565,6 +622,7 @@ public final class AgentRuntime {
                         .put("plan_id", planId).put("display_id", display)
                         .put("reason", "legacy plan has non-low-risk actions"));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", finalError);
                 o.put("legacy_no_state_binding", true);
                 o.put("replan_required", true);
@@ -579,6 +637,7 @@ public final class AgentRuntime {
                         .put("task_id", taskId).put("plan_id", planId)
                         .put("actions", handoff).put("phase", "precheck"));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", finalError);
                 o.put("needs_user", handoff);
                 o.put("handoff_hint", handoffHint());
@@ -630,6 +689,7 @@ public final class AgentRuntime {
                         .put("model_confirmed_ignored", plan.confirmed)
                         .put("actions", pending));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("pending_confirmations", pending);
                 o.put("device_approval_required", true);
                 o.put("confirm_hint", "以上动作需要逐条确认（设备端 RiskPolicy 判定）：已在手机端弹出确认卡片/通知。"
@@ -663,6 +723,7 @@ public final class AgentRuntime {
                             .put("plan_id", planId).put("task_instance_id", instanceId));
                 }
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", finalError);
                 if (capacityExceeded) {
                     o.put("replay_guard_capacity_exceeded", true);
@@ -684,6 +745,7 @@ public final class AgentRuntime {
                         .put("plan_id", planId).put("display_id", display)
                         .put("running_task_id", owner));
                 JSONObject o = planResult(taskId, plan, finalStatus, results, s0, display, instanceId);
+                o.put("trace_id", traceId);
                 o.put("error", finalError);
                 o.put("running_task_id", owner);
                 o.put("display_id", display);
@@ -1110,6 +1172,10 @@ public final class AgentRuntime {
                             outcome.dispatchThrew = true;
                             throw e;
                         }
+                        // APERT Runtime P5：动作派发耗时（派发请求 → 设备接口返回，不含等待与验证）
+                        if (dr != null) {
+                            RuntimeMetrics.recordDispatch(dr.durationMs);
+                        }
                         if (decision.sideEffect && "TIMEOUT".equals(dr.status)) {
                             // 派发超时 ≠ 动作未发生：有副作用动作显式记为 UNCERTAIN，不自动重试
                             dr.effectStatus = ActionDispatcher.EFFECT_UNCERTAIN;
@@ -1474,6 +1540,8 @@ public final class AgentRuntime {
                 @Override
                 public void onStepRecorded(BatchExecutionContext ctx, int index,
                                            AgentModels.Action a, StepResult sr) {
+                    // APERT Runtime P5：step 级指标（状态/策略分布 + 步骤明细，关联当前任务 trace）
+                    RuntimeMetrics.recordStep(sr);
                     if (curStep != null) {
                         curStep.actionDigest = sr.actionDigest;
                         curStep.errorCode = sr.errorCode;
@@ -1547,7 +1615,9 @@ public final class AgentRuntime {
             // ---- 8) completion 验证
             if (ST_SUCCESS.equals(finalStatus) && plan.completion != null
                     && !plan.completion.isEmpty()) {
+                long compT0 = android.os.SystemClock.uptimeMillis();
                 Verifier.VerifyResult comp = verifier.verifyWait(plan.completion, 5000, 300, cancelled);
+                RuntimeMetrics.recordVerify(android.os.SystemClock.uptimeMillis() - compT0);
                 if (!comp.success) {
                     if (timedOut.getAsBoolean() && !cancelFlag.get()) {
                         finalStatus = ST_TOTAL_TIMEOUT;
@@ -1560,6 +1630,8 @@ public final class AgentRuntime {
                 }
             }
         } finally {
+            // APERT Runtime P5：总耗时统一用单调时钟（uptimeMillis），不用墙上时钟差值
+            final long totalUptimeMs = Math.max(0L, android.os.SystemClock.uptimeMillis() - startUptimeMs);
             // APERT Runtime P3：记录本任务感知验收计数（snapshot_count/ui_tree_count/screenshot_count/ocr_count）
             // 并结束任务作用域清空缓存（敏感文本不长期驻留、不跨任务复用）
             try {
@@ -1576,6 +1648,9 @@ public final class AgentRuntime {
                 perceptionStats.put("ocr_count", ocrCount);
                 perceptionStats.put("cache_hits", cacheHits);
                 perceptionStats.put("cache_misses", cacheMisses);
+                // P5：同一份计数关联到本 trace 的任务指标摘要
+                RuntimeMetrics.attachPerceptionCounts(traceId, snapshotCount, uiTreeCount,
+                        screenshotCount, ocrCount, cacheHits, cacheMisses);
                 AuditLog.write("perception_stats", new JSONObject()
                         .put("task_id", taskId).put("trace_id", traceId)
                         .put("snapshot_count", snapshotCount)
@@ -1602,7 +1677,7 @@ public final class AgentRuntime {
                         putQuiet(taskRec, "final_status", finalStatus);
                         putQuiet(taskRec, "cancellable", false);
                         putQuiet(taskRec, "updated_at", System.currentTimeMillis());
-                        putQuiet(taskRec, "total_ms", System.currentTimeMillis() - startedAt);
+                        putQuiet(taskRec, "total_ms", totalUptimeMs);
                         if (finalError != null) {
                             putQuiet(taskRec, "error", finalError);
                         }
@@ -1614,8 +1689,8 @@ public final class AgentRuntime {
                 AgentConfirmation.cancelAllForTask(taskId);
                 PlanApproval.revokeTask(taskId);
                 ActionGrants.revokeTask(taskId);
-                RuntimeMetrics.recordTask(finalStatus, System.currentTimeMillis() - startedAt);
-                TaskIsland.taskEnd(appContext, finalStatus, System.currentTimeMillis() - startedAt, finalError);
+                RuntimeMetrics.recordTask(finalStatus, totalUptimeMs);
+                TaskIsland.taskEnd(appContext, finalStatus, totalUptimeMs, finalError);
                 if (!("SUCCESS".equals(finalStatus) || "CANCELLED".equals(finalStatus)
                         || "TASK_CANCELLED".equals(finalStatus))) {
                     RuntimeMetrics.recordReplan();
@@ -1639,6 +1714,8 @@ public final class AgentRuntime {
                         ExecutionStrategySelector.Decision rdec = ExecutionStrategySelector.select(rctx);
                         if (rdec.allowed) {
                             recoveryCountFinal = ExecutionStrategySelector.recordRecovery(taskId);
+                            // P5：本地恢复流程计数（recovery_count）
+                            RuntimeMetrics.recordRecovery(1);
                         } else {
                             recoveryCountFinal = recoveryPriorAtStart;
                             recoveryBudgetExhausted = true;
@@ -1657,6 +1734,11 @@ public final class AgentRuntime {
                     }
                 } catch (Throwable ignored) {
                 }
+            }
+            // APERT Runtime P5：结束任务级指标（单调时钟总耗时；replan/recovery/感知计数已在此前写入）
+            try {
+                taskMetricsSummary = RuntimeMetrics.endTask(traceId, finalStatus);
+            } catch (Throwable ignored) {
             }
             if (instanceRegistered) {
                 // 仅释放本实例占位（外部 task_id 全局唯一，实例结束即释放，避免误删其他实例）
@@ -1712,8 +1794,25 @@ public final class AgentRuntime {
                         .put("plan_id", planId).put("trace_id", traceId)
                         .put("final_status", finalStatus)
                         .put("display_id", display)
-                        .put("total_ms", System.currentTimeMillis() - startedAt)
+                        .put("task_type", taskTypeLabel)
+                        .put("total_ms", totalUptimeMs)
+                        .put("total_latency_ms", totalUptimeMs)
                         .put("legacy_no_state_binding", legacyNoBinding);
+                if (taskMetricsSummary != null && taskMetricsSummary.length() > 0) {
+                    auditEnd.put("planning_latency_ms", taskMetricsSummary.optLong("planning_latency_ms", 0L))
+                            .put("model_call_count", taskMetricsSummary.optLong("model_call_count", 0L))
+                            .put("replan_count", taskMetricsSummary.optLong("replan_count", 0L))
+                            .put("recovery_count", taskMetricsSummary.optLong("recovery_count", 0L))
+                            .put("uncertain_side_effect_count",
+                                    taskMetricsSummary.optLong("uncertain_side_effect_count", 0L))
+                            .put("snapshot_count", taskMetricsSummary.optLong("snapshot_count", 0L))
+                            .put("ui_tree_count", taskMetricsSummary.optLong("ui_tree_count", 0L))
+                            .put("dispatch_latency_ms", taskMetricsSummary.optLong("dispatch_latency_ms", 0L))
+                            .put("event_wait_latency_ms",
+                                    taskMetricsSummary.optLong("event_wait_latency_ms", 0L))
+                            .put("verification_latency_ms",
+                                    taskMetricsSummary.optLong("verification_latency_ms", 0L));
+                }
                 if (finalError != null) {
                     auditEnd.put("error", finalError);
                 }
@@ -1736,6 +1835,10 @@ public final class AgentRuntime {
         }
         if (perceptionStats.length() > 0) {
             out.put("perception_stats", perceptionStats);
+        }
+        if (taskMetricsSummary != null && taskMetricsSummary.length() > 0) {
+            // APERT Runtime P5：trace 关联的任务指标摘要（与 RuntimeMetrics.recent_tasks / task_end 审计一致）
+            out.put("runtime_metrics", taskMetricsSummary);
         }
         if (!bctx.stepResults.isEmpty()) {
             JSONArray stepArr = new JSONArray();
