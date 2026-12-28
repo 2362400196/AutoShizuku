@@ -46,6 +46,11 @@
   - **一次性授权绑定全部维度**：`ActionGrants.Binding(taskInstanceId, planFingerprint, taskId, planId, actionId, actionIndex, actionDigest)`，key 为长度前缀拼接后 SHA-256；`consume` 原子 `remove(k, g)` 单次消费（并发仅一个成功）；过期 / 摘要不符 / 跨任务实例 / 动作位置变化 / 参数变化 / 计划指纹变化均无法命中；TTL 上限 600 秒（默认 120 秒）
   - **任务实例复用窗口**：`ConfirmationService.reuseInstanceIdForTask` 仅在同一任务存在未结束 Pending（PENDING/GRANTING）或已确认未消费 Grant 且未过期时复用其 `task_instance_id`，保证用户确认后原样重发计划可命中绑定 Grant；其他任务/计划/动作/位置不能复用，消费/拒绝/撤销后恢复新实例；`AgentRuntime` 预检、授权消费与审计（`action_grant_consumed` / `grant_invalid` / `plan_action_approved` / `plan_action_denied`）接入同一 `Binding`，`PrivacySanitizer.SAFE_KEYS` 增加 `plan_fingerprint` / `action_index`
   - **单测与真机**：`ActionGrantsTest` 重写 9 例、新增 `ConfirmationServiceTest` 9 例（覆盖 8 个验收场景：仅设备确认签发、远程不可签发、全维度绑定、过期/上限、并发消费、并发重复响应、拒绝/撤销/过期不可签发、实例复用窗口），全量 148 例 0 失败；真机 31 项确认链路验证通过（NEED_CONFIRMATION → 卡片点允许/拒绝/远程取消 → 原样重发单次消费 → 跨任务/动作位置/参数变更不命中）
+- **防重放占位容量保护（v1.34，APERT Runtime 性能与可靠性改造 P0）**：`PlanReplayGuard` 修复「容量满时按最早 `expiresAt` 淘汰活跃记录」的缺陷（此前超过 256 条未过期记录会无条件删除最早的占位，可能使 `DISPATCHED`/`UNCERTAIN`/`COMPLETED` 计划失去防重放保护）：
+  - **只清理过期**：`claim` 仅通过 `purgeExpired`（基于 `created_at + ttl` 的明确过期时间）删除已过期记录，绝不再按时间淘汰任何未过期占位；`CLAIMED` 的回收只有 `releaseIfOwned`（owner 校验 + `CLAIMED` 状态 + 原子移除）与过期清理两条明确规则
+  - **明确容量错误**：清理过期后仍达容量上限（默认 256 条活跃记录）且目标指纹无活跃占位时，`claim` 返回新增的 `CAPACITY_EXCEEDED`；已有活跃占位仍优先返回 `DUPLICATE`；`AgentRuntime` 将容量失败映射为 `final_status=CAPACITY_EXCEEDED`（附 `replay_guard_capacity_exceeded=true`）并写审计 `plan_claim_rejected`（`reason=capacity_exceeded`），不进入执行、不占用 display、实例占位由 `finally` 正常释放
+  - **容量与登记原子**：`claim` 的「清理过期 → 重复判定 → 容量判定 → 写入」在同一临界区完成，并发下不超上限、不误删活跃记录；`releaseIfOwned`/`mark*` 保持 owner 比较与原子迁移，禁止 `COMPLETED`/`UNCERTAIN` 回退或释放
+  - **单测**：`PlanReplayGuardTest` 新增 7 例（容量满保护活跃 `DISPATCHED`/`UNCERTAIN`/`COMPLETED`、过期清理后新 claim 成功、活跃占满返回 `CAPACITY_EXCEEDED` 且已有指纹仍是 `DUPLICATE`、旧 owner release/mark 不影响新 owner、并发同指纹仅一个成功、非法状态迁移拒绝、并发容量不淘汰不超限），该测试类 18 例；全量 155 例 0 失败
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -148,7 +153,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例，共 148 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例，共 155 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

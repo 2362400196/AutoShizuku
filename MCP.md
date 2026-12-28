@@ -40,6 +40,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **并发/拒绝/过期/撤销语义**：同一 Pending 并发重复响应（含同时允许/拒绝）只有一次成功；拒绝、过期（`purgeExpired`）、远程取消（`agent_cancel_confirmation` → `revokeTask/revokeAction`）后旧 Pending 不能再签发；签发失败按拒绝处理并回收授权；待确认项查询与卡片描述永不返回 nonce。
 > - **任务实例复用窗口**：`reuseInstanceIdForTask` 只在本任务存在未结束 Pending 或已确认未消费 Grant（未过期）时复用其 `task_instance_id`，使「用户确认后原样重发」可命中绑定 Grant，其他任务/计划/动作不能复用；消费/拒绝/撤销后重新提交换新实例需重新确认。
 > - **审计与单测**：`plan_action_approved` / `plan_action_denied` / `plan_action_approve_failed` / `plan_approval_revoked` / `plan_approval_expired` / `action_grant_consumed` / `grant_invalid` 均带绑定字段（`task_instance_id` / `plan_fingerprint` / `action_index` / `action_digest`），`SAFE_KEYS` 放行 `plan_fingerprint` / `action_index`；新增 `ConfirmationServiceTest` 9 例 + `ActionGrantsTest` 重写 9 例，全量 148 例 0 失败；真机 31 项确认链路验证通过。
+>
+> **v1.34 防重放占位容量保护（APERT Runtime 性能与可靠性改造 P0）**
+> - **只清理过期、不淘汰活跃**：`PlanReplayGuard.claim` 先 `purgeExpired`（基于 `created_at + ttl` 的明确过期时间），不再按最早 `expiresAt` 无条件删除未过期记录；容量满时 `DISPATCHED` / `UNCERTAIN` / `COMPLETED` / `CLAIMED` 活跃占位全部保留，防重放保护不丢失。
+> - **明确容量错误**：清理过期后仍达到容量上限（默认 256 条活跃记录）且新指纹没有可覆盖的过期占位时，`claim` 返回 `CAPACITY_EXCEEDED`；`AgentRuntime` 返回 `final_status=CAPACITY_EXCEEDED`、`replay_guard_capacity_exceeded=true`，写审计 `plan_claim_rejected`（`reason=capacity_exceeded`），不执行计划、不占 display，由 `finally` 释放任务实例占位。已有活跃占位的指纹仍返回 `DUPLICATE_PLAN`（不因容量满误报容量错误）。
+> - **并发与状态机语义不变**：`claim` 的清理/重复判定/容量判定/写入在同一临界区完成（容量不超限、不误删活跃记录）；`releaseIfOwned` 仍为 owner 比较 + `CLAIMED` 状态 + 原子删除；禁止 `COMPLETED` / `UNCERTAIN` 回退为 `CLAIMED` 或释放。
+> - **单测**：`PlanReplayGuardTest` 新增 7 例覆盖上述场景（含并发容量抢槽、旧 owner release 不影响新 owner、非法迁移拒绝），该测试类 18 例；全量 155 例 0 失败。
 
 ## 1. 快速开始
 

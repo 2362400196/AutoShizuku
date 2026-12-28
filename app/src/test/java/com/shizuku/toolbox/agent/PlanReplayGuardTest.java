@@ -26,11 +26,13 @@ public class PlanReplayGuardTest {
     @Before
     public void setUp() throws Exception {
         PlanReplayGuard.clearAll();
+        PlanReplayGuard.resetCapacityForTest();
     }
 
     @After
     public void tearDown() throws Exception {
         PlanReplayGuard.clearAll();
+        PlanReplayGuard.resetCapacityForTest();
     }
 
     @Test
@@ -300,5 +302,256 @@ public class PlanReplayGuardTest {
                     d.optString("task_instance_id").startsWith("inst-new-"));
             assertEquals(PlanReplayGuard.STATE_CLAIMED, d.optString("state"));
         }
+    }
+
+    // ------------------------------------------------------------ P0 容量与活跃记录保护（7 项必增）
+
+    @Test
+    public void p0_capacityFullProtectsActiveDispatchedUncertainCompleted() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(3);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-cap-a", "inst-a", "task-a", 60_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-cap-a", "inst-a"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-cap-b", "inst-b", "task-b", 60_000L));
+        assertTrue(PlanReplayGuard.markUncertain("fp-cap-b", "inst-b"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-cap-c", "inst-c", "task-c", 60_000L));
+        assertTrue(PlanReplayGuard.markCompleted("fp-cap-c", "inst-c"));
+
+        assertEquals("容量满时新 claim 必须明确返回 CAPACITY_EXCEEDED",
+                PlanReplayGuard.CAPACITY_EXCEEDED,
+                PlanReplayGuard.claim("fp-cap-d", "inst-d", "task-d", 60_000L));
+
+        // 活跃记录一个都不能被淘汰或改状态
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-cap-a"));
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-cap-b"));
+        assertEquals(PlanReplayGuard.STATE_COMPLETED, PlanReplayGuard.stateOf("fp-cap-c"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-cap-a"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-cap-b"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-cap-c"));
+        assertEquals("inst-a", PlanReplayGuard.describe("fp-cap-a").optString("task_instance_id"));
+        assertEquals("inst-b", PlanReplayGuard.describe("fp-cap-b").optString("task_instance_id"));
+        assertEquals("inst-c", PlanReplayGuard.describe("fp-cap-c").optString("task_instance_id"));
+        assertEquals("未成功占位的新指纹不应被登记", "", PlanReplayGuard.stateOf("fp-cap-d"));
+        assertEquals(3, PlanReplayGuard.size());
+    }
+
+    @Test
+    public void p0_expiredPurgedThenNewClaimSucceeds() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(2);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-exp-1", "inst-1", "task-1", 10L));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-exp-2", "inst-2", "task-2", 60_000L));
+        Thread.sleep(40);
+        // 只清理过期记录（fp-exp-1），新指纹获得释放出的容量
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-exp-3", "inst-3", "task-3", 60_000L));
+        assertEquals("过期记录应被清理", "", PlanReplayGuard.stateOf("fp-exp-1"));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-exp-2"));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-exp-3"));
+        assertEquals(2, PlanReplayGuard.size());
+    }
+
+    @Test
+    public void p0_activeFullNewClaimReturnsCapacityExceededWhileExistingGetsDuplicate() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(2);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-full-1", "inst-1", "task-1", 60_000L));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-full-2", "inst-2", "task-2", 60_000L));
+        // 新指纹：活跃占满 → 明确容量错误
+        assertEquals(PlanReplayGuard.CAPACITY_EXCEEDED,
+                PlanReplayGuard.claim("fp-full-3", "inst-3", "task-3", 60_000L));
+        // 已存在的活跃指纹：仍按重复处理（不因容量满误报容量错误）
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-full-1", "inst-x", "task-1", 60_000L));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-full-1"));
+        assertEquals(2, PlanReplayGuard.size());
+    }
+
+    @Test
+    public void p0_oldOwnerReleaseAndMarkDoNotAffectNewOwner() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(8);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-owner", "inst-old", "task-owner", 10L));
+        Thread.sleep(40);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-owner", "inst-new", "task-owner", 60_000L));
+        // 旧 owner 的任何操作都不影响新 owner 的占位
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-owner", "inst-old"));
+        assertFalse(PlanReplayGuard.markDispatched("fp-owner", "inst-old"));
+        assertFalse(PlanReplayGuard.markCompleted("fp-owner", "inst-old"));
+        assertFalse(PlanReplayGuard.markUncertain("fp-owner", "inst-old"));
+        assertEquals("inst-new", PlanReplayGuard.describe("fp-owner").optString("task_instance_id"));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-owner"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-owner"));
+
+        // 新 owner 正常迁移后，旧 owner 仍无法释放/迁移
+        assertTrue(PlanReplayGuard.markDispatched("fp-owner", "inst-new"));
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-owner", "inst-old"));
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-owner"));
+    }
+
+    @Test
+    public void p0_concurrentClaimSameFingerprintOnlyOneSucceeds() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(32);
+        int n = 24;
+        ExecutorService pool = Executors.newFixedThreadPool(n);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(n);
+        AtomicInteger winners = new AtomicInteger();
+        AtomicInteger duplicates = new AtomicInteger();
+        AtomicInteger others = new AtomicInteger();
+        for (int i = 0; i < n; i++) {
+            final int idx = i;
+            pool.submit(() -> {
+                try {
+                    start.await();
+                    String r = PlanReplayGuard.claim("fp-cap-concurrent", "inst-" + idx, "task-cc", 60_000L);
+                    if (PlanReplayGuard.CLAIMED.equals(r)) {
+                        winners.incrementAndGet();
+                    } else if (PlanReplayGuard.DUPLICATE.equals(r)) {
+                        duplicates.incrementAndGet();
+                    } else {
+                        others.incrementAndGet();
+                    }
+                } catch (InterruptedException ignored) {
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+        start.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        pool.shutdownNow();
+        assertEquals("并发 claim 同一指纹只能有一个成功", 1, winners.get());
+        assertEquals(n - 1, duplicates.get());
+        assertEquals("不应出现容量错误或其它返回值", 0, others.get());
+        assertEquals(1, PlanReplayGuard.size());
+    }
+
+    @Test
+    public void p0_illegalStateTransitionsRejected() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(8);
+        // CLAIMED → DISPATCHED → COMPLETED 后禁止回退/降级
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-tr-a", "inst-a", "task-a", 60_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-tr-a", "inst-a"));
+        assertTrue(PlanReplayGuard.markCompleted("fp-tr-a", "inst-a"));
+        assertFalse("COMPLETED 不可回退 DISPATCHED/UNCERTAIN",
+                PlanReplayGuard.markDispatched("fp-tr-a", "inst-a"));
+        assertFalse("COMPLETED 不可标记 UNCERTAIN",
+                PlanReplayGuard.markUncertain("fp-tr-a", "inst-a"));
+        assertFalse("COMPLETED 不可释放", PlanReplayGuard.releaseIfOwned("fp-tr-a", "inst-a"));
+        assertEquals(PlanReplayGuard.STATE_COMPLETED, PlanReplayGuard.stateOf("fp-tr-a"));
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-tr-a", "inst-a", "task-a", 60_000L));
+
+        // UNCERTAIN 不可回退 DISPATCHED/CLAIMED，不可释放
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-tr-b", "inst-b", "task-b", 60_000L));
+        assertTrue(PlanReplayGuard.markUncertain("fp-tr-b", "inst-b"));
+        assertFalse("UNCERTAIN 不可回退 DISPATCHED",
+                PlanReplayGuard.markDispatched("fp-tr-b", "inst-b"));
+        assertFalse("UNCERTAIN 不可释放", PlanReplayGuard.releaseIfOwned("fp-tr-b", "inst-b"));
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-tr-b"));
+
+        // 过期占位被标记/释放时自动移除而非回退 CLAIMED
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-tr-c", "inst-c", "task-c", 10L));
+        Thread.sleep(40);
+        assertFalse(PlanReplayGuard.markDispatched("fp-tr-c", "inst-c"));
+        assertFalse(PlanReplayGuard.markCompleted("fp-tr-c", "inst-c"));
+        assertFalse(PlanReplayGuard.markUncertain("fp-tr-c", "inst-c"));
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-tr-c", "inst-c"));
+        assertEquals("过期记录不得存在", "", PlanReplayGuard.stateOf("fp-tr-c"));
+    }
+
+    @Test
+    public void p0_concurrentCapacityNeverEvictsActiveOrExceedsLimit() throws Exception {
+        PlanReplayGuard.setMaxEntriesForTest(4);
+        // 预置 4 条活跃记录（DISPATCHED / UNCERTAIN / COMPLETED / CLAIMED）
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-act-0", "i0", "t0", 60_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-act-0", "i0"));
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-act-1", "i1", "t1", 60_000L));
+        assertTrue(PlanReplayGuard.markUncertain("fp-act-1", "i1"));
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-act-2", "i2", "t2", 60_000L));
+        assertTrue(PlanReplayGuard.markCompleted("fp-act-2", "i2"));
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-act-3", "i3", "t3", 60_000L));
+
+        int n = 24;
+        ExecutorService pool = Executors.newFixedThreadPool(n);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(n);
+        AtomicInteger capacityErrors = new AtomicInteger();
+        AtomicInteger claimed = new AtomicInteger();
+        for (int i = 0; i < n; i++) {
+            final int idx = i;
+            pool.submit(() -> {
+                try {
+                    start.await();
+                    String r = PlanReplayGuard.claim("fp-new-" + idx, "in-" + idx, "tn-" + idx, 60_000L);
+                    if (PlanReplayGuard.CAPACITY_EXCEEDED.equals(r)) {
+                        capacityErrors.incrementAndGet();
+                    } else if (PlanReplayGuard.CLAIMED.equals(r)) {
+                        claimed.incrementAndGet();
+                    }
+                } catch (InterruptedException ignored) {
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+        start.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        pool.shutdownNow();
+        assertEquals("容量满时所有新 claim 必须失败", 0, claimed.get());
+        assertEquals(n, capacityErrors.get());
+        assertEquals("容量不得被突破", 4, PlanReplayGuard.size());
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-act-0"));
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-act-1"));
+        assertEquals(PlanReplayGuard.STATE_COMPLETED, PlanReplayGuard.stateOf("fp-act-2"));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-act-3"));
+
+        // 过期释放一个槽位后，并发新 claim 只有一个能拿到这个槽位，其余容量错误，活跃记录不受影响
+        PlanReplayGuard.clearAll();
+        PlanReplayGuard.setMaxEntriesForTest(2);
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-keep", "ik", "tk", 60_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-keep", "ik"));
+        assertEquals(PlanReplayGuard.CLAIMED, PlanReplayGuard.claim("fp-exp", "ie", "te", 10L));
+        Thread.sleep(40);
+        int m = 12;
+        ExecutorService pool2 = Executors.newFixedThreadPool(m);
+        CountDownLatch start2 = new CountDownLatch(1);
+        CountDownLatch done2 = new CountDownLatch(m);
+        AtomicInteger winners2 = new AtomicInteger();
+        AtomicInteger cap2 = new AtomicInteger();
+        for (int i = 0; i < m; i++) {
+            final int idx = i;
+            pool2.submit(() -> {
+                try {
+                    start2.await();
+                    String r = PlanReplayGuard.claim("fp-race-" + idx, "ir-" + idx, "tr-" + idx, 60_000L);
+                    if (PlanReplayGuard.CLAIMED.equals(r)) {
+                        winners2.incrementAndGet();
+                    } else if (PlanReplayGuard.CAPACITY_EXCEEDED.equals(r)) {
+                        cap2.incrementAndGet();
+                    }
+                } catch (InterruptedException ignored) {
+                } finally {
+                    done2.countDown();
+                }
+            });
+        }
+        start2.countDown();
+        assertTrue(done2.await(5, TimeUnit.SECONDS));
+        pool2.shutdownNow();
+        assertEquals("仅一个过期槽位被释放，只能有一个新 claim 成功", 1, winners2.get());
+        assertEquals(m - 1, cap2.get());
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-keep"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-keep"));
+        assertTrue(PlanReplayGuard.size() <= 2);
     }
 }

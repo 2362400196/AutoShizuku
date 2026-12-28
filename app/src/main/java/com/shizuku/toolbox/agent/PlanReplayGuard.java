@@ -27,6 +27,8 @@ public final class PlanReplayGuard {
 
     public static final String CLAIMED = "CLAIMED";
     public static final String DUPLICATE = "DUPLICATE";
+    /** 清理过期记录后占位表仍达到容量上限：明确失败，不淘汰任何未过期（活跃）记录 */
+    public static final String CAPACITY_EXCEEDED = "CAPACITY_EXCEEDED";
 
     /** 占位状态：已占位、尚未派发任何动作（可安全释放） */
     public static final String STATE_CLAIMED = "CLAIMED";
@@ -39,7 +41,16 @@ public final class PlanReplayGuard {
 
     /** 默认指纹保留期：10 分钟 */
     public static final long DEFAULT_TTL_MS = 10 * 60 * 1000L;
-    private static final int MAX_ENTRIES = 256;
+    /** 占位表默认容量上限（活跃未过期记录数）；不可通过淘汰活跃记录扩容 */
+    static final int DEFAULT_MAX_ENTRIES = 256;
+    private static volatile int maxEntries = DEFAULT_MAX_ENTRIES;
+    /**
+     * 容量判定与登记必须原子：claim 是唯一新增占位记录的路径，统一在此锁内完成
+     * 「清理过期 → 重复判定 → 容量判定 → 写入」，避免检查与插入之间的竞态。
+     * 现有的 releaseIfOwned / transition / purgeExpired 仍通过 ConcurrentHashMap 原子操作修改/删除，
+     * 它们只减少记录或改状态、不新增 key，因此不会突破容量上限。
+     */
+    private static final Object CLAIM_LOCK = new Object();
 
     private static final class Entry {
         final String taskInstanceId;
@@ -85,29 +96,57 @@ public final class PlanReplayGuard {
     /**
      * 原子占位：第一次（或旧占位已过期）返回 CLAIMED 并登记；否则返回 DUPLICATE（不覆盖原登记）。
      * 任何状态（CLAIMED/DISPATCHED/COMPLETED/UNCERTAIN）的未过期占位都会阻止再次 claim。
+     *
+     * 容量语义（P0）：只清理已过期记录（{@link #purgeExpired(long)}）；清理后仍达到容量上限时，
+     * 若本指纹没有可覆盖的过期占位，返回 {@link #CAPACITY_EXCEEDED} 且绝不删除/淘汰任何未过期记录
+     * （尤其是已派发 DISPATCHED / 结果不确定 UNCERTAIN / 已完成 COMPLETED 的活跃占位）。
+     * 已有活跃占位的指纹仍优先返回 DUPLICATE（不因容量满而误报容量错误）。
      */
     public static String claim(String fingerprint, String taskInstanceId, String taskId, long ttlMs) {
         if (fingerprint == null || fingerprint.isEmpty()) {
             return DUPLICATE;
         }
-        final long now = System.currentTimeMillis();
-        long ttl = ttlMs <= 0 ? DEFAULT_TTL_MS : ttlMs;
-        purgeExpired(now);
-        final Entry fresh = new Entry(taskInstanceId == null ? "" : taskInstanceId,
-                taskId == null ? "" : taskId, STATE_CLAIMED, now + ttl, now, 0L, 0L, now);
-        final String[] result = {DUPLICATE};
-        CLAIMS.compute(fingerprint, (k, prev) -> {
+        final long ttl = ttlMs <= 0 ? DEFAULT_TTL_MS : ttlMs;
+        final int cap = Math.max(1, maxEntries);
+        synchronized (CLAIM_LOCK) {
+            final long now = System.currentTimeMillis();
+            // 1) 仅清理已过期记录（基于明确 expiresAt = createdAt + ttl）
+            purgeExpired(now);
+            // 2) 活跃占位（任何状态）拒绝重复
+            Entry prev = CLAIMS.get(fingerprint);
             if (prev != null && prev.expiresAt > now) {
-                result[0] = DUPLICATE;
-                return prev;
+                return DUPLICATE;
             }
-            result[0] = CLAIMED;
-            return fresh;
-        });
-        if (CLAIMED.equals(result[0]) && CLAIMS.size() > MAX_ENTRIES) {
-            pruneOldest();
+            // 3) 清理过期后仍达到容量上限：明确失败，不淘汰活跃记录
+            if (prev == null && CLAIMS.size() >= cap) {
+                return CAPACITY_EXCEEDED;
+            }
+            // 4) 登记新占位（prev 只可能是已过期记录，会被覆盖）
+            Entry fresh = new Entry(taskInstanceId == null ? "" : taskInstanceId,
+                    taskId == null ? "" : taskId, STATE_CLAIMED, now + ttl, now, 0L, 0L, now);
+            CLAIMS.put(fingerprint, fresh);
+            return CLAIMED;
         }
-        return result[0];
+    }
+
+    /** 占位表当前记录数（含尚未清理的过期记录，仅用于测试/诊断） */
+    static int size() {
+        return CLAIMS.size();
+    }
+
+    /** 当前容量上限（仅用于测试/诊断） */
+    static int capacity() {
+        return maxEntries;
+    }
+
+    /** 仅供单测调整容量上限；生产默认 256 */
+    static void setMaxEntriesForTest(int max) {
+        maxEntries = Math.max(1, max);
+    }
+
+    /** 单测复原默认容量上限 */
+    static void resetCapacityForTest() {
+        maxEntries = DEFAULT_MAX_ENTRIES;
     }
 
     /**
@@ -270,20 +309,6 @@ public final class PlanReplayGuard {
             }
         }
         return n;
-    }
-
-    private static void pruneOldest() {
-        String oldestKey = null;
-        long oldest = Long.MAX_VALUE;
-        for (Map.Entry<String, Entry> me : CLAIMS.entrySet()) {
-            if (me.getValue().expiresAt < oldest) {
-                oldest = me.getValue().expiresAt;
-                oldestKey = me.getKey();
-            }
-        }
-        if (oldestKey != null) {
-            CLAIMS.remove(oldestKey);
-        }
     }
 
     public static void clearAll() {

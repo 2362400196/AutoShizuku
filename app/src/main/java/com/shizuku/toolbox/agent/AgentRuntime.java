@@ -601,13 +601,26 @@ public final class AgentRuntime {
             String claim = PlanReplayGuard.claim(fingerprint, instanceId, taskId,
                     PlanReplayGuard.DEFAULT_TTL_MS);
             if (!PlanReplayGuard.CLAIMED.equals(claim)) {
-                finalStatus = "DUPLICATE_PLAN";
-                finalError = "相同 task_id + plan_id + 动作序列的计划已提交过，防重放保护拒绝执行。"
-                        + "若是重试请新的 plan_id；若确需重放请改任一动作参数。";
-                AuditLog.write("plan_duplicate", new JSONObject().put("task_id", taskId)
-                        .put("plan_id", planId).put("task_instance_id", instanceId));
+                boolean capacityExceeded = PlanReplayGuard.CAPACITY_EXCEEDED.equals(claim);
+                finalStatus = capacityExceeded ? PlanReplayGuard.CAPACITY_EXCEEDED : "DUPLICATE_PLAN";
+                if (capacityExceeded) {
+                    // 占位表清理过期后仍满：明确失败，不淘汰任何活跃（DISPATCHED/UNCERTAIN/COMPLETED）记录
+                    finalError = "防重放占位表已达容量上限（仅清理过期记录，不淘汰活跃占位）："
+                            + "本次计划未开始执行，请稍后重试或先等待已有任务结束/过期。";
+                    AuditLog.write("plan_claim_rejected", new JSONObject().put("task_id", taskId)
+                            .put("plan_id", planId).put("task_instance_id", instanceId)
+                            .put("reason", "capacity_exceeded"));
+                } else {
+                    finalError = "相同 task_id + plan_id + 动作序列的计划已提交过，防重放保护拒绝执行。"
+                            + "若是重试请新的 plan_id；若确需重放请改任一动作参数。";
+                    AuditLog.write("plan_duplicate", new JSONObject().put("task_id", taskId)
+                            .put("plan_id", planId).put("task_instance_id", instanceId));
+                }
                 JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
                 o.put("error", finalError);
+                if (capacityExceeded) {
+                    o.put("replay_guard_capacity_exceeded", true);
+                }
                 return o;
             }
             replayFingerprint = fingerprint;
