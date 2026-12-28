@@ -371,3 +371,53 @@ JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug
   `MetricsContext` 已提供显式跨线程传递原语并测试；MCP 其他入口（如独立请求线程上的 `agent_get_state`）
   未绑定任务上下文时只计入全局总览，符合任务级隔离要求。
 - 真机并发任务与 OCR 冷启动下的指标表现需在 P4 真机 Benchmark 中按固定任务集验证并如实记录。
+
+---
+
+## P4：真机对照 Benchmark 与版本收口（v1.40.0）
+
+### 变更清单
+
+- `app/build.gradle`：`versionCode 62→63`、`versionName "1.39.0"→"1.40.0"`（本轮无功能代码改动，Candidate 即 P0-1/P0-2/P1/P2/P3 提交合入后的版本）。
+- 新增 `docs/APERT_Runtime_Benchmark_P4.md`：按任务书 §7.3 格式的 Baseline v1.39.0 vs Candidate v1.40.0 真机对照报告（设备/Android/Commit/版本/模型与网络配置、任务、轮次、P50/P90/P95、模型调用均值、截图/UI Tree/OCR 次数、派发/等待/验证耗时、成功率、失败分类、UNCERTAIN 副作用、Trace/日志、限制声明）。
+- 新增 `docs/APERT_Runtime_Benchmark_P4_data.csv`（283 数据行 = Baseline 150 + Candidate 133）与 `docs/benchmark_p4/` 下原始 JSONL 及采集日志（`bench_p4_baseline.jsonl`、`bench_p4_candidate.jsonl`、两份 `.log`）。
+
+### 实测结果摘要（真机 2602BRT18C / Android 17 / HyperOS OS4.0.5.0.XPLCNXM，固定脚本驱动、无真实 LLM）
+
+- Baseline（v1.39.0，`a08774e`）：5 任务 ×30 轮完成 150 行；成功 148/150（98.7%）。分任务成功率：① 30/30、② 28/30、③ 30/30、④ 30/30、⑤ 30/30。
+- Candidate（v1.40.0）：133 行（① 30、② 30、③ 30、④ 13、⑤ 30）；成功 125/133（94.0%；不含任务④ 117/120=97.5%）。分任务：① 30/30、② 29/30、③ 28/30、④ 8/13（中止）、⑤ 30/30。
+- 端到端墙钟（P50/P90/P95，ms）：
+  - ① Baseline 383/466/486，Candidate 388/402/405；
+  - ② Baseline 996/1210/1254，Candidate 1008/1152/1192；
+  - ③ Baseline 5120/5263/5280，Candidate 5033/7486/8813（通过样本 28 轮：5033/7486/7535；含 1 轮 40006ms 客户端超时与 7 轮 6.6–8.8s 长尾）；
+  - ④ Baseline 14718/15170/15591；Candidate 仅 13 行（15522/18431/19469），不完整不对比；
+  - ⑤ Baseline 2870/2881/2889，Candidate 2828/4192/5328（7/30 轮 >3.5s）。
+- 全部样本 `uncertain_side_effect_count=0`；任务⑤两版均 30/30 `REPLAN_REQUIRED`、`a3` 未派发、恢复 30/30；模型调用均值恒为 1（脚本每次计划提交记 1）。
+- 结论如实标注：**未观察到稳定时延收益，不宣称达到性能目标**；任务③/⑤长尾回归、任务②失败提示变为 P2 视觉兜底路径提示、Candidate 过程出现 1 次 CALLFAIL 并靠自愈恢复。
+
+### 事故与中止说明（重要）
+
+- 任务④按设计真实发送测试消息到「文件传输助手」（自发自收），因按「每任务 30 个样本」连续真实外发（Baseline 30 条 + 探针 3 条 + Candidate 9 条，短时间高频），导致用户个人微信账号触发风控被限制。发现后立即终止采集，**Candidate 任务④停在 13 行、不再补测**（8 通过 / 1 次 s4 成功但 OCR 未确认 / 1 次输入前置失败 / 3 次打开会话失败；实际确认点击 9 次）；任务⑤在不涉及微信发送的前提下单独补跑完成。
+- 这是测试设计错误（把统计样本量等同于真实外发次数、未先征得个人账号使用同意、未使用独立测试账号），后续若需补测必须使用独立测试账号并严格限频/分批，或在确认门前停止。
+- 采集期间设备 18:00 左右无线调试掉线且应用无响应，首次残缺 Candidate 数据已弃用；19:07 重连后重跑完整 Candidate，脚本自愈逻辑（`recover_app`：force-stop OCR 插件/工具箱并重启 + MCP 重新 initialize）在任务③第 8 轮 CALLFAIL 时触发 1 次并恢复后续采集。
+
+### 测试命令与结果
+
+```bash
+cd C:/Users/23624/Desktop/Shizuku-app
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug :app:testDebugUnitTest
+# exit=0
+# app/build/outputs/apk/debug/app-debug.apk 6677546 bytes（versionCode 63 / versionName 1.40.0）
+# app/build/test-results/testDebugUnitTest/*.xml 汇总：tests=308 failures=0 errors=0 skipped=0
+```
+
+- 设备请求 `/health` 返回 `{"status":"ok","name":"autoshizuku","version":"1.40.0",...}`。
+- 设备已还原：`agent_app_guard clear`（显式覆盖 `{}`）、`screen_off_timeout=600000`、`bluetooth_on=1`；保留 Candidate 1.40.0 安装；Baseline worktree 已移除。
+
+### 未解决问题 / 后续
+
+- Candidate 任务③ 1 次 `CALLFAIL`（40s 客户端超时后 `agent_get_state` 同步超时，重启 OCR 插件/工具箱恢复）根因未定位，需排查 OCR 插件/MCP 服务或 P1–P3 是否引入阻塞；任务③ 7/28 轮通过样本耗时 6.6–8.8s（Baseline 最大 5459ms）、任务⑤ 7/30 轮 >3.5s，长尾原因未定位。
+- 任务② Candidate 失败信息「视觉模式需要 selector.text / selector.text_contains 文本定位（click_node）」暴露 P2 视觉兜底对 `content_description/class_name` 选择器不兼容，建议补充 `desc` 匹配或节点查找重试等待。
+- 任务④ Candidate 仅 13/30 轮，不满足任务书「≥30 次」完整采集；如需完整数据，需在独立测试账号与限频方案下由用户明确同意后补测，不得在个人账号高频外发。
+- 仍为单设备、脚本驱动、无真实 LLM、固定坐标脚本；跨设备/多模型配置结论未覆盖。
+- 单测 308 通过仅覆盖 JVM 逻辑，真机长尾、OCR 冷启动与异常恢复仍需继续观察。
