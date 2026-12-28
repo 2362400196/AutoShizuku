@@ -1,0 +1,155 @@
+==== task 1 x 30 (baseline) ====
+t1 #0 status=SUCCESS wall=398ms verify=PASS 
+t1 #1 status=SUCCESS wall=384ms verify=PASS 
+t1 #2 status=SUCCESS wall=388ms verify=PASS 
+t1 #3 status=SUCCESS wall=380ms verify=PASS 
+t1 #4 status=SUCCESS wall=370ms verify=PASS 
+t1 #5 status=SUCCESS wall=364ms verify=PASS 
+t1 #6 status=SUCCESS wall=486ms verify=PASS 
+t1 #7 status=SUCCESS wall=399ms verify=PASS 
+t1 #8 status=SUCCESS wall=466ms verify=PASS 
+t1 #9 status=SUCCESS wall=375ms verify=PASS 
+t1 #10 status=SUCCESS wall=378ms verify=PASS 
+t1 #11 status=SUCCESS wall=374ms verify=PASS 
+t1 #12 status=SUCCESS wall=477ms verify=PASS 
+t1 #13 status=SUCCESS wall=380ms verify=PASS 
+t1 #14 status=SUCCESS wall=383ms verify=PASS 
+t1 #15 status=SUCCESS wall=383ms verify=PASS 
+t1 #16 status=SUCCESS wall=384ms verify=PASS 
+t1 #17 status=SUCCESS wall=383ms verify=PASS 
+t1 #18 status=SUCCESS wall=385ms verify=PASS 
+t1 #19 status=SUCCESS wall=376ms verify=PASS 
+t1 #20 status=SUCCESS wall=388ms verify=PASS 
+t1 #21 status=SUCCESS wall=406ms verify=PASS 
+t1 #22 status=SUCCESS wall=368ms verify=PASS 
+t1 #23 status=SUCCESS wall=407ms verify=PASS 
+t1 #24 status=SUCCESS wall=380ms verify=PASS 
+t1 #25 status=SUCCESS wall=373ms verify=PASS 
+t1 #26 status=SUCCESS wall=377ms verify=PASS 
+t1 #27 status=SUCCESS wall=402ms verify=PASS 
+t1 #28 status=SUCCESS wall=498ms verify=PASS 
+t1 #29 status=SUCCESS wall=385ms verify=PASS 
+==== task 2 x 30 (baseline) ====
+t2 #0 status=SUCCESS wall=1099ms verify=PASS 
+t2 #1 status=SUCCESS wall=815ms verify=PASS 
+t2 #2 status=SUCCESS wall=1254ms verify=PASS 
+t2 #3 status=SUCCESS wall=870ms verify=PASS 
+t2 #4 status=SUCCESS wall=1185ms verify=PASS 
+t2 #5 status=SUCCESS wall=934ms verify=PASS 
+t2 #6 status=SUCCESS wall=1011ms verify=PASS 
+t2 #7 status=SUCCESS wall=899ms verify=PASS 
+t2 #8 status=SUCCESS wall=1167ms verify=PASS 
+t2 #9 status=SUCCESS wall=884ms verify=PASS 
+t2 #10 status=SUCCESS wall=1242ms verify=PASS 
+t2 #11 status=SUCCESS wall=964ms verify=PASS 
+t2 #12 status=TARGET_NOT_FOUND wall=1050ms verify=FAIL {"switch_before": true, "switch_after": true, "switched": false, "passed": false}
+t2 #13 status=SUCCESS wall=1045ms verify=PASS 
+t2 #14 status=SUCCESS wall=1005ms verify=PASS 
+t2 #15 status=SUCCESS wall=1268ms verify=PASS 
+t2 #16 status=SUCCESS wall=898ms verify=PASS 
+t2 #17 status=SUCCESS wall=1076ms verify=PASS 
+t2 #18 status=SUCCESS wall=861ms verify=PASS 
+t2 #19 status=TARGET_NOT_FOUND wall=955ms verify=FAIL {"switch_before": true, "switch_after": true, "switched": false, "passed": false}
+t2 #20 status=SUCCESS wall=996ms verify=PASS 
+t2 #21 status=SUCCESS wall=903ms verify=PASS 
+t2 #22 status=SUCCESS wall=1078ms verify=PASS 
+t2 #23 status=SUCCESS wall=975ms verify=PASS 
+t2 #24 status=SUCCESS wall=1057ms verify=PASS 
+t2 #25 status=SUCCESS wall=859ms verify=PASS 
+t2 #26 status=SUCCESS wall=1210ms verify=PASS 
+t2 #27 status=SUCCESS wall=897ms verify=PASS 
+t2 #28 status=SUCCESS wall=1162ms verify=PASS 
+t2 #29 status=SUCCESS wall=892ms verify=PASS 
+==== task 3 x 30 (baseline) ====
+t3 #0 status=SUCCESS wall=5242ms verify=PASS 
+t3 #1 status=SUCCESS wall=5024ms verify=PASS 
+t3 #2 status=SUCCESS wall=5096ms verify=PASS 
+t3 #3 status=SUCCESS wall=5055ms verify=PASS 
+t3 #4 status=SUCCESS wall=5129ms verify=PASS 
+t3 #5 status=SUCCESS wall=5120ms verify=PASS 
+t3 #6 status=SUCCESS wall=5013ms verify=PASS 
+t3 #7 status=SUCCESS wall=5080ms verify=PASS 
+t3 #8 status=SUCCESS wall=5044ms verify=PASS 
+t3 #9 status=SUCCESS wall=5057ms verify=PASS 
+t3 #10 status=SUCCESS wall=5048ms verify=PASS 
+t3 #11 status=SUCCESS wall=5206ms verify=PASS 
+t3 #12 status=SUCCESS wall=5213ms verify=PASS 
+t3 #13 status=SUCCESS wall=5081ms verify=PASS 
+t3 #14 status=SUCCESS wall=5047ms verify=PASS 
+t3 #15 status=SUCCESS wall=5154ms verify=PASS 
+t3 #16 status=SUCCESS wall=4979ms verify=PASS 
+t3 #17 status=SUCCESS wall=5104ms verify=PASS 
+t3 #18 status=SUCCESS wall=5072ms verify=PASS 
+t3 #19 status=SUCCESS wall=5263ms verify=PASS 
+t3 #20 status=SUCCESS wall=5099ms verify=PASS 
+t3 #21 status=SUCCESS wall=5200ms verify=PASS 
+t3 #22 status=SUCCESS wall=5191ms verify=PASS 
+t3 #23 status=SUCCESS wall=5280ms verify=PASS 
+t3 #24 status=SUCCESS wall=5459ms verify=PASS 
+t3 #25 status=SUCCESS wall=5210ms verify=PASS 
+t3 #26 status=SUCCESS wall=5174ms verify=PASS 
+t3 #27 status=SUCCESS wall=5273ms verify=PASS 
+t3 #28 status=SUCCESS wall=5257ms verify=PASS 
+t3 #29 status=SUCCESS wall=5255ms verify=PASS 
+==== task 4 x 30 (baseline) ====
+t4 #0 status=SUCCESS total=15393ms send=9057ms emit=118ms verify=PASS 
+t4 #1 status=SUCCESS total=15111ms send=8935ms emit=119ms verify=PASS 
+t4 #2 status=SUCCESS total=14631ms send=8503ms emit=108ms verify=PASS 
+t4 #3 status=SUCCESS total=14704ms send=8561ms emit=109ms verify=PASS 
+t4 #4 status=SUCCESS total=14594ms send=8537ms emit=109ms verify=PASS 
+t4 #5 status=SUCCESS total=14487ms send=8522ms emit=105ms verify=PASS 
+t4 #6 status=SUCCESS total=14679ms send=8598ms emit=107ms verify=PASS 
+t4 #7 status=SUCCESS total=14461ms send=8460ms emit=107ms verify=PASS 
+t4 #8 status=SUCCESS total=15591ms send=8679ms emit=112ms verify=PASS 
+t4 #9 status=SUCCESS total=14967ms send=8756ms emit=109ms verify=PASS 
+t4 #10 status=SUCCESS total=14646ms send=8453ms emit=107ms verify=PASS 
+t4 #11 status=SUCCESS total=15043ms send=8930ms emit=109ms verify=PASS 
+t4 #12 status=SUCCESS total=15170ms send=8951ms emit=107ms verify=PASS 
+t4 #13 status=SUCCESS total=14834ms send=8815ms emit=106ms verify=PASS 
+t4 #14 status=SUCCESS total=14718ms send=8581ms emit=108ms verify=PASS 
+t4 #15 status=SUCCESS total=14452ms send=8600ms emit=122ms verify=PASS 
+t4 #16 status=SUCCESS total=14873ms send=8755ms emit=118ms verify=PASS 
+t4 #17 status=SUCCESS total=14724ms send=8596ms emit=116ms verify=PASS 
+t4 #18 status=SUCCESS total=14415ms send=8445ms emit=118ms verify=PASS 
+t4 #19 status=SUCCESS total=14225ms send=8363ms emit=122ms verify=PASS 
+t4 #20 status=SUCCESS total=14944ms send=8829ms emit=120ms verify=PASS 
+t4 #21 status=SUCCESS total=14540ms send=8417ms emit=120ms verify=PASS 
+t4 #22 status=SUCCESS total=14977ms send=8866ms emit=117ms verify=PASS 
+t4 #23 status=SUCCESS total=14145ms send=8623ms emit=118ms verify=PASS 
+t4 #24 status=SUCCESS total=14496ms send=8567ms emit=112ms verify=PASS 
+t4 #25 status=SUCCESS total=14670ms send=8645ms emit=107ms verify=PASS 
+t4 #26 status=SUCCESS total=14827ms send=8722ms emit=118ms verify=PASS 
+t4 #27 status=SUCCESS total=14840ms send=8627ms emit=119ms verify=PASS 
+t4 #28 status=SUCCESS total=14832ms send=8784ms emit=118ms verify=PASS 
+t4 #29 status=SUCCESS total=16691ms send=8566ms emit=116ms verify=PASS 
+==== task 5 x 30 (baseline) ====
+t5 #0 status=REPLAN_REQUIRED wall=2861ms verify=PASS 
+t5 #1 status=REPLAN_REQUIRED wall=2864ms verify=PASS 
+t5 #2 status=REPLAN_REQUIRED wall=2880ms verify=PASS 
+t5 #3 status=REPLAN_REQUIRED wall=2883ms verify=PASS 
+t5 #4 status=REPLAN_REQUIRED wall=2872ms verify=PASS 
+t5 #5 status=REPLAN_REQUIRED wall=2732ms verify=PASS 
+t5 #6 status=REPLAN_REQUIRED wall=2875ms verify=PASS 
+t5 #7 status=REPLAN_REQUIRED wall=2881ms verify=PASS 
+t5 #8 status=REPLAN_REQUIRED wall=2872ms verify=PASS 
+t5 #9 status=REPLAN_REQUIRED wall=2840ms verify=PASS 
+t5 #10 status=REPLAN_REQUIRED wall=2876ms verify=PASS 
+t5 #11 status=REPLAN_REQUIRED wall=2863ms verify=PASS 
+t5 #12 status=REPLAN_REQUIRED wall=2872ms verify=PASS 
+t5 #13 status=REPLAN_REQUIRED wall=2879ms verify=PASS 
+t5 #14 status=REPLAN_REQUIRED wall=2858ms verify=PASS 
+t5 #15 status=REPLAN_REQUIRED wall=2825ms verify=PASS 
+t5 #16 status=REPLAN_REQUIRED wall=2870ms verify=PASS 
+t5 #17 status=REPLAN_REQUIRED wall=2853ms verify=PASS 
+t5 #18 status=REPLAN_REQUIRED wall=2837ms verify=PASS 
+t5 #19 status=REPLAN_REQUIRED wall=2876ms verify=PASS 
+t5 #20 status=REPLAN_REQUIRED wall=2724ms verify=PASS 
+t5 #21 status=REPLAN_REQUIRED wall=2889ms verify=PASS 
+t5 #22 status=REPLAN_REQUIRED wall=2876ms verify=PASS 
+t5 #23 status=REPLAN_REQUIRED wall=2869ms verify=PASS 
+t5 #24 status=REPLAN_REQUIRED wall=2896ms verify=PASS 
+t5 #25 status=REPLAN_REQUIRED wall=2869ms verify=PASS 
+t5 #26 status=REPLAN_REQUIRED wall=2870ms verify=PASS 
+t5 #27 status=REPLAN_REQUIRED wall=2872ms verify=PASS 
+t5 #28 status=REPLAN_REQUIRED wall=2869ms verify=PASS 
+t5 #29 status=REPLAN_REQUIRED wall=2879ms verify=PASS 
