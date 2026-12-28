@@ -204,3 +204,80 @@ JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug
   任务级指标汇聚（含 `degraded_wait` 统计）在 P3 统一接入 `MetricsContext`。
 - `McpCore.applySkillVerifier` 仍使用旧 `BooleanSupplier` 取消签名（按剩余总超时截断等待预算）；
   其等待由 deadline 预算截断，不依赖长取消切片。
+
+---
+
+## P2：Adaptive Execution 真正控制执行路径（策略 → 适配器 → 统一安全边界）
+
+### 变更清单
+
+- 新增 `app/src/main/java/com/shizuku/toolbox/agent/`（纯 Java，可 JVM 单测）：
+  - `ExecutionAdapter.java`：执行适配器接口（`name()/strategy()/execute(AdapterContext)`）。
+  - `AdapterContext.java`：适配器上下文 + 端口接口（`ActionDispatch`、`VisionLocate`、`RecoveryProbe`、`RecoveryBudget`）；
+    `DEFAULT_BUDGET` 直接委托 `ExecutionStrategySelector` 的任务级恢复计数，不新建重复预算缓存。
+  - `AdapterResult.java`：适配器执行结果（策略/适配器/是否派发/改写动作/定位失败/恢复结果/重新感知状态等）与 `toJson()`。
+  - `NativeActionAdapter.java`：Native 策略（`launch_app` 包名校验纵深防御、`press_back/key/capture_screen/wait_until` 等），
+    经统一派发端口委托既有 `ActionDispatcher`。
+  - `SemanticActionAdapter.java`：Semantic 策略（无障碍节点/文本/资源 ID 定位），派发委托 `ActionDispatcher`；
+    `TARGET_NOT_FOUND`/`AMBIGUOUS_MATCH` 标记 `locateFailed`。
+  - `VisionActionAdapter.java`：Vision 策略（截图/OCR 文本定位中心坐标）；对 `click_node/long_click_node/find_node`
+    按 selector 文本 OCR 定位并改写为既有 `tap`/`swipe` 坐标动作（保留 id/前后置条件/超时/重试/风险标记）后统一派发；
+    `find_node` 只读返回坐标不派发；OCR 未命中返回真实 `TARGET_NOT_FOUND`，不猜测坐标。
+  - `RecoveryCoordinator.java`：Recovery 策略（重新感知核实、恢复预算/deadline 守卫、副作用 UNCERTAIN 禁止自动重派、
+    明确返回 `BLOCKED_UNCERTAIN_SIDE_EFFECT / DENIED_LIMIT / DENIED_DEADLINE / PROBE_UNAVAILABLE / RECOVERED /
+    REPLAN_REQUIRED / RECOVERY_ERROR`）。
+  - `RecoveryState.java`：重新感知摘要（版本/前台/语义可用性，不保留页面文本原文）。
+  - `ExecutionAdapterRegistry.java`：策略 → 适配器注册表（Native/Semantic/Vision/Recovery）；
+    未知策略回退 Semantic，Semantic 缺失时返回 `FailClosedAdapter`（`PRECONDITION_FAILED`，不静默成功）；支持测试注入替身。
+  - `AdaptiveExecutionController.java`：自适应执行控制器（调用选择器 → 注册表解析适配器 → 真实执行；
+    统一失败类型映射 `classifyFailure`；副作用强制不自动重试；语义定位失败按规则切 Vision 一次；
+    恢复预算与最大派发次数/总 deadline/取消/占位校验守卫；输出逐轮 `DecisionRecord`）。
+- 修改 `ExecutionStrategySelector.java`：`Context` 新增 `previousStrategy`；新增 `isLocateFailure`；
+  Recovery 分支新增「上一策略 semantic 且语义定位失败（UI 动作）→ 切换 Vision（deadline 到期/预算耗尽则明确拒绝）」。
+- 修改 `StepResult.java`、`TraceRecorder.java`：新增并输出 `adapter / failure_kind / recovery_result / recovery_count`。
+- 修改 `AgentRuntime.java`：
+  - `StepDriver.dispatchStep` 原有「仅选择策略记日志 + 自建重试循环」替换为 `AdaptiveExecutionController` 真实执行；
+    Hooks 接入既有 `PlanReplayGuard.markDispatched`（派发前占位校验）、`dispatcher.dispatch(action, cancelled)`、
+    派发计数/等待退避/取消、Vision OCR 定位（复用 `PerceptionProvider` OCR 快照或 `ScreenOcr.read` 显式截屏识别）、
+    重新感知（`PerceptionProvider.snapshotLight`）。
+  - 真实失败路径填充 `failureKind/recoveryResult`：派发失败（控制器映射）、语义/视觉定位失败、副作用 UNCERTAIN、
+    后置条件失败/超时、无后置条件 UNCERTAIN、前置条件失败、页面偏离 `REPLAN_REQUIRED`、占位/租约丢失、
+    取消/总超时、确认授权缺失/超时/拒绝、`NEEDS_USER`、`BLOCKED_AFTER_FAILURE`；写入 `StepResult`、`TraceRecorder.Step`、
+    `action`/`recovery_result`/`strategy_selected`/`step_result` 审计与动作结果 JSON。
+  - 恢复预算记账调和：控制器/`RecoveryCoordinator` 在真实失败路径已记账时不重复 `recordRecovery`/`recordRecovery` 指标；
+    `DENIED_LIMIT` 直接输出 `recovery_budget_exhausted` 与明确拒绝原因（不静默继续、不无限重试）。
+- 测试 `AdaptiveExecutionTest.java`（24 例，含原 21 例 + 并发/集成 3 例）。
+
+### 关键实现语义（对应任务书 §5）
+
+- 策略不再只写日志：每次决策记录 `strategy / strategy_reason / adapter`，并进入对应适配器真实执行；
+  单测通过注册表注入记录型替身证明「只调用对应适配器、其余端口 0 次」。
+- Native / Semantic / Vision 均经 `AdapterContext.ActionDispatch` → `ActionDispatcher.dispatch` 统一派发，
+  `AgentRuntime` 的校验、风险策略、授权、防重放占位、审计、取消边界保持不变（不建第二入口）。
+- 语义定位失败（`TARGET_NOT_FOUND`/`AMBIGUOUS_MATCH`）且上一策略为 semantic：下一轮切 Vision 仅一次；
+  Vision 仍定位失败 → Recovery 重新感知并按要求重新规划（`REPLAN_REQUIRED`），不无限重试语义/视觉。
+- 副作用动作任何失败/效果 UNCERTAIN：不自动重派同一动作；Recovery 先重新感知核实，返回
+  `BLOCKED_UNCERTAIN_SIDE_EFFECT` + `replan_required=true`，不消耗恢复预算但保留明确失败/不确定结果。
+- 每任务恢复次数达上限或总 deadline 到期：Recovery 明确返回 `DENIED_LIMIT`/`DENIED_DEADLINE`，
+  控制器停止循环并保留失败状态；任务终态输出 `recovery_budget_exhausted` 与原因。
+- 任务级恢复预算并发隔离：不同 `taskId` 使用各自独立计数（并发测试验证互不消耗/串扰）。
+
+### 测试命令与结果
+
+```bash
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:testDebugUnitTest \
+  --tests "com.shizuku.toolbox.agent.AdaptiveExecutionTest"
+# 24 tests, 0 failed（含 3 例并发/集成：5 类策略×25 轮并发路由不串扰、
+# 6 任务并发真实恢复预算隔离、真实组件跨重规划恢复预算 3 次后 DENIED_LIMIT）
+
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug :app:testDebugUnitTest
+# tests=301 failures=0 errors=0 skipped=0
+```
+
+### 未解决问题 / 后续阶段
+
+- 任务书 §5 要求「策略选择原因、适配器名称、失败类型和恢复结果写入 Trace」已落到 `StepResult`、
+  `TraceRecorder.Step`（JSON 字段 `strategy/strategy_reason/adapter/failure_kind/recovery_result/recovery_count`）与审计日志；
+  任务级汇总指标（`recovery_count`/`replan_count`/`uncertain_side_effect_count` 等按任务隔离统计）在 P3 统一接入 `MetricsContext`。
+- Vision 适配器当前为 OCR 文本定位（复用 `ScreenOcr`/感知快照），未引入视觉模型坐标推理；仅按任务书允许的截图/OCR/坐标方式执行。
+- 真机行为（OCR 冷启动、虚拟屏事件等待、语义→Vision 真实切换）需在 P4 真机 Benchmark 中按固定任务集验证并如实记录。

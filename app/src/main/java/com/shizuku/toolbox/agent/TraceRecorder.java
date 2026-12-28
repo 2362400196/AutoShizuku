@@ -40,6 +40,11 @@ public final class TraceRecorder {
         // APERT Runtime P4：策略选择（native / semantic / vision / recovery）与原因
         String strategy;
         String strategyReason;
+        // APERT Runtime P2：实际适配器名称 + 真实失败类型 + 恢复结果
+        String adapter;
+        String failureKind;
+        String recoveryResult;
+        int recoveryCount;
 
         Step(String actionId, String type) {
             this.actionId = actionId;
@@ -75,6 +80,18 @@ public final class TraceRecorder {
                 }
                 if (strategyReason != null && !strategyReason.isEmpty()) {
                     o.put("strategy_reason", strategyReason);
+                }
+                if (adapter != null && !adapter.isEmpty()) {
+                    o.put("adapter", adapter);
+                }
+                if (failureKind != null && !failureKind.isEmpty()) {
+                    o.put("failure_kind", failureKind);
+                }
+                if (recoveryResult != null && !recoveryResult.isEmpty()) {
+                    o.put("recovery_result", recoveryResult);
+                    if (recoveryCount > 0) {
+                        o.put("recovery_count", recoveryCount);
+                    }
                 }
                 o.put("started_at_ms", startedAtMs);
                 if (endedAtMs > 0) {

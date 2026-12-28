@@ -61,8 +61,15 @@ public final class ExecutionStrategySelector {
         public boolean sideEffect = false;
         /** 非空表示当前处于失败恢复场景：REPLAN_REQUIRED / POSTCONDITION_FAILED / PRECONDITION_FAILED / UNCERTAIN 等 */
         public String failureKind = "";
+        /** 上一轮实际执行的策略（native / semantic / vision / recovery）；用于语义定位失败 → Vision 切换判定 */
+        public String previousStrategy = "";
         public int recoveryCount = 0;
         public int maxRecoveries = DEFAULT_MAX_RECOVERIES;
+    }
+
+    /** 语义定位失败类 failureKind（控件未找到 / 多候选无法消歧） */
+    public static boolean isLocateFailure(String failureKind) {
+        return "TARGET_NOT_FOUND".equals(failureKind) || "AMBIGUOUS_MATCH".equals(failureKind);
     }
 
     public static final class Decision {
@@ -98,6 +105,17 @@ public final class ExecutionStrategySelector {
         // 1) Recovery：明确的失败类型才进入恢复模式；受最大恢复次数与总 deadline 约束
         if (c.failureKind != null && !c.failureKind.isEmpty()) {
             int max = Math.max(0, c.maxRecoveries);
+            // 1a) 语义定位失败（控件未找到/多候选）且上一策略为 semantic：按规则切换 Vision（只切一次，不无限重试语义）
+            if (SEMANTIC.equals(c.previousStrategy) && isLocateFailure(c.failureKind)
+                    && isUiAction(type)) {
+                if (c.remainingMs <= 0) {
+                    return new Decision(RECOVERY,
+                            "总 deadline 已到期，停止恢复（失败类型：" + c.failureKind + "）", false);
+                }
+                return new Decision(VISION,
+                        "语义定位失败（" + c.failureKind + "）→ 按规则切换 Vision 截图/OCR 坐标模式（不无限重试语义）",
+                        true);
+            }
             if (c.remainingMs <= 0) {
                 return new Decision(RECOVERY,
                         "总 deadline 已到期，停止恢复（失败类型：" + c.failureKind + "）", false);

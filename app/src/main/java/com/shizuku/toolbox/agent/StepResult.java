@@ -44,6 +44,13 @@ public final class StepResult {
     /** APERT Runtime P4：本步执行的策略（native / semantic / vision / recovery）与选择原因 */
     public String strategy = "";
     public String strategyReason = "";
+    /** APERT Runtime P2：实际执行的适配器名称（NativeActionAdapter / SemanticActionAdapter / VisionActionAdapter / RecoveryCoordinator） */
+    public String adapter = "";
+    /** APERT Runtime P2：由真实失败路径填充的失败类型（TARGET_NOT_FOUND / POSTCONDITION_FAILED / UNCERTAIN 等） */
+    public String failureKind = "";
+    /** APERT Runtime P2：恢复结果（RECOVERED / REPLAN_REQUIRED / BLOCKED_UNCERTAIN_SIDE_EFFECT / DENIED_LIMIT / DENIED_DEADLINE 等） */
+    public String recoveryResult = "";
+    public int recoveryCount;
 
     public StepResult(String stepId, String actionType) {
         this.stepId = stepId == null ? "" : stepId;
@@ -86,6 +93,18 @@ public final class StepResult {
             }
             if (strategyReason != null && !strategyReason.isEmpty()) {
                 o.put("strategy_reason", strategyReason);
+            }
+            if (adapter != null && !adapter.isEmpty()) {
+                o.put("adapter", adapter);
+            }
+            if (failureKind != null && !failureKind.isEmpty()) {
+                o.put("failure_kind", failureKind);
+            }
+            if (recoveryResult != null && !recoveryResult.isEmpty()) {
+                o.put("recovery_result", recoveryResult);
+                if (recoveryCount > 0) {
+                    o.put("recovery_count", recoveryCount);
+                }
             }
         } catch (Exception ignored) {
         }
