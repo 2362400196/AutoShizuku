@@ -111,7 +111,10 @@ public final class ActionBatchExecutor {
             } catch (Throwable t) {
                 sr.actionDigest = "";
             }
-            sr.startedAtMs = System.currentTimeMillis();
+            // APERT Runtime P3：耗时统一用单调时钟；墙上时钟仅用于展示/跨系统关联
+            sr.wallClockTimestamp = System.currentTimeMillis();
+            sr.startedAtMs = sr.wallClockTimestamp;
+            sr.startedAtMonotonicMs = ctx.nowUptimeMs();
             sr.beforeStateVersion = ctx.stateVersion;
 
             // 1) 步前取消 / 总 deadline 检查（严格先于任何前置/派发）
@@ -284,6 +287,8 @@ public final class ActionBatchExecutor {
     private static void finishStep(BatchExecutionContext ctx, StepDriver driver, int index,
                                    AgentModels.Action action, StepResult sr) {
         sr.endedAtMs = System.currentTimeMillis();
+        sr.endedAtMonotonicMs = ctx.nowUptimeMs();
+        sr.durationMs = Math.max(0L, sr.endedAtMonotonicMs - sr.startedAtMonotonicMs);
         try {
             driver.onStepRecorded(ctx, index, action, sr);
         } catch (Throwable ignored) {

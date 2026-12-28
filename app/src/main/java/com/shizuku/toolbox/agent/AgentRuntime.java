@@ -427,27 +427,28 @@ public final class AgentRuntime {
         final String planId = plan.planId == null ? "" : plan.planId;
         final long startedAt = System.currentTimeMillis();
         // APERT Runtime P5：单调时钟起点（耗时统计不用墙上时钟） + task/step 两级指标作用域（trace_id 贯穿）
-        final long startUptimeMs = android.os.SystemClock.uptimeMillis();
+        final long startUptimeMs = RuntimeMetrics.nowMs();
         final String taskTypeLabel = resolveTaskType(plan);
-        RuntimeMetrics.beginTask(traceId, taskId, taskTypeLabel);
         JSONObject taskMetricsSummary = null;
         final long uptimeDeadline = totalTimeoutBudgetMs > 0
-                ? android.os.SystemClock.uptimeMillis() + totalTimeoutBudgetMs : 0L;
+                ? RuntimeMetrics.nowMs() + totalTimeoutBudgetMs : 0L;
         final java.util.function.BooleanSupplier timedOut = () -> uptimeDeadline > 0
-                && android.os.SystemClock.uptimeMillis() >= uptimeDeadline;
+                && RuntimeMetrics.nowMs() >= uptimeDeadline;
         // 计划指纹在执行前即可确定（仅依赖 task/plan 与动作序列），用于授权绑定与防重放
         final String planFp = planFingerprint(plan);
         // 任务实例：若本任务存在未处理完的确认 Pending 或已确认待消费的 Grant，则复用其 task_instance_id
         // （用户确认后原样重发计划才能命中绑定在本实例上的 Grant）；否则使用新实例 ID。
         final String instanceId = ConfirmationService.reuseInstanceIdForTask(taskId,
                 java.util.UUID.randomUUID().toString());
-        // APERT Runtime P3：任务级感知作用域 + 验收计数起点（不跨任务复用缓存，任务结束清空）
+        // APERT Runtime P3：任务级感知作用域（不跨任务复用缓存，任务结束清空）；
+        // 任务级指标由独立 MetricsContext 在发生时直接记账（不再用全局计数器差值反推）
         final JSONObject perceptionStats = new JSONObject();
-        final long[] perceptionStart = PerceptionProvider.counterSnapshot();
         try {
             perception.setTaskScope(instanceId);
         } catch (Throwable ignored) {
         }
+        // APERT Runtime P3：任务级指标上下文（每个 taskInstanceId / traceId 独立，绑定当前执行线程）
+        RuntimeMetrics.beginTask(traceId, instanceId, taskId, taskTypeLabel);
         final boolean legacyAllowedByDevice = McpConfig.isLegacyPlanAllowed(appContext);
 
         JSONArray results = new JSONArray();
@@ -482,7 +483,7 @@ public final class AgentRuntime {
         outcome.finalStatus = ST_FAILED;
         final BatchExecutionContext bctx = new BatchExecutionContext(
                 instanceId, planFp, traceId, plan.basedOnStateVersion)
-                .withDeadline(uptimeDeadline, () -> android.os.SystemClock.uptimeMillis())
+                .withDeadline(uptimeDeadline, () -> RuntimeMetrics.nowMs())
                 .withCancellation(() -> cancelFlag.get() || timedOut.getAsBoolean());
 
         try {
@@ -1163,6 +1164,8 @@ public final class AgentRuntime {
                         step.traceId = traceId;
                         step.actionDigest = sr.actionDigest;
                         step.startedAtMs = sr.startedAtMs;
+                        step.startedAtMonotonicMs = sr.startedAtMonotonicMs;
+                        step.wallClockTimestamp = sr.wallClockTimestamp;
                         curStep = step;
                     }
                     RiskPolicy.Decision decision = curDecision;
@@ -1611,6 +1614,8 @@ public final class AgentRuntime {
                         step.traceId = traceId;
                         step.actionDigest = sr.actionDigest;
                         step.startedAtMs = sr.startedAtMs;
+                        step.startedAtMonotonicMs = sr.startedAtMonotonicMs;
+                        step.wallClockTimestamp = sr.wallClockTimestamp;
                         curStep = step;
                     }
                     boolean sideEffectStep = curDecision != null && curDecision.sideEffect;
@@ -1662,7 +1667,7 @@ public final class AgentRuntime {
                         return ActionBatchExecutor.Flow.CONTINUE;
                     }
                     JSONObject resolvedTarget = curDr == null ? null : curDr.resolvedTarget;
-                    long v0 = android.os.SystemClock.uptimeMillis();
+                    long v0 = RuntimeMetrics.nowMs();
                     // 后置条件等待预算不超过任务总 deadline；取消由主动唤醒令牌立即打断
                     int postTimeoutMs = a.timeoutMs;
                     long postRemainMs = bctx.remainingMs();
@@ -1671,7 +1676,7 @@ public final class AgentRuntime {
                     }
                     Verifier.VerifyResult post = verifier.verifyWaitWithToken(
                             a.postcondition, postTimeoutMs, 250, cancelSignal);
-                    step.verifyMs = android.os.SystemClock.uptimeMillis() - v0;
+                    step.verifyMs = RuntimeMetrics.nowMs() - v0;
                     step.verifyLevel = post.level;
                     sr.verificationLatencyMs = step.verifyMs;
                     RuntimeMetrics.recordVerify(step.verifyMs);
@@ -1755,6 +1760,8 @@ public final class AgentRuntime {
                     step.traceId = traceId;
                     step.actionDigest = sr.actionDigest;
                     step.startedAtMs = sr.startedAtMs;
+                    step.startedAtMonotonicMs = sr.startedAtMonotonicMs;
+                    step.wallClockTimestamp = sr.wallClockTimestamp;
                     step.status = ST_REPLAN_REQUIRED;
                     step.error = msg;
                     step.failureKind = ST_REPLAN_REQUIRED;
@@ -1844,6 +1851,13 @@ public final class AgentRuntime {
                         curStep.actionDigest = sr.actionDigest;
                         curStep.errorCode = sr.errorCode;
                         curStep.endedAtMs = sr.endedAtMs;
+                        if (sr.startedAtMonotonicMs > 0) {
+                            curStep.startedAtMonotonicMs = sr.startedAtMonotonicMs;
+                        }
+                        curStep.endedAtMonotonicMs = sr.endedAtMonotonicMs;
+                        if (sr.wallClockTimestamp > 0) {
+                            curStep.wallClockTimestamp = sr.wallClockTimestamp;
+                        }
                         curStep.stateVersionBefore = sr.beforeStateVersion;
                         curStep.stateVersionAfter = sr.afterStateVersion;
                         if (sr.strategy != null && !sr.strategy.isEmpty()) {
@@ -1903,6 +1917,12 @@ public final class AgentRuntime {
                         srAudit.put("action_digest", RiskPolicy.shortDigest(sr.actionDigest));
                         srAudit.put("started_at_ms", sr.startedAtMs);
                         srAudit.put("ended_at_ms", sr.endedAtMs);
+                        srAudit.put("started_at_monotonic_ms", sr.startedAtMonotonicMs);
+                        srAudit.put("ended_at_monotonic_ms", sr.endedAtMonotonicMs);
+                        srAudit.put("duration_ms", Math.max(0L, sr.durationMs));
+                        if (sr.wallClockTimestamp > 0) {
+                            srAudit.put("wall_clock_timestamp", sr.wallClockTimestamp);
+                        }
                         srAudit.put("dispatch_latency_ms", sr.dispatchLatencyMs);
                         srAudit.put("wait_latency_ms", sr.waitLatencyMs);
                         srAudit.put("verification_latency_ms", sr.verificationLatencyMs);
@@ -1943,7 +1963,7 @@ public final class AgentRuntime {
             // ---- 8) completion 验证
             if (ST_SUCCESS.equals(finalStatus) && plan.completion != null
                     && !plan.completion.isEmpty()) {
-                long compT0 = android.os.SystemClock.uptimeMillis();
+                long compT0 = RuntimeMetrics.nowMs();
                 int compTimeoutMs = 5000;
                 long compRemainMs = bctx.remainingMs();
                 if (compRemainMs != Long.MAX_VALUE) {
@@ -1951,7 +1971,7 @@ public final class AgentRuntime {
                 }
                 Verifier.VerifyResult comp = verifier.verifyWaitWithToken(
                         plan.completion, compTimeoutMs, 300, cancelSignal);
-                RuntimeMetrics.recordVerify(android.os.SystemClock.uptimeMillis() - compT0);
+                RuntimeMetrics.recordVerify(RuntimeMetrics.nowMs() - compT0);
                 if (!comp.success) {
                     if (timedOut.getAsBoolean() && !cancelFlag.get()) {
                         finalStatus = ST_TOTAL_TIMEOUT;
@@ -1964,33 +1984,34 @@ public final class AgentRuntime {
                 }
             }
         } finally {
-            // APERT Runtime P5：总耗时统一用单调时钟（uptimeMillis），不用墙上时钟差值
-            final long totalUptimeMs = Math.max(0L, android.os.SystemClock.uptimeMillis() - startUptimeMs);
-            // APERT Runtime P3：记录本任务感知验收计数（snapshot_count/ui_tree_count/screenshot_count/ocr_count）
+            // APERT Runtime P5/P3：总耗时统一用单调时钟（RuntimeMetrics.nowMs），不用墙上时钟差值
+            final long totalUptimeMs = Math.max(0L, RuntimeMetrics.nowMs() - startUptimeMs);
+            // APERT Runtime P3：本任务感知验收计数直接来自任务级 MetricsContext（发生时记账，非全局差值）
             // 并结束任务作用域清空缓存（敏感文本不长期驻留、不跨任务复用）
             try {
-                long[] pe = PerceptionProvider.counterSnapshot();
-                long snapshotCount = pe[0] - perceptionStart[0];
-                long uiTreeCount = pe[1] - perceptionStart[1];
-                long screenshotCount = pe[2] - perceptionStart[2];
-                long ocrCount = pe[3] - perceptionStart[3];
-                long cacheHits = pe[4] - perceptionStart[4];
-                long cacheMisses = pe[5] - perceptionStart[5];
+                JSONObject pm = RuntimeMetrics.taskMetrics(traceId);
+                long snapshotCount = pm.optLong("snapshot_count", 0L);
+                long uiTreeCount = pm.optLong("ui_tree_count", 0L);
+                long screenshotCount = pm.optLong("screenshot_count", 0L);
+                long ocrCount = pm.optLong("ocr_count", 0L);
+                long cacheHits = pm.optLong("cache_hits", 0L);
+                long cacheMisses = pm.optLong("cache_misses", 0L);
                 perceptionStats.put("snapshot_count", snapshotCount);
                 perceptionStats.put("ui_tree_count", uiTreeCount);
                 perceptionStats.put("screenshot_count", screenshotCount);
                 perceptionStats.put("ocr_count", ocrCount);
+                perceptionStats.put("ocr_latency_ms", pm.optLong("ocr_latency_ms", 0L));
+                perceptionStats.put("snapshot_latency_ms", pm.optLong("snapshot_latency_ms", 0L));
+                perceptionStats.put("ui_tree_latency_ms", pm.optLong("ui_tree_latency_ms", 0L));
                 perceptionStats.put("cache_hits", cacheHits);
                 perceptionStats.put("cache_misses", cacheMisses);
-                // P5：同一份计数关联到本 trace 的任务指标摘要
-                RuntimeMetrics.attachPerceptionCounts(traceId, snapshotCount, uiTreeCount,
-                        screenshotCount, ocrCount, cacheHits, cacheMisses);
                 AuditLog.write("perception_stats", new JSONObject()
                         .put("task_id", taskId).put("trace_id", traceId)
                         .put("snapshot_count", snapshotCount)
                         .put("ui_tree_count", uiTreeCount)
                         .put("screenshot_count", screenshotCount)
                         .put("ocr_count", ocrCount)
+                        .put("ocr_latency_ms", pm.optLong("ocr_latency_ms", 0L))
                         .put("cache_hits", cacheHits)
                         .put("cache_misses", cacheMisses));
             } catch (Throwable ignored) {
@@ -2062,7 +2083,7 @@ public final class AgentRuntime {
                             rctx.recoveryCount = recoveryPriorAtStart;
                             rctx.maxRecoveries = recoveryMax;
                             rctx.remainingMs = uptimeDeadline > 0
-                                    ? Math.max(0L, uptimeDeadline - android.os.SystemClock.uptimeMillis())
+                                    ? Math.max(0L, uptimeDeadline - RuntimeMetrics.nowMs())
                                     : Long.MAX_VALUE;
                             rctx.sideEffect = bctx.dispatchedSideEffect;
                             rdec = ExecutionStrategySelector.select(rctx);
@@ -2167,6 +2188,9 @@ public final class AgentRuntime {
                                     taskMetricsSummary.optLong("uncertain_side_effect_count", 0L))
                             .put("snapshot_count", taskMetricsSummary.optLong("snapshot_count", 0L))
                             .put("ui_tree_count", taskMetricsSummary.optLong("ui_tree_count", 0L))
+                            .put("screenshot_count", taskMetricsSummary.optLong("screenshot_count", 0L))
+                            .put("ocr_count", taskMetricsSummary.optLong("ocr_count", 0L))
+                            .put("ocr_latency_ms", taskMetricsSummary.optLong("ocr_latency_ms", 0L))
                             .put("dispatch_latency_ms", taskMetricsSummary.optLong("dispatch_latency_ms", 0L))
                             .put("event_wait_latency_ms",
                                     taskMetricsSummary.optLong("event_wait_latency_ms", 0L))
@@ -2413,8 +2437,16 @@ public final class AgentRuntime {
             }
             PerceptionCache.recordScreenshot();
             PerceptionCache.recordOcr();
-            ScreenOcr.Result r = ScreenOcr.read(appContext,
-                    com.shizuku.toolbox.ShellManager.get(appContext), targetDisplay);
+            // APERT Runtime P3：截图/OCR 次数与 OCR 实际耗时在发生时直接记入当前任务上下文
+            RuntimeMetrics.recordScreenshot();
+            long ocrT0 = RuntimeMetrics.nowMs();
+            ScreenOcr.Result r;
+            try {
+                r = ScreenOcr.read(appContext,
+                        com.shizuku.toolbox.ShellManager.get(appContext), targetDisplay);
+            } finally {
+                RuntimeMetrics.recordOcr(Math.max(0L, RuntimeMetrics.nowMs() - ocrT0));
+            }
             if (r != null && r.ok()) {
                 return matchOcrItems(r.items, text, contains);
             }
@@ -2482,12 +2514,12 @@ public final class AgentRuntime {
 
     /** 重试退避可被取消打断（20ms 切片），避免取消/总超时后仍睡满 backoff */
     private static void sleepBackoffCancellable(long ms, java.util.function.BooleanSupplier cancelled) {
-        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, ms);
+        long deadline = RuntimeMetrics.nowMs() + Math.max(0L, ms);
         while (true) {
             if (cancelled != null && cancelled.getAsBoolean()) {
                 return;
             }
-            long remain = deadline - android.os.SystemClock.uptimeMillis();
+            long remain = deadline - RuntimeMetrics.nowMs();
             if (remain <= 0) {
                 return;
             }

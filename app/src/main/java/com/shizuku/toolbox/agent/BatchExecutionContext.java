@@ -22,7 +22,7 @@ public final class BatchExecutionContext {
     public final long basedOnStateVersion;
 
     public int currentStepIndex = -1;
-    /** 总 deadline（单调时钟 uptimeMillis，0 表示不限制） */
+    /** 总 deadline（统一单调时钟毫秒，默认 RuntimeMetrics.nowMs()，0 表示不限制） */
     public long deadlineUptimeMs;
     /** 取消令牌：true 表示任务被取消或总超时 */
     public EventWaiter.CancellationToken cancellationToken = EventWaiter.CancellationToken.NONE;
@@ -38,7 +38,8 @@ public final class BatchExecutionContext {
     /** 总步数（只读） */
     public int totalSteps;
 
-    private LongSupplier uptimeMs = () -> System.nanoTime() / 1_000_000L;
+    /** APERT Runtime P3：默认使用项目统一单调时钟（RuntimeMetrics.nowMs），可注入替身 */
+    private LongSupplier uptimeMs = RuntimeMetrics::nowMs;
     private final AtomicBoolean executed = new AtomicBoolean(false);
 
     public BatchExecutionContext(String taskInstanceId, String planFingerprint, String traceId,
@@ -67,7 +68,7 @@ public final class BatchExecutionContext {
         try {
             return uptimeMs.getAsLong();
         } catch (Throwable t) {
-            return System.nanoTime() / 1_000_000L;
+            return RuntimeMetrics.nowMs();
         }
     }
 

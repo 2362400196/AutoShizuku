@@ -27,8 +27,16 @@ public final class StepResult {
     /** PENDING / RUNNING / SUCCEEDED / FAILED / UNCERTAIN / SKIPPED */
     public String status = PENDING;
 
+    /** 兼容保留：墙上时钟起止（仅展示/关联，不参与耗时计算） */
     public long startedAtMs;
     public long endedAtMs;
+    /** APERT Runtime P3：单调时钟起止（耗时计算的唯一来源，单位毫秒） */
+    public long startedAtMonotonicMs;
+    public long endedAtMonotonicMs;
+    /** 墙上时钟时间戳（仅用于日志展示/跨系统关联） */
+    public long wallClockTimestamp;
+    /** 本步耗时（毫秒，= endedAtMonotonicMs - startedAtMonotonicMs，不小于 0） */
+    public long durationMs;
 
     public long dispatchLatencyMs;
     public long waitLatencyMs;
@@ -77,6 +85,12 @@ public final class StepResult {
             }
             o.put("started_at_ms", startedAtMs);
             o.put("ended_at_ms", endedAtMs);
+            o.put("started_at_monotonic_ms", startedAtMonotonicMs);
+            o.put("ended_at_monotonic_ms", endedAtMonotonicMs);
+            if (wallClockTimestamp > 0) {
+                o.put("wall_clock_timestamp", wallClockTimestamp);
+            }
+            o.put("duration_ms", Math.max(0L, durationMs));
             o.put("dispatch_latency_ms", dispatchLatencyMs);
             o.put("wait_latency_ms", waitLatencyMs);
             o.put("verification_latency_ms", verificationLatencyMs);

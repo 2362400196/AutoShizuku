@@ -35,6 +35,10 @@ public final class TraceRecorder {
         String errorCode;
         long startedAtMs = System.currentTimeMillis();
         long endedAtMs;
+        // APERT Runtime P3：单调时钟起止（耗时计算唯一来源）与墙上时钟分离
+        long startedAtMonotonicMs = RuntimeMetrics.nowMs();
+        long endedAtMonotonicMs;
+        long wallClockTimestamp;
         long stateVersionBefore = -1;
         long stateVersionAfter = -1;
         // APERT Runtime P4：策略选择（native / semantic / vision / recovery）与原因
@@ -97,6 +101,16 @@ public final class TraceRecorder {
                 if (endedAtMs > 0) {
                     o.put("ended_at_ms", endedAtMs);
                 }
+                if (startedAtMonotonicMs > 0) {
+                    o.put("started_at_monotonic_ms", startedAtMonotonicMs);
+                }
+                if (endedAtMonotonicMs > 0) {
+                    o.put("ended_at_monotonic_ms", endedAtMonotonicMs);
+                    o.put("duration_ms", Math.max(0L, endedAtMonotonicMs - startedAtMonotonicMs));
+                }
+                if (wallClockTimestamp > 0) {
+                    o.put("wall_clock_timestamp", wallClockTimestamp);
+                }
                 if (stateVersionBefore >= 0) {
                     o.put("state_version_before", stateVersionBefore);
                 }
@@ -113,6 +127,8 @@ public final class TraceRecorder {
         public final String taskId;
         public final String goal;
         public final long startedAt = System.currentTimeMillis();
+        /** APERT Runtime P3：任务开始的单调时钟毫秒值（total_ms 只由它计算，不用墙上时钟） */
+        public final long startedAtMonotonicMs = RuntimeMetrics.nowMs();
         public final java.util.List<Step> steps = new java.util.ArrayList<>();
         public String finalStatus = "RUNNING";
         public int modelActionsPlanned;   // 计划中的动作数（模型输出）
@@ -137,6 +153,7 @@ public final class TraceRecorder {
                 o.put("goal", goal);
                 o.put("started_at", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
                         .format(new Date(startedAt)));
+                o.put("started_at_monotonic_ms", startedAtMonotonicMs);
                 o.put("final_status", finalStatus);
                 o.put("actions_planned", modelActionsPlanned);
                 o.put("total_ms", totalMs);
@@ -161,7 +178,8 @@ public final class TraceRecorder {
         if (trace == null) {
             return;
         }
-        trace.totalMs = System.currentTimeMillis() - trace.startedAt;
+        // APERT Runtime P3：总耗时使用单调时钟，不用墙上时钟差值
+        trace.totalMs = Math.max(0L, RuntimeMetrics.nowMs() - trace.startedAtMonotonicMs);
         synchronized (TRACES) {
             TRACES.addLast(trace.toJson());
             while (TRACES.size() > KEEP) {

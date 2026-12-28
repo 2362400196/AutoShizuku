@@ -281,3 +281,93 @@ JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug
   任务级汇总指标（`recovery_count`/`replan_count`/`uncertain_side_effect_count` 等按任务隔离统计）在 P3 统一接入 `MetricsContext`。
 - Vision 适配器当前为 OCR 文本定位（复用 `ScreenOcr`/感知快照），未引入视觉模型坐标推理；仅按任务书允许的截图/OCR/坐标方式执行。
 - 真机行为（OCR 冷启动、虚拟屏事件等待、语义→Vision 真实切换）需在 P4 真机 Benchmark 中按固定任务集验证并如实记录。
+
+---
+
+## P3：统一单调时钟与任务级指标隔离（MetricsContext）
+
+### 变更清单
+
+- 新增 `app/src/main/java/com/shizuku/toolbox/agent/MetricsContext.java`（纯 Java，可 JVM 单测）：
+  - 每个 `taskInstanceId / traceId` 拥有独立上下文实例，持有任务类型、设备维度、单调时钟起点、
+    规划/感知/截图/OCR/UI Tree/缓存/派发/等待/验证/重规划/恢复/不确定副作用/步骤明细；
+  - 所有记账方法在**发生时**由 `RuntimeMetrics` 直接写入当前线程绑定上下文（`synchronized` 保证同一任务
+    跨线程并发记账不丢更新）；任务结束 `close()` 后拒绝迟到写入；
+  - 线程绑定与显式跨线程传递：`current()`、`runWith(ctx, Runnable)`、`callWith(ctx, Callable)`、
+    `wrap(ctx, Runnable/Callable)`；未显式传递的线程只影响全局总览，不写入任何任务级统计。
+- 重构 `RuntimeMetrics.java`：
+  - 移除内部 `TaskStat`，`ACTIVE_TASKS` 改为 `ConcurrentHashMap<String, MetricsContext>`，
+    线程绑定改由 `MetricsContext` 维护；新增 4 参 `beginTask(traceId, taskInstanceId, taskId, taskType)`
+    （3 参重载兼容，实例 ID 回退为 taskId），返回创建的任务上下文；
+  - 新增发生时直接记账接口：`recordSnapshot(ms)`、`recordUiTree(ms)`、`recordScreenshot()`、
+    `recordOcr(ms)`、`recordCache(hit)`；`recordDispatch/recordEventWait/recordVerify/recordPlanning/
+    recordReplan/recordRecovery/recordUncertain/recordStep/incScreenshot` 统一路由到当前 `MetricsContext`；
+  - 全局 `DurationBucket` 增加 `ocr_latency_ms`，`snapshot()` 输出 `metrics_version=3`、
+    `ocr_latency_ms`、`ocr_count`（`screenshot_count` 现同时统计感知截图与 `capture_screen`）；
+  - 任务摘要新增 `task_instance_id`、`task_total_latency_ms`（与 `total_latency_ms` 同值）、
+    `ocr_latency_ms`、`started_at_monotonic_ms`、`started_at_wall_clock_ms`，步骤明细输出 `duration_ms`；
+    任务类型分组 `groups.by_task_type.*.success_rate` 保持不变；
+  - `attachPerceptionCounts` 标记 `@Deprecated` 仅作兼容/单测保留，执行路径不再调用。
+- 修改 `PerceptionProvider.java`：
+  - 感知计时统一改用 `RuntimeMetrics.nowMs()`（与缓存 TTL/快照 `capturedAt` 同口径）；
+  - `snapshotLight()` 命中/未命中时直接调用 `recordSnapshot/recordUiTree/recordCache`，不再依赖全局计数器差值；
+  - `applyOcrFallbackLayered` 在 OCR 层未命中、真实调用 `ScreenOcr.read` 时直接调用
+    `recordScreenshot()` 与计时后的 `recordOcr(elapsedMs)`（覆盖截图 + 识别往返耗时）；
+  - `PerceptionCache` 的全局计数保留，仅作为感知组件自身的系统总览指标。
+- 修改 `AgentRuntime.java`：
+  - `RuntimeMetrics.beginTask(traceId, instanceId, taskId, taskTypeLabel)` 在实例 ID 确定后绑定；
+  - 删除 `perceptionStart = PerceptionProvider.counterSnapshot()` 与 finally 中的全局差值计算，
+    `perception_stats` 直接读取当前任务上下文摘要（并补充 `ocr_latency_ms/snapshot_latency_ms/ui_tree_latency_ms`）；
+  - `visionLocateByText` 显式截屏 OCR 路径同样直接记入截图次数与 OCR 耗时；
+  - 全部 `SystemClock.uptimeMillis()` 改为 `RuntimeMetrics.nowMs()`；`trace` 步骤同步
+    `startedAtMonotonicMs/endedAtMonotonicMs/wallClockTimestamp`，`step_result` 审计新增单调起止与 `duration_ms`；
+  - `task_end` 审计补充 `screenshot_count/ocr_count/ocr_latency_ms`。
+- 修改 `ActionBatchExecutor.java`、`StepResult.java`：
+  - 步骤起止改用上下文注入的单调时钟：`startedAtMonotonicMs/endedAtMonotonicMs/durationMs`；
+    `wallClockTimestamp`（及兼容字段 `startedAtMs/endedAtMs`）仅作展示/关联，不参与耗时计算；
+  - `StepResult.toJson()` 输出 `started_at_monotonic_ms/ended_at_monotonic_ms/wall_clock_timestamp/duration_ms`。
+- 修改 `TraceRecorder.java`：`TaskTrace.startedAtMonotonicMs` + `finish()` 的 `total_ms` 改用单调时钟；
+  `Step` 新增单调起止与 `duration_ms` 输出。
+- 修改 `BatchExecutionContext.java`：默认时间源统一为 `RuntimeMetrics.nowMs()`；
+- 修改 `ActionDispatcher.java`、`Verifier.java`：耗时/等待统一使用 `RuntimeMetrics.nowMs()`。
+- 测试：新增 `MetricsP3Test.java`（7 例，先写测试确认红灯后再实现），原有 `RuntimeMetricsTest`/`ActionBatchExecutorTest` 保持通过。
+
+### 关键实现语义（对应任务书 §6）
+
+- §6.1 单调时钟：所有 duration（任务总耗时、步耗时、Trace 总耗时、派发/等待/验证/OCR/感知耗时）都来自
+  `RuntimeMetrics.nowMs()` 或 `BatchExecutionContext.nowUptimeMs()`（AgentRuntime 注入 `RuntimeMetrics::nowMs`）；
+  墙上时钟仅出现在 `started_at_ms/started_at/wall_clock_timestamp/updated_at` 等展示/关联字段。
+- §6.2 任务级隔离：每个任务独立 `MetricsContext`，感知/截图/OCR/UI Tree/动作/等待/验证/重规划/恢复/不确定副作用
+  发生时直接记入当前任务上下文；并发任务的计数互不串扰（6 线程 × 8 任务不同数量/耗时段精确断言）；
+  跨线程通过 `MetricsContext.runWith/callWith/wrap` 显式传递（测试验证携带线程计入、未携带线程不污染任务）；
+  同一上下文被多线程并发记账 4×50 次无丢失；任务结束后迟到写入被忽略。
+- §6.3 指标输出：任务摘要输出 `task_total_latency_ms / planning_latency_ms / model_call_count /
+  snapshot_latency_ms / screenshot_count / ui_tree_latency_ms / ui_tree_count / ocr_latency_ms / ocr_count /
+  dispatch_latency_ms / event_wait_latency_ms / verification_latency_ms / replan_count / recovery_count /
+  uncertain_side_effect_count`，`groups.by_task_type` 按任务类型输出 `success_rate`；
+  全局 `snapshot()` 保留 12 项指标并新增 `ocr_latency_ms/ocr_count`（`metrics_version=3`）。
+
+### 测试命令与结果
+
+```bash
+# 先补测试确认红灯（编译失败：缺少 MetricsContext/新字段/新接口），再实现
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:testDebugUnitTest \
+  --tests "com.shizuku.toolbox.agent.MetricsP3Test" --tests "com.shizuku.toolbox.agent.RuntimeMetricsTest" \
+  --tests "com.shizuku.toolbox.agent.ActionBatchExecutorTest"
+# MetricsP3Test 7 / RuntimeMetricsTest 15 / ActionBatchExecutorTest 20：0 failed
+
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug :app:testDebugUnitTest
+# tests=308 failures=0 errors=0 skipped=0
+# APK: app/build/outputs/apk/debug/app-debug.apk 6926762 bytes
+```
+
+### 未解决问题 / 后续阶段
+
+- `ocr_latency_ms` 统计口径为 `ScreenOcr.read` 单次调用耗时（截图 + 识别往返）；当前 `ScreenOcr` 未拆分
+  截图与识别两段耗时，如需分别统计需在 `ScreenOcr` 内部进一步埋点。
+- `EventWaiter` 内部仍用 `System.nanoTime()` 做高精度等待与主动唤醒（只对自身起止做差分、换算毫秒后记入
+  `recordEventWait`），未与 `uptimeMillis` 数值混算；若后续统一为单一时钟源可再替换。
+- 当前 Agent 执行链路无独立异步工作线程（感知/派发/验证/等待均在任务线程同步执行），
+  `MetricsContext` 已提供显式跨线程传递原语并测试；MCP 其他入口（如独立请求线程上的 `agent_get_state`）
+  未绑定任务上下文时只计入全局总览，符合任务级隔离要求。
+- 真机并发任务与 OCR 冷启动下的指标表现需在 P4 真机 Benchmark 中按固定任务集验证并如实记录。

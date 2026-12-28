@@ -100,7 +100,7 @@ public final class ActionDispatcher {
     }
 
     public DispatchResult dispatch(AgentModels.Action action, BooleanSupplier cancelled) {
-        long t0 = android.os.SystemClock.uptimeMillis();
+        long t0 = RuntimeMetrics.nowMs();
         DispatchResult r = new DispatchResult();
         // 动作后以窗口/内容变化事件核实是否真的生效：
         // 主屏要求无障碍已连接；虚拟屏要求事件源可用且宿主支持帧推送（否则不做效果核实，避免误判 uncertain）
@@ -173,7 +173,7 @@ public final class ActionDispatcher {
         if (cancelled.getAsBoolean() && !S_CANCELLED.equals(r.status)) {
             r.status = S_CANCELLED;
         }
-        r.durationMs = android.os.SystemClock.uptimeMillis() - t0;
+        r.durationMs = RuntimeMetrics.nowMs() - t0;
         // APERT Runtime P3：动作派发后失效感知分层缓存——界面动作失效语义层，
         // 页面级动作（切页/点击/滑动/提交等）同时失效 OCR 层，避免改变目标页后复用旧状态
         try {
@@ -713,12 +713,12 @@ public final class ActionDispatcher {
 
     /** 可取消的短等待（保留必要节拍，取消时立即结束） */
     private void sleepCancellable(long ms) throws CancelledException {
-        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, ms);
+        long deadline = RuntimeMetrics.nowMs() + Math.max(0L, ms);
         while (true) {
             if (isCancelled()) {
                 throw new CancelledException();
             }
-            long remain = deadline - android.os.SystemClock.uptimeMillis();
+            long remain = deadline - RuntimeMetrics.nowMs();
             if (remain <= 0) {
                 return;
             }

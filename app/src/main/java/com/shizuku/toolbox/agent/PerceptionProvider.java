@@ -67,7 +67,7 @@ public final class PerceptionProvider {
      * 普通内容变化事件只重建语义层，不会重复截屏识别。
      */
     public synchronized Snapshot snapshotLight() {
-        long now = android.os.SystemClock.uptimeMillis();
+        long now = RuntimeMetrics.nowMs();
         PerceptionCache.recordSnapshot();
         long epoch = display <= 0 ? com.shizuku.toolbox.service.UiTreeService.stateEpoch() : 0L;
         long windowEpoch = display <= 0
@@ -78,16 +78,21 @@ public final class PerceptionProvider {
         if (hit instanceof Snapshot) {
             // 缓存命中：返回保留原版本号/采集时间的不可变副本，不修改缓存对象，同步登记 hash 历史
             Snapshot s = ((Snapshot) hit).copy();
-            // P5：命中只消耗一次极短的缓存查找耗时（snapshot_latency_ms），不重建控件树
-            RuntimeMetrics.recordPerception(android.os.SystemClock.uptimeMillis() - now, 0, false);
+            // APERT Runtime P3：命中时快照次数/耗时直接记入当前任务 MetricsContext（不发生即不记，不用全局差值）
+            RuntimeMetrics.recordSnapshot(Math.max(0L, RuntimeMetrics.nowMs() - now));
+            RuntimeMetrics.recordCache(true);
             rememberHash(s.stateVersion, s.stateHash);
             return s;
         }
         Snapshot s = display > 0
                 ? buildVirtualSnapshotLayered(now, windowEpoch, ocrGen)
                 : buildSnapshotLayered(now, windowEpoch, ocrGen);
-        // P5：记录本次感知耗时（快照总耗时 + 控件树采集耗时），关联当前任务 trace
-        RuntimeMetrics.recordPerception(s.captureMs, s.uiTreeMs, s.uiTreeCaptured);
+        // APERT Runtime P3：快照/控件树次数与耗时在发生时直接记入当前任务上下文
+        RuntimeMetrics.recordSnapshot(s.captureMs);
+        if (s.uiTreeCaptured) {
+            RuntimeMetrics.recordUiTree(s.uiTreeMs);
+        }
+        RuntimeMetrics.recordCache(false);
         assignVersion(s);
         layers.putSemantic(s.copy(), now, epoch, windowEpoch, semGen);
         rememberHash(s.stateVersion, s.stateHash);
@@ -228,7 +233,7 @@ public final class PerceptionProvider {
         public boolean uiTreeCaptured;
         /** 页面内容指纹：前台包名 + 可见文本（Phase 7 变更检测） */
         public String stateHash = "";
-        /** 采集时间（单调时钟 uptimeMillis；缓存命中保持原始采集时间，不随读取刷新） */
+        /** 采集时间（统一单调时钟 RuntimeMetrics.nowMs；缓存命中保持原始采集时间，不随读取刷新） */
         public long capturedAt;
         /** 状态来源：a11y（无障碍语义）/ ocr（截图 OCR）/ none（仅轻量前台信息或不可用） */
         public String source = "none";
@@ -384,15 +389,15 @@ public final class PerceptionProvider {
      * OCR 结果按窗口纪元 + TTL + 动作失效代数复用，不因普通内容变化事件重复截屏识别。
      */
     private Snapshot buildSnapshotLayered(long now, long windowEpoch, long ocrGen) {
-        long t0 = android.os.SystemClock.uptimeMillis();
+        long t0 = RuntimeMetrics.nowMs();
         Snapshot s = new Snapshot();
         s.display = display;
         s.capturedAt = now;
-        long treeT0 = android.os.SystemClock.uptimeMillis();
+        long treeT0 = RuntimeMetrics.nowMs();
         PerceptionCache.recordUiTree();
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
-            s.uiTreeMs = android.os.SystemClock.uptimeMillis() - treeT0;
+            s.uiTreeMs = RuntimeMetrics.nowMs() - treeT0;
             s.uiTreeCaptured = true;
             s.a11yConnected = false;
             s.a11yEmpty = true;
@@ -400,7 +405,7 @@ public final class PerceptionProvider {
             applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);
             s.source = s.ocrUsed ? "ocr" : "none";
             s.completeness = s.ocrUsed ? "ocr" : "light";
-            s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+            s.captureMs = RuntimeMetrics.nowMs() - t0;
             s.stateHash = stateHash(s);
             return s;
         }
@@ -412,7 +417,7 @@ public final class PerceptionProvider {
         } finally {
             root.recycle();
         }
-        s.uiTreeMs = android.os.SystemClock.uptimeMillis() - treeT0;
+        s.uiTreeMs = RuntimeMetrics.nowMs() - treeT0;
         s.uiTreeCaptured = true;
         // 控件树只有根节点/空节点（微信等屏蔽无障碍的应用）：页面并非空白，改用屏幕 OCR 兜底
         if (s.nodeCount <= 1) {
@@ -424,7 +429,7 @@ public final class PerceptionProvider {
             s.source = "a11y";
             s.completeness = "tree";
         }
-        s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+        s.captureMs = RuntimeMetrics.nowMs() - t0;
         s.stateHash = stateHash(s);
         return s;
     }
@@ -433,10 +438,15 @@ public final class PerceptionProvider {
     private void applyOcrFallbackLayered(Snapshot s, long now, long windowEpoch, long ocrGen) {
         Object hit = layers.getOcr(now, windowEpoch, ocrGen);
         if (hit instanceof ScreenOcr.Result) {
+            RuntimeMetrics.recordCache(true);
             applyOcrResult(s, (ScreenOcr.Result) hit);
             return;
         }
+        RuntimeMetrics.recordCache(false);
         ScreenOcr.Result r;
+        // APERT Runtime P3：截图/OCR 次数与 OCR 实际耗时在发生时直接记入当前任务上下文
+        RuntimeMetrics.recordScreenshot();
+        long ocrT0 = RuntimeMetrics.nowMs();
         try {
             PerceptionCache.recordScreenshot();
             PerceptionCache.recordOcr();
@@ -446,6 +456,8 @@ public final class PerceptionProvider {
             r = new ScreenOcr.Result();
             String msg = t.getMessage() == null ? t.toString() : t.getMessage();
             r.error = msg.length() > 160 ? msg.substring(0, 160) : msg;
+        } finally {
+            RuntimeMetrics.recordOcr(Math.max(0L, RuntimeMetrics.nowMs() - ocrT0));
         }
         if (r == null) {
             r = new ScreenOcr.Result();
@@ -585,7 +597,7 @@ public final class PerceptionProvider {
      * 前台包名/窗口从 dumpsys 的对应 display 段落解析；可见文本从虚拟屏截图 OCR（OCR 层可复用）获得。
      */
     private Snapshot buildVirtualSnapshotLayered(long now, long windowEpoch, long ocrGen) {
-        long t0 = android.os.SystemClock.uptimeMillis();
+        long t0 = RuntimeMetrics.nowMs();
         Snapshot s = new Snapshot();
         s.display = display;
         s.capturedAt = now;
@@ -597,7 +609,7 @@ public final class PerceptionProvider {
         applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);
         s.source = s.ocrUsed ? "ocr" : "none";
         s.completeness = s.ocrUsed ? "ocr" : "light";
-        s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+        s.captureMs = RuntimeMetrics.nowMs() - t0;
         s.stateHash = stateHash(s);
         return s;
     }

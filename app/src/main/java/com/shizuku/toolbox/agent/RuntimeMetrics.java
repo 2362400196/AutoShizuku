@@ -16,21 +16,29 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * 端到端运行指标（第二轮改造 P2；APERT Runtime P5 升级为 task/step 两级 + trace_id 贯穿）：
+ * 端到端运行指标（第二轮改造 P2；APERT Runtime P5 升级为 task/step 两级 + trace_id 贯穿；
+ * APERT Runtime P3 起任务级统计改为独立 {@link MetricsContext} 发生时直接记账）：
  *
- * <p>P5 12 项指标（见任务书 §8）：
+ * <p>P5/P3 指标（任务书 §6.3 / §8）：
  * task_total_latency_ms / planning_latency_ms / model_call_count / snapshot_latency_ms /
- * ui_tree_latency_ms / dispatch_latency_ms / event_wait_latency_ms / verification_latency_ms /
- * replan_count / recovery_count / success_rate / uncertain_side_effect_count。
+ * screenshot_count / ui_tree_latency_ms / ocr_latency_ms / ocr_count / dispatch_latency_ms /
+ * event_wait_latency_ms / verification_latency_ms / replan_count / recovery_count /
+ * success_rate / uncertain_side_effect_count。
  *
- * <p>所有耗时使用单调时钟（设备端 SystemClock.uptimeMillis；JVM 单测用 nanoTime 或注入时钟），
- * 不使用墙上时钟计算耗时；时间戳（如 started_at）仍为墙上时钟，仅作绝对定位。
+ * <p>时钟口径（任务书 §6.1）：全项目耗时统一使用 {@link #nowMs()} 单调时钟（Android 端
+ * SystemClock.uptimeMillis，JVM 端 nanoTime/毫秒或单测注入时钟），墙上时钟（currentTimeMillis）
+ * 只用于日志展示/跨系统关联与绝对时间戳，不参与任何耗时计算；步级/Trace 使用
+ * startedAtMonotonicMs / endedAtMonotonicMs 计算 duration。
+ *
+ * <p>任务级隔离（任务书 §6.2）：每个 taskInstanceId / traceId 拥有独立 MetricsContext，
+ * 感知/截图/OCR/UI Tree/动作/等待/验证/重规划/恢复/不确定副作用在发生时由本类直接记入当前线程上下文；
+ * 全局计数器与 DurationBucket 仅作系统总览，不再用全局计数器前后差值代替任务级统计。
+ * 跨线程/异步执行必须显式传递 MetricsContext（runWith/callWith/wrap）。
  *
  * <p>task/step 两级统计：每个任务以 trace_id 关联模型/规划、感知、动作派发、事件等待、验证、恢复与步骤记录；
  * 支持 P50/P90/P95，并按任务类型（task_type）、设备型号（Build.MODEL）、Android 版本（Build.VERSION.RELEASE）分组。
  *
- * <p>兼容保留旧字段（tasks_total / tasks_success / action_count / task_p50_ms / task_p95_ms / ...），
- * 旧方法签名不变；新任务级统计覆盖所有 execute_plan 调用（含校验拒绝等未进入动作阶段的尝试），
+ * <p>兼容保留旧字段与方法签名；新任务级统计覆盖所有 execute_plan 调用（含校验拒绝等未进入动作阶段的尝试），
  * 旧 tasks_* 计数仍只统计已注册进入执行阶段的任务，二者互不覆盖。
  */
 public final class RuntimeMetrics {
@@ -38,7 +46,7 @@ public final class RuntimeMetrics {
     public static final int KEEP_SAMPLES = 200;
     public static final int RECENT_TASK_KEEP = 20;
     private static final int MAX_GROUPS = 64;
-    private static final int MAX_STEPS_PER_TASK = 100;
+    static final int MAX_STEPS_PER_TASK = 100;
     private static final long MAX_PLANNING_GAP_MS = 600_000L;
 
     // ------------------------------------------------------------ 单调时钟
@@ -106,6 +114,7 @@ public final class RuntimeMetrics {
     private static final DurationBucket DISPATCH = new DurationBucket();
     private static final DurationBucket EVENT_WAIT = new DurationBucket();
     private static final DurationBucket VERIFICATION = new DurationBucket();
+    private static final DurationBucket OCR = new DurationBucket();
     private static final AtomicLong MODEL_CALLS = new AtomicLong();
     private static final AtomicLong REPLAN_COUNT = new AtomicLong();
     private static final AtomicLong RECOVERY_COUNT = new AtomicLong();
@@ -123,9 +132,9 @@ public final class RuntimeMetrics {
     private static final ConcurrentHashMap<String, AtomicLong> STEP_STRATEGY_COUNTS =
             new ConcurrentHashMap<>();
 
-    // 任务注册表与线程上下文
-    private static final ConcurrentHashMap<String, TaskStat> ACTIVE_TASKS = new ConcurrentHashMap<>();
-    private static final ThreadLocal<TaskStat> CURRENT = new ThreadLocal<>();
+    // 任务注册表与任务级指标上下文（APERT Runtime P3：每 trace/实例独立 MetricsContext，线程绑定由它维护）
+    private static final ConcurrentHashMap<String, MetricsContext> ACTIVE_TASKS =
+            new ConcurrentHashMap<>();
     private static final ThreadLocal<long[]> PENDING_PLANNING = new ThreadLocal<>();
     private static final AtomicLong LAST_STATE_SERVED_MS = new AtomicLong(-1L);
 
@@ -170,6 +179,10 @@ public final class RuntimeMetrics {
 
     public static void incScreenshot() {
         SCREENSHOTS.incrementAndGet();
+        MetricsContext ctx = MetricsContext.current();
+        if (ctx != null) {
+            ctx.recordScreenshot();
+        }
     }
 
     public static void recordWait(long waitMs) {
@@ -190,10 +203,9 @@ public final class RuntimeMetrics {
     public static void recordVerify(long verifyMs) {
         long v = Math.max(0L, verifyMs);
         VERIFICATION.add(v);
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.verifyCount++;
-            t.verifyMs += v;
+            t.recordVerify(v);
         }
         if (verifyMs <= 0) return;
         VERIFY_MS.addAndGet(verifyMs);
@@ -223,9 +235,9 @@ public final class RuntimeMetrics {
     /** 动作已派发但效果未核实（uncertain）：不判失败但需上游核实，且不自动重放 */
     public static void recordUncertain() {
         UNCERTAIN_ACTIONS.incrementAndGet();
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.uncertainCount++;
+            t.recordUncertain();
         }
     }
 
@@ -237,9 +249,9 @@ public final class RuntimeMetrics {
     public static void recordReplan() {
         REPLAN_EVENTS.incrementAndGet();
         REPLAN_COUNT.incrementAndGet();
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.replanCount++;
+            t.recordReplan();
         }
     }
 
@@ -347,20 +359,24 @@ public final class RuntimeMetrics {
     }
 
     /**
-     * 开始任务级统计（同线程内后续 record* 会自动关联该 trace）。
-     * 必须与 {@link #endTask(String, String)} 成对；traceId 用于关联模型/感知/派发/等待/验证/恢复。
+     * 开始任务级统计（兼容 3 参重载：taskInstanceId 回退为 taskId）。
+     * 同线程内后续 record* 会自动关联该 trace；必须与 {@link #endTask(String, String)} 成对。
      */
     public static void beginTask(String traceId, String taskId, String taskType) {
-        if (traceId == null || traceId.isEmpty()) return;
-        TaskStat t = new TaskStat();
-        t.traceId = traceId;
-        t.taskId = taskId == null ? "" : taskId;
+        beginTask(traceId, taskId, taskId, taskType);
+    }
+
+    /**
+     * 开始任务级统计（APERT Runtime P3）：为 taskInstanceId / traceId 创建独立 MetricsContext
+     * 并绑定到当前线程；跨线程/异步执行必须显式传递该上下文。
+     */
+    public static MetricsContext beginTask(String traceId, String taskInstanceId,
+                                           String taskId, String taskType) {
+        if (traceId == null || traceId.isEmpty()) return null;
         String tt = sanitizeTaskType(taskType);
-        t.taskType = tt.isEmpty() ? "general" : tt;
-        t.deviceModel = deviceModel();
-        t.androidVersion = androidVersion();
-        t.sdkInt = sdkInt();
-        t.startMs = nowMs();
+        MetricsContext t = new MetricsContext(traceId, taskInstanceId, taskId,
+                tt.isEmpty() ? "general" : tt, deviceModel(), androidVersion(), sdkInt(),
+                nowMs(), System.currentTimeMillis());
         long[] pending = PENDING_PLANNING.get();
         PENDING_PLANNING.remove();
         if (pending != null) {
@@ -371,37 +387,74 @@ public final class RuntimeMetrics {
             }
         }
         ACTIVE_TASKS.put(traceId, t);
-        CURRENT.set(t);
+        MetricsContext.bind(t);
+        return t;
     }
 
-    /** 记录显式规划耗时与模型调用次数（任务上下文存在时累计） */
+    /** 当前线程绑定的任务指标上下文（未绑定返回 null） */
+    public static MetricsContext currentContext() {
+        return MetricsContext.current();
+    }
+
+    /** 记录显式规划耗时与模型调用次数（任务上下文存在时直接累计；全局桶在 endTask 统一汇总） */
     public static void recordPlanning(long planningMs, int modelCalls) {
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t == null) return;
-        if (planningMs >= 0) {
-            t.planningMs += planningMs;
-            t.planningRecorded = true;
-            PLANNING.add(planningMs);
-        }
-        if (modelCalls > 0) {
-            t.modelCalls += modelCalls;
-        }
+        t.recordPlanning(planningMs, modelCalls);
     }
 
-    /** 感知耗时：snapshot 为本次快照获取耗时；uiTreeCaptured 为 true 时记录控件树获取耗时 */
-    public static void recordPerception(long snapshotMs, long uiTreeMs, boolean uiTreeCaptured) {
+    /** 快照感知次数与耗时（发生时直接记入当前任务上下文 + 全局桶） */
+    public static void recordSnapshot(long snapshotMs) {
         long sn = Math.max(0L, snapshotMs);
         SNAPSHOT.add(sn);
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.snapshotMs += sn;
+            t.recordSnapshot(sn);
         }
+    }
+
+    /** 控件树采集次数与耗时（发生时直接记入当前任务上下文 + 全局桶） */
+    public static void recordUiTree(long uiTreeMs) {
+        long ut = Math.max(0L, uiTreeMs);
+        UI_TREE.add(ut);
+        MetricsContext t = MetricsContext.current();
+        if (t != null) {
+            t.recordUiTree(ut);
+        }
+    }
+
+    /** 感知耗时兼容接口：snapshot 为快照获取耗时；uiTreeCaptured 为 true 时同时记录控件树获取 */
+    public static void recordPerception(long snapshotMs, long uiTreeMs, boolean uiTreeCaptured) {
+        recordSnapshot(snapshotMs);
         if (uiTreeCaptured) {
-            long ut = Math.max(0L, uiTreeMs);
-            UI_TREE.add(ut);
-            if (t != null) {
-                t.uiTreeMs += ut;
-            }
+            recordUiTree(uiTreeMs);
+        }
+    }
+
+    /** 截图次数（感知链路截图：发生时直接记入当前任务上下文 + 全局总览） */
+    public static void recordScreenshot() {
+        SCREENSHOTS.incrementAndGet();
+        MetricsContext t = MetricsContext.current();
+        if (t != null) {
+            t.recordScreenshot();
+        }
+    }
+
+    /** OCR 次数与耗时（ScreenOcr.read 实际调用耗时；发生时直接记入当前任务上下文 + 全局桶） */
+    public static void recordOcr(long ocrMs) {
+        long m = Math.max(0L, ocrMs);
+        OCR.add(m);
+        MetricsContext t = MetricsContext.current();
+        if (t != null) {
+            t.recordOcr(m);
+        }
+    }
+
+    /** 感知缓存命中/未命中（任务级直接记账；全局命中计数保留在 PerceptionCache 供系统总览） */
+    public static void recordCache(boolean hit) {
+        MetricsContext t = MetricsContext.current();
+        if (t != null) {
+            t.recordCache(hit);
         }
     }
 
@@ -409,10 +462,9 @@ public final class RuntimeMetrics {
     public static void recordDispatch(long dispatchMs) {
         long d = Math.max(0L, dispatchMs);
         DISPATCH.add(d);
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.dispatchCount++;
-            t.dispatchMs += d;
+            t.recordDispatch(d);
         }
     }
 
@@ -420,10 +472,9 @@ public final class RuntimeMetrics {
     public static void recordEventWait(long waitedMs) {
         long w = Math.max(0L, waitedMs);
         EVENT_WAIT.add(w);
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.eventWaitCount++;
-            t.eventWaitMs += w;
+            t.recordEventWait(w);
         }
     }
 
@@ -431,9 +482,9 @@ public final class RuntimeMetrics {
     public static void recordRecovery(int count) {
         if (count <= 0) return;
         RECOVERY_COUNT.addAndGet(count);
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.recoveryCount += count;
+            t.recordRecovery(count);
         }
     }
 
@@ -448,42 +499,32 @@ public final class RuntimeMetrics {
         else if (StepResult.SKIPPED.equals(st)) STEP_SKIPPED.incrementAndGet();
         String strat = sr.strategy == null || sr.strategy.isEmpty() ? "none" : sr.strategy;
         STEP_STRATEGY_COUNTS.computeIfAbsent(strat, k -> new AtomicLong()).incrementAndGet();
-        TaskStat t = CURRENT.get();
+        MetricsContext t = MetricsContext.current();
         if (t != null) {
-            t.stepCount++;
-            t.stepStatus.merge(st, 1, Integer::sum);
-            t.strategyCounts.merge(strat, 1, Integer::sum);
-            if (t.steps.size() < MAX_STEPS_PER_TASK) {
-                JSONObject s = new JSONObject();
-                try {
-                    s.put("trace_id", t.traceId);
-                    s.put("step_id", sr.stepId);
-                    s.put("step_index", sr.stepIndex);
-                    s.put("action_type", sr.actionType);
-                    s.put("status", st);
-                    if (sr.strategy != null && !sr.strategy.isEmpty()) s.put("strategy", sr.strategy);
-                    s.put("dispatch_latency_ms", sr.dispatchLatencyMs);
-                    s.put("verification_latency_ms", sr.verificationLatencyMs);
-                    if (sr.errorCode != null && !sr.errorCode.isEmpty()) s.put("error_code", sr.errorCode);
-                } catch (Exception ignored) {
-                }
-                t.steps.add(s);
-            }
+            t.recordStep(sr);
         }
     }
 
-    /** 任务收尾时附带感知验收计数（与 perception_stats 同一来源，保持 trace 内一致） */
+    /**
+     * 兼容保留：任务收尾时覆盖感知计数。
+     * APERT Runtime P3 起任务级感知/截图/OCR/缓存计数改为发生时直接记入 MetricsContext，
+     * 执行路径不再调用本方法（不得用全局计数器差值代替任务级统计）。
+     */
+    @Deprecated
     public static void attachPerceptionCounts(String traceId, long snapshotCount, long uiTreeCount,
                                               long screenshotCount, long ocrCount,
                                               long cacheHits, long cacheMisses) {
-        TaskStat t = traceId == null ? null : ACTIVE_TASKS.get(traceId);
+        MetricsContext t = traceId == null ? null : ACTIVE_TASKS.get(traceId);
         if (t == null) return;
-        t.snapshotCount = Math.max(0L, snapshotCount);
-        t.uiTreeCount = Math.max(0L, uiTreeCount);
-        t.screenshotCount = Math.max(0L, screenshotCount);
-        t.ocrCount = Math.max(0L, ocrCount);
-        t.cacheHits = Math.max(0L, cacheHits);
-        t.cacheMisses = Math.max(0L, cacheMisses);
+        synchronized (t) {
+            if (t.closed) return;
+            t.snapshotCount = Math.max(0L, snapshotCount);
+            t.uiTreeCount = Math.max(0L, uiTreeCount);
+            t.screenshotCount = Math.max(0L, screenshotCount);
+            t.ocrCount = Math.max(0L, ocrCount);
+            t.cacheHits = Math.max(0L, cacheHits);
+            t.cacheMisses = Math.max(0L, cacheMisses);
+        }
     }
 
     /**
@@ -492,13 +533,10 @@ public final class RuntimeMetrics {
      */
     public static JSONObject endTask(String traceId, String finalStatus) {
         if (traceId == null || traceId.isEmpty()) return new JSONObject();
-        TaskStat t = ACTIVE_TASKS.remove(traceId);
+        MetricsContext t = ACTIVE_TASKS.remove(traceId);
         if (t == null) return new JSONObject();
-        if (CURRENT.get() == t) {
-            CURRENT.remove();
-        }
-        t.finalStatus = finalStatus == null ? "" : finalStatus;
-        t.totalLatencyMs = Math.max(0L, nowMs() - t.startMs);
+        MetricsContext.unbind(t);
+        t.close(finalStatus, nowMs());
 
         TASK_TOTAL.add(t.totalLatencyMs);
         if (t.planningRecorded) PLANNING.add(t.planningMs);
@@ -529,7 +567,7 @@ public final class RuntimeMetrics {
     /** 按 trace_id 查询任务指标摘要（活跃中或最近完成；未知返回空对象） */
     public static JSONObject taskMetrics(String traceId) {
         if (traceId == null || traceId.isEmpty()) return new JSONObject();
-        TaskStat active = ACTIVE_TASKS.get(traceId);
+        MetricsContext active = ACTIVE_TASKS.get(traceId);
         if (active != null) {
             return taskSummary(active);
         }
@@ -539,7 +577,7 @@ public final class RuntimeMetrics {
         }
     }
 
-    private static void updateGroup(Map<String, GroupStat> map, String key, TaskStat t) {
+    private static void updateGroup(Map<String, GroupStat> map, String key, MetricsContext t) {
         String k = key == null || key.isEmpty() ? "unknown" : key;
         synchronized (map) {
             GroupStat g = map.get(k);
@@ -551,53 +589,60 @@ public final class RuntimeMetrics {
         }
     }
 
-    private static JSONObject taskSummary(TaskStat t) {
+    private static JSONObject taskSummary(MetricsContext t) {
         JSONObject o = new JSONObject();
-        try {
-            o.put("trace_id", t.traceId);
-            o.put("task_id", t.taskId);
-            o.put("task_type", t.taskType);
-            o.put("final_status", t.finalStatus);
-            o.put("total_latency_ms", t.totalLatencyMs);
-            o.put("planning_latency_ms", t.planningRecorded ? t.planningMs : 0L);
-            o.put("model_call_count", t.modelCalls);
-            o.put("snapshot_count", t.snapshotCount);
-            o.put("snapshot_latency_ms", t.snapshotMs);
-            o.put("ui_tree_count", t.uiTreeCount);
-            o.put("ui_tree_latency_ms", t.uiTreeMs);
-            o.put("screenshot_count", t.screenshotCount);
-            o.put("ocr_count", t.ocrCount);
-            o.put("cache_hits", t.cacheHits);
-            o.put("cache_misses", t.cacheMisses);
-            o.put("dispatch_count", t.dispatchCount);
-            o.put("dispatch_latency_ms", t.dispatchMs);
-            o.put("event_wait_count", t.eventWaitCount);
-            o.put("event_wait_latency_ms", t.eventWaitMs);
-            o.put("verification_count", t.verifyCount);
-            o.put("verification_latency_ms", t.verifyMs);
-            o.put("replan_count", t.replanCount);
-            o.put("recovery_count", t.recoveryCount);
-            o.put("uncertain_side_effect_count", t.uncertainCount);
-            o.put("step_count", t.stepCount);
-            JSONObject ss = new JSONObject();
-            for (Map.Entry<String, Integer> e : t.stepStatus.entrySet()) {
-                ss.put(e.getKey(), e.getValue());
+        synchronized (t) {
+            try {
+                o.put("trace_id", t.traceId);
+                o.put("task_instance_id", t.taskInstanceId);
+                o.put("task_id", t.taskId);
+                o.put("task_type", t.taskType);
+                o.put("final_status", t.finalStatus);
+                o.put("total_latency_ms", t.totalLatencyMs);
+                o.put("task_total_latency_ms", t.totalLatencyMs);
+                o.put("planning_latency_ms", t.planningRecorded ? t.planningMs : 0L);
+                o.put("model_call_count", t.modelCalls);
+                o.put("snapshot_count", t.snapshotCount);
+                o.put("snapshot_latency_ms", t.snapshotMs);
+                o.put("ui_tree_count", t.uiTreeCount);
+                o.put("ui_tree_latency_ms", t.uiTreeMs);
+                o.put("screenshot_count", t.screenshotCount);
+                o.put("ocr_count", t.ocrCount);
+                o.put("ocr_latency_ms", t.ocrMs);
+                o.put("cache_hits", t.cacheHits);
+                o.put("cache_misses", t.cacheMisses);
+                o.put("dispatch_count", t.dispatchCount);
+                o.put("dispatch_latency_ms", t.dispatchMs);
+                o.put("event_wait_count", t.eventWaitCount);
+                o.put("event_wait_latency_ms", t.eventWaitMs);
+                o.put("verification_count", t.verifyCount);
+                o.put("verification_latency_ms", t.verifyMs);
+                o.put("replan_count", t.replanCount);
+                o.put("recovery_count", t.recoveryCount);
+                o.put("uncertain_side_effect_count", t.uncertainCount);
+                o.put("step_count", t.stepCount);
+                o.put("started_at_monotonic_ms", t.startMonotonicMs);
+                o.put("started_at_wall_clock_ms", t.startWallClockMs);
+                JSONObject ss = new JSONObject();
+                for (Map.Entry<String, Integer> e : t.stepStatus.entrySet()) {
+                    ss.put(e.getKey(), e.getValue());
+                }
+                o.put("step_status_counts", ss);
+                JSONObject sc = new JSONObject();
+                for (Map.Entry<String, Integer> e : t.strategyCounts.entrySet()) {
+                    sc.put(e.getKey(), e.getValue());
+                }
+                o.put("strategy_counts", sc);
+                JSONArray arr = new JSONArray();
+                for (JSONObject s : t.steps) {
+                    arr.put(s);
+                }
+                o.put("steps", arr);
+                o.put("device_model", t.deviceModel);
+                o.put("android_version", t.androidVersion);
+                o.put("sdk_int", t.sdkInt);
+            } catch (Exception ignored) {
             }
-            o.put("step_status_counts", ss);
-            JSONObject sc = new JSONObject();
-            for (Map.Entry<String, Integer> e : t.strategyCounts.entrySet()) {
-                sc.put(e.getKey(), e.getValue());
-            }
-            o.put("strategy_counts", sc);
-            JSONArray arr = new JSONArray();
-            for (JSONObject s : t.steps) {
-                arr.put(s);
-            }
-            o.put("steps", arr);
-            o.put("device_model", t.deviceModel);
-            o.put("android_version", t.androidVersion);
-            o.put("sdk_int", t.sdkInt);
-        } catch (Exception ignored) {
         }
         return o;
     }
@@ -651,8 +696,8 @@ public final class RuntimeMetrics {
                 o.put("sample_size", TASK_DURATIONS.size());
             }
 
-            // ---- P5：12 项指标（task/step 两级 + trace 关联）
-            o.put("metrics_version", 2);
+            // ---- P5/P3：任务级指标（task/step 两级 + trace 关联 + 任务级 MetricsContext 直接记账）
+            o.put("metrics_version", 3);
             o.put("clock", CLOCK_NAME);
             o.put("device", new JSONObject()
                     .put("model", deviceModel())
@@ -664,6 +709,8 @@ public final class RuntimeMetrics {
             o.put("model_call_count", countJson(MODEL_CALLS.get(), p5Total));
             o.put("snapshot_latency_ms", SNAPSHOT.toJson());
             o.put("ui_tree_latency_ms", UI_TREE.toJson());
+            o.put("ocr_latency_ms", OCR.toJson());
+            o.put("ocr_count", countJson(OCR.count(), p5Total));
             o.put("dispatch_latency_ms", DISPATCH.toJson());
             o.put("event_wait_latency_ms", EVENT_WAIT.toJson());
             o.put("verification_latency_ms", VERIFICATION.toJson());
@@ -782,6 +829,7 @@ public final class RuntimeMetrics {
         PLANNING.clear();
         SNAPSHOT.clear();
         UI_TREE.clear();
+        OCR.clear();
         DISPATCH.clear();
         EVENT_WAIT.clear();
         VERIFICATION.clear();
@@ -818,7 +866,7 @@ public final class RuntimeMetrics {
     /** 仅单测使用：重置统计并恢复时钟/设备信息覆盖 */
     static void resetForTest() {
         reset();
-        CURRENT.remove();
+        MetricsContext.clearCurrent();
         ACTIVE_TASKS.clear();
         resetClockForTest();
         resetDeviceInfoForTest();
@@ -902,45 +950,6 @@ public final class RuntimeMetrics {
         }
     }
 
-    private static final class TaskStat {
-        String traceId;
-        String taskId;
-        String taskType;
-        String deviceModel;
-        String androidVersion;
-        int sdkInt;
-        long startMs;
-        String finalStatus = "";
-        long totalLatencyMs;
-
-        boolean planningRecorded;
-        long planningMs;
-        int modelCalls;
-        int replanCount;
-        int recoveryCount;
-        int uncertainCount;
-
-        long snapshotCount;
-        long snapshotMs;
-        long uiTreeCount;
-        long uiTreeMs;
-        long screenshotCount;
-        long ocrCount;
-        long cacheHits;
-        long cacheMisses;
-
-        int dispatchCount;
-        long dispatchMs;
-        int eventWaitCount;
-        long eventWaitMs;
-        int verifyCount;
-        long verifyMs;
-        int stepCount;
-        final Map<String, Integer> stepStatus = new HashMap<>();
-        final Map<String, Integer> strategyCounts = new HashMap<>();
-        final List<JSONObject> steps = new ArrayList<>();
-    }
-
     private static final class GroupStat {
         long tasks;
         long success;
@@ -953,7 +962,7 @@ public final class RuntimeMetrics {
         final DurationBucket taskLatency = new DurationBucket();
         final DurationBucket planning = new DurationBucket();
 
-        synchronized void onTask(TaskStat t) {
+        synchronized void onTask(MetricsContext t) {
             tasks++;
             if ("SUCCESS".equals(t.finalStatus)) {
                 success++;

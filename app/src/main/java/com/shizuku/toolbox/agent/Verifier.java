@@ -74,12 +74,12 @@ public final class Verifier {
      * 立即验证（L1/L2，单次求值）。
      */
     public VerifyResult verifyNow(AgentModels.Condition c) {
-        long t0 = android.os.SystemClock.uptimeMillis();
+        long t0 = RuntimeMetrics.nowMs();
         VerifyResult r = new VerifyResult();
         ConditionEvaluator.MatchResult m = evaluator.evaluate(c);
         r.success = m.success;
         r.detail = m.detail;
-        r.waitedMs = android.os.SystemClock.uptimeMillis() - t0;
+        r.waitedMs = RuntimeMetrics.nowMs() - t0;
         return r;
     }
 
@@ -99,7 +99,7 @@ public final class Verifier {
      */
     public VerifyResult verifyWaitWithToken(AgentModels.Condition c, int timeoutMs, int pollMs,
                                             EventWaiter.CancellationToken token) {
-        long t0 = android.os.SystemClock.uptimeMillis();
+        long t0 = RuntimeMetrics.nowMs();
         VerifyResult r = new VerifyResult();
         if (c == null || c.isEmpty()) {
             r.success = true;
@@ -114,7 +114,7 @@ public final class Verifier {
             last[0] = m;
             return m != null && m.success;
         }, EventWaiter.EventFilter.ALL, Math.max(0, timeoutMs), tk, poll);
-        r.waitedMs = android.os.SystemClock.uptimeMillis() - t0;
+        r.waitedMs = RuntimeMetrics.nowMs() - t0;
         r.waitStatus = wr.name();
         r.degradedWait = wr.degradedWait;
         if (wr.status == EventWaiter.Status.SATISFIED) {
