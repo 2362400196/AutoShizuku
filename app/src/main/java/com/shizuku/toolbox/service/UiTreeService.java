@@ -10,6 +10,9 @@ import android.text.TextUtils;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import com.shizuku.toolbox.agent.EventWaiter;
+
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -69,6 +72,62 @@ public class UiTreeService extends AccessibilityService {
     /** 当前窗口/内容变化纪元（感知层缓存失效依据） */
     public static long stateEpoch() {
         return STATE_EPOCH.get();
+    }
+
+    /** 进程内事件订阅者（APERT Runtime P1：事件驱动等待，不再靠调用方轮询 epoch） */
+    private static final CopyOnWriteArrayList<EventWaiter.Listener> EVENT_LISTENERS =
+            new CopyOnWriteArrayList<>();
+
+    /** 事件源适配：版本=STATE_EPOCH，可用性=无障碍是否已连接 */
+    private static final EventWaiter.EventSource EVENT_SOURCE = new EventWaiter.EventSource() {
+        @Override
+        public long currentVersion() {
+            return STATE_EPOCH.get();
+        }
+
+        @Override
+        public boolean isAvailable() {
+            return instance != null;
+        }
+
+        @Override
+        public void register(EventWaiter.Listener listener) {
+            if (listener != null) {
+                EVENT_LISTENERS.addIfAbsent(listener);
+            }
+        }
+
+        @Override
+        public void unregister(EventWaiter.Listener listener) {
+            if (listener != null) {
+                EVENT_LISTENERS.remove(listener);
+            }
+        }
+    };
+
+    public static EventWaiter.EventSource eventSource() {
+        return EVENT_SOURCE;
+    }
+
+    public static void addEventListener(EventWaiter.Listener listener) {
+        if (listener != null) {
+            EVENT_LISTENERS.addIfAbsent(listener);
+        }
+    }
+
+    public static void removeEventListener(EventWaiter.Listener listener) {
+        if (listener != null) {
+            EVENT_LISTENERS.remove(listener);
+        }
+    }
+
+    private static void notifyEventListeners(int eventType, long version) {
+        for (EventWaiter.Listener l : EVENT_LISTENERS) {
+            try {
+                l.onEvent(eventType, version);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /**
@@ -302,11 +361,12 @@ public class UiTreeService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // 不逐事件处理，只 bump 纪元让感知层缓存失效（Phase 7 增量感知）
+        // 不逐事件处理，只 bump 纪元让感知层缓存失效，并通知事件订阅者（APERT Runtime P1）
         int type = event == null ? 0 : event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            STATE_EPOCH.incrementAndGet();
+            long version = STATE_EPOCH.incrementAndGet();
+            notifyEventListeners(type, version);
         }
     }
 

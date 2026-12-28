@@ -51,6 +51,12 @@
   - **明确容量错误**：清理过期后仍达容量上限（默认 256 条活跃记录）且目标指纹无活跃占位时，`claim` 返回新增的 `CAPACITY_EXCEEDED`；已有活跃占位仍优先返回 `DUPLICATE`；`AgentRuntime` 将容量失败映射为 `final_status=CAPACITY_EXCEEDED`（附 `replay_guard_capacity_exceeded=true`）并写审计 `plan_claim_rejected`（`reason=capacity_exceeded`），不进入执行、不占用 display、实例占位由 `finally` 正常释放
   - **容量与登记原子**：`claim` 的「清理过期 → 重复判定 → 容量判定 → 写入」在同一临界区完成，并发下不超上限、不误删活跃记录；`releaseIfOwned`/`mark*` 保持 owner 比较与原子迁移，禁止 `COMPLETED`/`UNCERTAIN` 回退或释放
   - **单测**：`PlanReplayGuardTest` 新增 7 例（容量满保护活跃 `DISPATCHED`/`UNCERTAIN`/`COMPLETED`、过期清理后新 claim 成功、活跃占满返回 `CAPACITY_EXCEEDED` 且已有指纹仍是 `DUPLICATE`、旧 owner release/mark 不影响新 owner、并发同指纹仅一个成功、非法状态迁移拒绝、并发容量不淘汰不超限），该测试类 18 例；全量 155 例 0 失败
+- **统一事件等待 EventWaiter（v1.35，APERT Runtime 性能与可靠性改造 P1）**：把运行时里「固定间隔轮询」的等待统一替换为单一实现的 `EventWaiter`（纯 Java，可 JVM 单测），事件只表示「需要重新检查」，是否满足一律由调用方传入的条件判定：
+  - **不丢事件**：先读注册前版本 → 注册监听 → 读注册后基线 → 立即求值一次；注册窗口内的版本变化/事件通过基线比较与立即求值捕获；事件到达后按 `debounce` 静默窗口合并同一批高频事件，只触发一次条件求值
+  - **结果语义严格区分**：`SATISFIED / TIMEOUT / CANCELLED / INTERRUPTED / SOURCE_UNAVAILABLE`；超时后仅做**一次**兜底感知（不恢复周期轮询）；取消优先于超时；线程中断返回 `INTERRUPTED` 并恢复中断标记；`finally` 始终注销监听器
+  - **事件源不可用降级**：主屏无障碍断连/虚拟屏等场景降级为低频（`fallback interval`）、**有上限**（`MAX_FALLBACK_POLLS`）的兜底感知，并记 `event_wait_source_unavailable` / `event_wait_fallback_used` 指标；达到上限仍不满足返回 `SOURCE_UNAVAILABLE`
+  - **接入真实调用链**：`UiTreeService` 新增事件订阅（窗口状态/内容变化时递增 `STATE_EPOCH` 并通知 `EventWaiter.Listener`）；`ActionDispatcher.waitEpochChange()`（删除 40ms 轮询）、`verifyEffect()`（按动作类型给等待预算：`launch_app` 1500ms、`press_back/scroll/swipe` 600ms、其余 800ms；到达即返回）、`wait_until`（事件驱动，`poll_interval_ms` 仅作事件源不可用兜底间隔）、`AgentRuntime` 后置验证 `Verifier.verifyWait()`（条件满足立即返回，不再等下一个 250ms 周期）全部复用同一 `EventWaiter`；`doLaunchApp`/`doInputText` 的盲睡改为可取消、可被事件提前唤醒的等待
+  - **单测**：新增 `EventWaiterTest` 22 例（事件先于等待/等待先于事件/无关事件过滤/事件后条件不满足继续等待/去抖合并/超时仅一次兜底/取消与超时区分/中断恢复标记/各路径监听器释放/事件源不可用降级与有上限兜底/指标/`Verifier` 取消与超时语义），全量 177 例 0 失败
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -153,7 +159,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例，共 155 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例，共 177 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

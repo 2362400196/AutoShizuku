@@ -46,6 +46,13 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **明确容量错误**：清理过期后仍达到容量上限（默认 256 条活跃记录）且新指纹没有可覆盖的过期占位时，`claim` 返回 `CAPACITY_EXCEEDED`；`AgentRuntime` 返回 `final_status=CAPACITY_EXCEEDED`、`replay_guard_capacity_exceeded=true`，写审计 `plan_claim_rejected`（`reason=capacity_exceeded`），不执行计划、不占 display，由 `finally` 释放任务实例占位。已有活跃占位的指纹仍返回 `DUPLICATE_PLAN`（不因容量满误报容量错误）。
 > - **并发与状态机语义不变**：`claim` 的清理/重复判定/容量判定/写入在同一临界区完成（容量不超限、不误删活跃记录）；`releaseIfOwned` 仍为 owner 比较 + `CLAIMED` 状态 + 原子删除；禁止 `COMPLETED` / `UNCERTAIN` 回退为 `CLAIMED` 或释放。
 > - **单测**：`PlanReplayGuardTest` 新增 7 例覆盖上述场景（含并发容量抢槽、旧 owner release 不影响新 owner、非法迁移拒绝），该测试类 18 例；全量 155 例 0 失败。
+>
+> **v1.35 统一事件等待 EventWaiter（APERT Runtime 性能与可靠性改造 P1）**
+> - **单一实现**：`EventWaiter` 提供 `await(condition, filter, timeoutMs, cancellationToken)`，结果 `SATISFIED / TIMEOUT / CANCELLED / INTERRUPTED / SOURCE_UNAVAILABLE`；先注册监听再读版本基线并立即求值（不丢注册窗口内的事件）；事件只触发「重新检查」，是否满足由条件谓词判定；高频事件按 `debounce` 窗口合并。
+> - **超时/取消/中断语义**：超时后仅做一次兜底感知（不恢复周期轮询）；取消与超时严格区分；线程中断返回 `INTERRUPTED` 并恢复中断标记；所有返回路径 `finally` 注销监听器。
+> - **事件源不可用降级**：无障碍未连接 / 虚拟屏等场景使用低频、有上限（`MAX_FALLBACK_POLLS`）的兜底感知并记指标；达到上限仍不满足返回 `SOURCE_UNAVAILABLE`。
+> - **真实调用链接入**：`UiTreeService` 新增无障碍事件订阅（`eventSource()` / `addEventListener` / `removeEventListener`）；`ActionDispatcher.waitEpochChange()`（移除 40ms 轮询）、`verifyEffect()`（按动作类型给等待预算，事件到达即返回）、`wait_until`（事件驱动，`poll_interval_ms` 仅作降级兜底间隔）、`Verifier.verifyWait()`（条件满足立即返回，不等 250ms 周期）统一复用 `EventWaiter`；`doLaunchApp` / `doInputText` 的盲睡改为可取消等待。
+> - **单测**：新增 `EventWaiterTest` 22 例，全量 177 例 0 失败。
 
 ## 1. 快速开始
 

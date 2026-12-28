@@ -63,6 +63,8 @@ public final class ActionDispatcher {
     private final ConditionEvaluator finder;
     /** 目标屏：0=主屏；>0=虚拟屏 displayId（input -d N / am start --display N / vdScreenshotSync） */
     private final int display;
+    /** APERT Runtime P1：统一事件等待器（主屏订阅无障碍事件；虚拟屏降级低频兜底） */
+    private final EventWaiter waiter;
 
     public ActionDispatcher(Context appContext, ConditionEvaluator finder) {
         this(appContext, finder, 0);
@@ -73,6 +75,8 @@ public final class ActionDispatcher {
         this.shell = ShellManager.get(this.appContext);
         this.finder = finder;
         this.display = Math.max(0, display);
+        this.waiter = new EventWaiter(
+                this.display <= 0 ? UiTreeService.eventSource() : EventWaiter.UNAVAILABLE_SOURCE);
     }
 
     /** 按屏注入前缀：主屏 input ...；虚拟屏 input -d N ... */
@@ -160,6 +164,9 @@ public final class ActionDispatcher {
         if (trackEffect && EFFECT_NOT_CHECKED.equals(r.effectStatus) && S_SUCCESS.equals(r.status)) {
             verifyEffect(action, r, epochBefore);
         }
+        if (cancelled.getAsBoolean() && !S_CANCELLED.equals(r.status)) {
+            r.status = S_CANCELLED;
+        }
         r.durationMs = android.os.SystemClock.uptimeMillis() - t0;
         return r;
     }
@@ -187,9 +194,9 @@ public final class ActionDispatcher {
     }
 
     /**
-     * 动作返回成功后的效果核实：
+     * 动作返回成功后的效果核实（APERT Runtime P1：事件驱动，取消统一固定 settle）：
      * - input_text 优先回读当前焦点输入框文本，与输入内容比对；
-     * - 其它动作观察无障碍窗口/内容变化事件（UiTreeService.stateEpoch）一段时间；
+     * - 其它动作按动作类型对应超时预算等待无障碍窗口/内容变化事件（事件到达即返回，不轮询）；
      * - 观察不到变化时标记 uncertain（不判失败、不自动重放），提示上游先用 agent_get_state 核实。
      */
     private void verifyEffect(AgentModels.Action a, DispatchResult r, long epochBefore) {
@@ -225,7 +232,7 @@ public final class ActionDispatcher {
             r.effectDetail = "动作返回成功，但未能回读输入框内容，也未观察到窗口/内容变化；可能已输入，也可能未生效";
             return;
         }
-        int settleMs = "launch_app".equals(type) ? 1500 : 700;
+        int settleMs = effectWaitMs(type);
         boolean changed = waitEpochChange(epochBefore, settleMs);
         if (changed) {
             r.effectStatus = EFFECT_CONFIRMED;
@@ -237,25 +244,62 @@ public final class ActionDispatcher {
                 + "也可能未生效；请先用 agent_get_state 核实，不要直接重放（避免重复发送/支付）";
     }
 
-    /** 等待无障碍窗口/内容变化事件（纪元变化），超时返回 false */
-    private static boolean waitEpochChange(long epochBefore, int timeoutMs) {
-        if (epochBefore < 0) {
+    /** 按动作类型给出效果等待预算（事件到达即返回；超时仅表示未观察到变化） */
+    private static int effectWaitMs(String type) {
+        if ("launch_app".equals(type)) {
+            return 1500;
+        }
+        if ("press_back".equals(type) || "scroll".equals(type) || "swipe".equals(type)) {
+            return 600;
+        }
+        return 800;
+    }
+
+    /**
+     * 等待无障碍窗口/内容变化事件（事件驱动，P1 起不再 40ms 轮询 epoch）。
+     * 超时返回 false；取消提前结束（调用方随后把结果标为 CANCELLED）。
+     */
+    private boolean waitEpochChange(long epochBefore, int timeoutMs) {
+        if (epochBefore < 0 || display > 0 || !UiTreeService.isConnected()) {
             return false;
         }
-        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0, timeoutMs);
-        while (true) {
-            if (UiTreeService.stateEpoch() != epochBefore) {
-                return true;
+        EventWaiter.WaitResult wr = waiter.await(
+                () -> UiTreeService.stateEpoch() != epochBefore,
+                EventWaiter.EventFilter.ALL,
+                Math.max(0, timeoutMs),
+                () -> isCancelled());
+        return wr.status == EventWaiter.Status.SATISFIED;
+    }
+
+    /** 可被取消/事件提前唤醒的短等待（替代盲睡；事件到达或超时即返回） */
+    private void settleAfterChange(long maxMs) throws CancelledException {
+        if (display <= 0 && UiTreeService.isConnected()) {
+            long ep = UiTreeService.stateEpoch();
+            waiter.await(
+                    () -> UiTreeService.stateEpoch() != ep || isCancelled(),
+                    EventWaiter.EventFilter.ALL,
+                    Math.max(0L, maxMs),
+                    () -> isCancelled());
+        } else {
+            long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, maxMs);
+            while (true) {
+                if (isCancelled()) {
+                    throw new CancelledException();
+                }
+                long remain = deadline - android.os.SystemClock.uptimeMillis();
+                if (remain <= 0) {
+                    break;
+                }
+                try {
+                    Thread.sleep(Math.min(20L, remain));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new CancelledException();
+                }
             }
-            if (android.os.SystemClock.uptimeMillis() >= deadline) {
-                return false;
-            }
-            try {
-                Thread.sleep(40);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
+        }
+        if (isCancelled()) {
+            throw new CancelledException();
         }
     }
 
@@ -299,7 +343,7 @@ public final class ActionDispatcher {
         // 热启动会停留在上次页面（如用户主页/搜索页），后续前置等待可能误判或失败。
         if (a.argBool("force_stop", false)) {
             runShell("am force-stop " + pkg, 10, r);
-            try { Thread.sleep(600); } catch (InterruptedException ie) { throw new CancelledException(); }
+            settleAfterChange(600);
         }
         if (display > 0) {
             String comp = resolveLauncherComponent(pkg, r);
@@ -439,7 +483,7 @@ public final class ActionDispatcher {
                 r.resolvedTarget = f.candidates.isEmpty() ? null : f.candidates.get(0);
                 JSONObject t = r.resolvedTarget;
                 runInput("tap " + t.optInt("center_x", 0) + " " + t.optInt("center_y", 0), 10, r);
-                Thread.sleep(350);
+                settleAfterChange(350);
             } finally {
                 f.recycleAll();
             }
@@ -472,7 +516,7 @@ public final class ActionDispatcher {
             runInput("keyevent 279", 15, r);
         }
         if (submit) {
-            Thread.sleep(120);
+            sleepCancellable(120);
             runInput("keyevent 66", 10, r);
         }
     }
@@ -632,41 +676,45 @@ public final class ActionDispatcher {
             return;
         }
         int timeout = Math.max(300, Math.min(60_000, a.argInt("timeout_ms", 5000)));
+        // poll_interval_ms 仅作为「事件源不可用时」的低频兜底间隔（事件可用时完全事件驱动）
         int poll = Math.max(80, Math.min(1000, a.argInt("poll_interval_ms", 250)));
-        long deadline = android.os.SystemClock.uptimeMillis() + timeout;
-        boolean watchEpoch = display <= 0 && UiTreeService.isConnected();
+        final ConditionEvaluator.MatchResult[] last = {null};
+        EventWaiter.WaitResult wr = waiter.await(() -> {
+            ConditionEvaluator.MatchResult m = finder.evaluate(c);
+            last[0] = m;
+            return m.success;
+        }, EventWaiter.EventFilter.ALL, timeout, () -> isCancelled(), poll);
+        if (wr.status == EventWaiter.Status.SATISFIED) {
+            r.status = S_SUCCESS;
+            return;
+        }
+        if (wr.status == EventWaiter.Status.CANCELLED) {
+            throw new CancelledException();
+        }
+        if (wr.status == EventWaiter.Status.INTERRUPTED) {
+            Thread.currentThread().interrupt();
+        }
+        r.status = S_TIMEOUT;
+        String detail = last[0] == null ? "未知" : last[0].detail;
+        r.error = "等待条件超时（" + timeout + "ms）：" + detail;
+    }
+
+    /** 可取消的短等待（保留必要节拍，取消时立即结束） */
+    private void sleepCancellable(long ms) throws CancelledException {
+        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, ms);
         while (true) {
             if (isCancelled()) {
                 throw new CancelledException();
             }
-            ConditionEvaluator.MatchResult m = finder.evaluate(c);
-            if (m.success) {
-                r.status = S_SUCCESS;
-                break; // 走 dispatch() 末尾统一计算 durationMs，避免成功等待耗时恒为 0
-            }
-            if (android.os.SystemClock.uptimeMillis() >= deadline) {
-                r.status = S_TIMEOUT;
-                r.error = "等待条件超时（" + timeout + "ms）：" + m.detail;
-                return;
-            }
-            sleepOrWake(poll, watchEpoch ? UiTreeService.stateEpoch() : -1L);
-        }
-    }
-
-    /**
-     * 事件驱动等待（v1.24）：按 poll 间隔分段睡眠，期间无障碍窗口/内容变化事件（纪元变化）
-     * 会立即唤醒重新求值条件，不必等满整个轮询间隔；无事件时行为与固定轮询一致。
-     */
-    private static void sleepOrWake(int pollMs, long epoch) throws InterruptedException {
-        long deadline = android.os.SystemClock.uptimeMillis() + pollMs;
-        while (true) {
             long remain = deadline - android.os.SystemClock.uptimeMillis();
             if (remain <= 0) {
                 return;
             }
-            Thread.sleep(Math.min(40L, remain));
-            if (epoch >= 0 && UiTreeService.stateEpoch() != epoch) {
-                return;
+            try {
+                Thread.sleep(Math.min(20L, remain));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new CancelledException();
             }
         }
     }
