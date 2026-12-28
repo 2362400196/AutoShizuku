@@ -346,6 +346,7 @@ public final class AgentRuntime {
      */
     public JSONObject executePlan(AgentModels.ActionPlan plan, int display, long totalTimeoutMs) throws Exception {
         display = Math.max(0, display);
+        final int targetDisplay = display;
         final long totalTimeoutBudgetMs = Math.max(0L, totalTimeoutMs);
         final PerceptionProvider perception = perception(display);
         final ConditionEvaluator evaluator = evaluator(display);
@@ -357,6 +358,8 @@ public final class AgentRuntime {
         TraceRecorder.TaskTrace trace = TraceRecorder.begin(plan.taskId, plan.goal);
         final String taskId = trace.taskId;
         plan.taskId = taskId;
+        final String traceId = java.util.UUID.randomUUID().toString();
+        trace.traceId = traceId;
         final String planId = plan.planId == null ? "" : plan.planId;
         final long startedAt = System.currentTimeMillis();
         final long uptimeDeadline = totalTimeoutBudgetMs > 0
@@ -390,6 +393,13 @@ public final class AgentRuntime {
         boolean replayClaimed = false;
         boolean actionDispatched = false;
         boolean dispatchThrew = false;
+        // P2：driver 写入的可变终态/派发标记（异常退出时也同步回外层局部变量，供 finally 防重放终态使用）
+        final Outcome outcome = new Outcome();
+        outcome.finalStatus = ST_FAILED;
+        final BatchExecutionContext bctx = new BatchExecutionContext(
+                instanceId, planFp, traceId, plan.basedOnStateVersion)
+                .withDeadline(uptimeDeadline, () -> android.os.SystemClock.uptimeMillis())
+                .withCancellation(() -> cancelFlag.get() || timedOut.getAsBoolean());
 
         try {
             // ---- 0) 任务实例占位：同一外部 task_id 全局唯一（Stage 3，禁止并发/重复使用同一 task_id）
@@ -625,6 +635,7 @@ public final class AgentRuntime {
             }
             replayFingerprint = fingerprint;
             replayClaimed = true;
+            outcome.replayFingerprint = replayFingerprint;
 
             // ---- 5) 设备/屏幕级互斥：原子占用该 display，失败返回 DEVICE_BUSY
             String owner = DISPLAY_OWNER.putIfAbsent(display, taskId);
@@ -682,7 +693,7 @@ public final class AgentRuntime {
 
             AuditLog.write("task_start", new JSONObject()
                     .put("task_id", taskId).put("task_instance_id", instanceId)
-                    .put("plan_id", planId)
+                    .put("plan_id", planId).put("trace_id", traceId)
                     .put("goal", plan.goal == null ? "" : plan.goal)
                     .put("actions", plan.actions.size())
                     .put("display_id", display)
@@ -692,456 +703,754 @@ public final class AgentRuntime {
                     .put("model_confirmed_flag", plan.confirmed)
                     .put("policy", policySummaryJson(plan, ctx, appContext)));
 
-            // ---- 7) 动作循环
-            String expectedFg = initialFg;
-            for (int i = 0; i < plan.actions.size(); i++) {
-                if (timedOut.getAsBoolean() && !cancelFlag.get()) {
-                    finalStatus = ST_TOTAL_TIMEOUT;
-                    finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（第 " + (i + 1) + " 步前）";
-                    break;
-                }
-                if (cancelled.getAsBoolean()) {
-                    finalStatus = ST_CANCELLED;
-                    finalError = "第 " + (i + 1) + " 步前任务被取消";
-                    break;
-                }
-                AgentModels.Action a = plan.actions.get(i);
-                touchTask(taskRec, ST_RUNNING, i + 1, a.id, a.type);
-                TaskIsland.taskStep(appContext, i + 1, plan.actions.size(), a.type, RiskPolicy.summary(a));
-                TraceRecorder.Step step = new TraceRecorder.Step(a.id, a.type);
+            // ---- 7) 动作循环（P2：交由 ActionBatchExecutor 编排，AgentRuntime 作为 StepDriver 复用既有组件；
+            //          保留统一校验/风险/授权/防重放/审计语义，不建立第二套执行入口）
+            outcome.finalStatus = finalStatus;
+            outcome.finalError = finalError;
+            outcome.expectedFg = initialFg;
+            final int totalActions = plan.actions.size();
 
-                // 每步按最新前台状态重新求风险策略（目标应用变化会影响判定）
-                String fgNow = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
-                try {
-                    String f = perception.snapshotLight().foregroundPackage;
-                    if (f != null && !f.isEmpty()) {
-                        fgNow = f;
+            final ActionBatchExecutor.StepDriver driver = new ActionBatchExecutor.StepDriver() {
+                private TraceRecorder.Step curStep;
+                private RiskPolicy.Decision curDecision;
+                private String curDigest;
+                private boolean curGrantConsumed;
+                private ActionDispatcher.DispatchResult curDr;
+
+                private RiskPolicy.Decision evalDecision(AgentModels.Action a, String fgNow) {
+                    JSONObject actx = new JSONObject();
+                    putQuiet(actx, "foreground_package", fgNow);
+                    putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
+                    putQuiet(actx, "app_rule", AppGuard.ruleFor(appContext, fgNow));
+                    putCaller(actx);
+                    return RiskPolicy.evaluate(a, actx);
+                }
+
+                @Override
+                public boolean isSideEffectStep(BatchExecutionContext ctx, int index, AgentModels.Action a) {
+                    try {
+                        String fg = outcome.expectedFg == null ? "" : outcome.expectedFg;
+                        try {
+                            PerceptionProvider.Snapshot sn = perception.snapshotLight();
+                            if (sn != null && sn.foregroundPackage != null && !sn.foregroundPackage.isEmpty()) {
+                                fg = sn.foregroundPackage;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if ("launch_app".equals(a.type)) {
+                            String lp = a.argString("package", "").trim();
+                            if (!lp.isEmpty()) {
+                                fg = lp;
+                            }
+                        }
+                        RiskPolicy.Decision d = evalDecision(a, fg);
+                        return d != null && d.sideEffect;
+                    } catch (Throwable t) {
+                        // 无法判定风险时保守视为有副作用（默认停止）
+                        return true;
                     }
-                } catch (Throwable ignored) {
-                }
-                // ---- Stage 4：动作级轻量状态校验（前台应用变化 → 停止剩余动作，要求重新观察规划）
-                if (expectedFg.isEmpty() && !fgNow.isEmpty()) {
-                    expectedFg = fgNow;
-                }
-                if (!"launch_app".equals(a.type) && !expectedFg.isEmpty()
-                        && !fgNow.isEmpty() && !expectedFg.equals(fgNow)) {
-                    String msg = "执行前前台应用已变化（计划预期 " + expectedFg + "，实际 " + fgNow
-                            + "）：剩余动作已停止，请重新观察当前状态并重新规划";
-                    step.status = ST_REPLAN_REQUIRED;
-                    step.error = msg;
-                    trace.steps.add(step);
-                    results.put(AgentModels.result(taskId, a, ST_REPLAN_REQUIRED,
-                            System.currentTimeMillis(), 0, null, msg));
-                    finalStatus = ST_REPLAN_REQUIRED;
-                    finalError = a.id + "：" + msg;
-                    JSONObject rr = new JSONObject();
-                    putQuiet(rr, "task_id", taskId);
-                    putQuiet(rr, "plan_id", planId);
-                    putQuiet(rr, "action_id", a.id);
-                    putQuiet(rr, "expected_foreground_package", expectedFg);
-                    putQuiet(rr, "actual_foreground_package", fgNow);
-                    putQuiet(rr, "replan_required", true);
-                    AuditLog.write("replan_required", rr);
-                    break;
-                }
-                JSONObject actx = new JSONObject();
-                putQuiet(actx, "foreground_package", fgNow);
-                putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
-                putQuiet(actx, "app_rule", AppGuard.ruleFor(appContext, fgNow));
-                putCaller(actx);
-                RiskPolicy.Decision decision = RiskPolicy.evaluate(a, actx);
-                String digest = RiskPolicy.actionDigest(a);
-
-                // 应用级护栏 user_only：运行中前台落入需用户本人操作的应用（如用户刚切到系统设置/支付页），
-                // 不派发该动作，直接停止并把控制权交还用户。
-                if (decision.handoffToUser) {
-                    String msg = "应用级护栏：前台应用「" + fgNow + "」需用户本人操作（user_only），"
-                            + "设备端不自动执行 " + a.type + "，已停止并交还用户";
-                    JSONObject h = new JSONObject();
-                    putQuiet(h, "task_id", taskId);
-                    putQuiet(h, "plan_id", planId);
-                    putQuiet(h, "action_id", a.id);
-                    putQuiet(h, "type", a.type);
-                    putQuiet(h, "foreground_package", fgNow);
-                    putQuiet(h, "app_rule", decision.appRule);
-                    putQuiet(h, "reason", msg);
-                    putQuiet(h, "action_summary", RiskPolicy.summary(a));
-                    handoff.put(h);
-                    step.status = "NEEDS_USER";
-                    step.error = msg;
-                    trace.steps.add(step);
-                    JSONObject nr = AgentModels.result(taskId, a, "NEEDS_USER",
-                            System.currentTimeMillis(), 0, null, msg);
-                    putQuiet(nr, "policy_risk", decision.level);
-                    putQuiet(nr, "handoff_to_user", true);
-                    results.put(nr);
-                    finalStatus = ST_NEEDS_USER;
-                    finalError = a.id + "：" + msg;
-                    AuditLog.write("needs_user", new JSONObject()
-                            .put("task_id", taskId).put("plan_id", planId)
-                            .put("action_id", a.id).put("type", a.type)
-                            .put("foreground_package", fgNow).put("phase", "run"));
-                    break;
                 }
 
-                // request_confirmation：设备侧确认流（通知按钮 / agent_confirm_task）
-                if ("request_confirmation".equals(a.type)) {
-                    String reason = a.reason == null || a.reason.isEmpty()
-                            ? a.argString("reason", "") : a.reason;
-                    String summary = a.summary == null || a.summary.isEmpty()
-                            ? a.argString("summary", "") : a.summary;
-                    long timeout = Math.min(Math.max(a.timeoutMs, 10_000L), 120_000L);
-                    setTaskStatus(taskRec, ST_WAITING_CONFIRMATION);
-                    String verdict = AgentConfirmation.await(appContext, taskId, a.id,
-                            reason, summary, timeout, cancelled);
-                    setTaskStatus(taskRec, ST_RUNNING);
-                    if ("granted".equals(verdict)) {
-                        RuntimeMetrics.recordConfirmation(true);
-                        dr2Success(step);
-                        JSONObject ok = AgentModels.result(taskId, a, "SUCCESS",
-                                System.currentTimeMillis(), 0, null, null);
-                        results.put(ok);
-                        AuditLog.write("confirmation_granted",
-                                confirmationPayload(taskId, planId, a, decision, digest, reason));
-                        continue;
+                @Override
+                public ActionBatchExecutor.Flow prepareStep(BatchExecutionContext ctx, int index,
+                                                            AgentModels.Action a, StepResult sr) throws Exception {
+                    curGrantConsumed = false;
+                    curDr = null;
+                    touchTask(taskRec, ST_RUNNING, index + 1, a.id, a.type);
+                    TaskIsland.taskStep(appContext, index + 1, totalActions, a.type, RiskPolicy.summary(a));
+                    TraceRecorder.Step step = new TraceRecorder.Step(a.id, a.type);
+                    step.traceId = traceId;
+                    step.actionDigest = sr.actionDigest;
+                    step.startedAtMs = sr.startedAtMs;
+                    curStep = step;
+
+                    // 每步按最新前台状态重新求风险策略（目标应用变化会影响判定）
+                    String fgNow = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
+                    try {
+                        PerceptionProvider.Snapshot sn = perception.snapshotLight();
+                        if (sn != null) {
+                            if (sn.foregroundPackage != null && !sn.foregroundPackage.isEmpty()) {
+                                fgNow = sn.foregroundPackage;
+                            }
+                            sr.beforeStateVersion = sn.stateVersion;
+                            ctx.stateVersion = sn.stateVersion;
+                        }
+                    } catch (Throwable ignored) {
                     }
-                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
-                        step.status = ST_TOTAL_TIMEOUT;
-                        step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（等待确认期间）";
+                    // ---- Stage 4：动作级轻量状态校验（前台应用变化 → 停止剩余动作，要求重新观察规划）
+                    if (outcome.expectedFg.isEmpty() && !fgNow.isEmpty()) {
+                        outcome.expectedFg = fgNow;
+                    }
+                    if (!"launch_app".equals(a.type) && !outcome.expectedFg.isEmpty()
+                            && !fgNow.isEmpty() && !outcome.expectedFg.equals(fgNow)) {
+                        String msg = "执行前前台应用已变化（计划预期 " + outcome.expectedFg + "，实际 " + fgNow
+                                + "）：剩余动作已停止，请重新观察当前状态并重新规划";
+                        step.status = ST_REPLAN_REQUIRED;
+                        step.error = msg;
                         trace.steps.add(step);
-                        JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
-                                System.currentTimeMillis(), timeout, null, step.error);
-                        putQuiet(to, "timeout_kind", "total_timeout");
-                        results.put(to);
-                        RuntimeMetrics.recordConfirmation(false);
-                        AuditLog.write("total_timeout", new JSONObject()
+                        results.put(AgentModels.result(taskId, a, ST_REPLAN_REQUIRED,
+                                System.currentTimeMillis(), 0, null, msg));
+                        outcome.finalStatus = ST_REPLAN_REQUIRED;
+                        outcome.finalError = a.id + "：" + msg;
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = ST_REPLAN_REQUIRED;
+                        sr.errorMessage = msg;
+                        ctx.recoveryRequired = true;
+                        JSONObject rr = new JSONObject();
+                        putQuiet(rr, "task_id", taskId);
+                        putQuiet(rr, "plan_id", planId);
+                        putQuiet(rr, "action_id", a.id);
+                        putQuiet(rr, "expected_foreground_package", outcome.expectedFg);
+                        putQuiet(rr, "actual_foreground_package", fgNow);
+                        putQuiet(rr, "replan_required", true);
+                        AuditLog.write("replan_required", rr);
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+                    JSONObject actx = new JSONObject();
+                    putQuiet(actx, "foreground_package", fgNow);
+                    putQuiet(actx, "trusted_package", AgentPolicy.isTrusted(appContext, fgNow));
+                    putQuiet(actx, "app_rule", AppGuard.ruleFor(appContext, fgNow));
+                    putCaller(actx);
+                    RiskPolicy.Decision decision = RiskPolicy.evaluate(a, actx);
+                    String digest = RiskPolicy.actionDigest(a);
+                    curDecision = decision;
+                    curDigest = digest;
+                    sr.actionDigest = digest;
+
+                    // 应用级护栏 user_only：运行中前台落入需用户本人操作的应用（如用户刚切到系统设置/支付页），
+                    // 不派发该动作，直接停止并把控制权交还用户。
+                    if (decision.handoffToUser) {
+                        String msg = "应用级护栏：前台应用「" + fgNow + "」需用户本人操作（user_only），"
+                                + "设备端不自动执行 " + a.type + "，已停止并交还用户";
+                        JSONObject h = new JSONObject();
+                        putQuiet(h, "task_id", taskId);
+                        putQuiet(h, "plan_id", planId);
+                        putQuiet(h, "action_id", a.id);
+                        putQuiet(h, "type", a.type);
+                        putQuiet(h, "foreground_package", fgNow);
+                        putQuiet(h, "app_rule", decision.appRule);
+                        putQuiet(h, "reason", msg);
+                        putQuiet(h, "action_summary", RiskPolicy.summary(a));
+                        handoff.put(h);
+                        step.status = "NEEDS_USER";
+                        step.error = msg;
+                        trace.steps.add(step);
+                        JSONObject nr = AgentModels.result(taskId, a, "NEEDS_USER",
+                                System.currentTimeMillis(), 0, null, msg);
+                        putQuiet(nr, "policy_risk", decision.level);
+                        putQuiet(nr, "handoff_to_user", true);
+                        results.put(nr);
+                        outcome.finalStatus = ST_NEEDS_USER;
+                        outcome.finalError = a.id + "：" + msg;
+                        AuditLog.write("needs_user", new JSONObject()
                                 .put("task_id", taskId).put("plan_id", planId)
-                                .put("action_id", a.id).put("phase", "confirmation")
-                                .put("total_timeout_ms", totalTimeoutBudgetMs));
-                        finalStatus = ST_TOTAL_TIMEOUT;
-                        finalError = a.id + "：" + step.error;
-                        break;
+                                .put("action_id", a.id).put("type", a.type)
+                                .put("foreground_package", fgNow).put("phase", "run"));
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = ST_NEEDS_USER;
+                        sr.errorMessage = msg;
+                        return ActionBatchExecutor.Flow.STOP;
                     }
-                    String st = "timeout".equals(verdict) ? "NEED_CONFIRMATION" : "CANCELLED";
-                    step.status = st;
-                    step.error = "timeout".equals(verdict)
-                            ? "用户未在 " + timeout + "ms 内确认，计划停止" : "用户取消了确认";
-                    trace.steps.add(step);
-                    results.put(AgentModels.result(taskId, a, st,
-                            System.currentTimeMillis(), timeout, null, step.error));
-                    RuntimeMetrics.recordConfirmation(false);
-                    AuditLog.write("confirmation_" + ("timeout".equals(verdict) ? "timeout" : "denied"),
-                            confirmationPayload(taskId, planId, a, decision, digest, reason));
-                    finalStatus = st;
-                    finalError = a.id + "：" + step.error;
-                    break;
-                }
 
-                // 动作级授权校验与消费（单次消费；必须匹配任务实例/计划指纹/动作位置/摘要/有效期）
-                boolean grantConsumed = false;
-                if (decision.requiresConfirmation) {
-                    ActionGrants.Binding gb = new ActionGrants.Binding(instanceId, planFp, taskId, planId,
-                            a.id, i, digest);
-                    boolean granted = ActionGrants.isGranted(gb) && ActionGrants.consume(gb);
-                    if (!granted) {
-                        JSONObject p = new JSONObject();
-                        putQuiet(p, "task_id", taskId);
-                        putQuiet(p, "plan_id", planId);
-                        putQuiet(p, "action_id", a.id);
-                        putQuiet(p, "type", a.type);
-                        putQuiet(p, "policy_risk", decision.level);
-                        putQuiet(p, "side_effect", decision.sideEffect);
-                        putQuiet(p, "reasons", new JSONArray(decision.reasons));
-                        putQuiet(p, "action_digest", digest);
-                        putQuiet(p, "action_summary", RiskPolicy.summary(a));
-                        pendingExpired.put(p);
-                        step.status = "NEED_CONFIRMATION";
-                        step.error = "动作级确认授权缺失或已过期，已停止计划";
+                    // request_confirmation：设备侧确认流（通知按钮 / agent_confirm_task）
+                    if ("request_confirmation".equals(a.type)) {
+                        String reason = a.reason == null || a.reason.isEmpty()
+                                ? a.argString("reason", "") : a.reason;
+                        String summary = a.summary == null || a.summary.isEmpty()
+                                ? a.argString("summary", "") : a.summary;
+                        long timeout = Math.min(Math.max(a.timeoutMs, 10_000L), 120_000L);
+                        setTaskStatus(taskRec, ST_WAITING_CONFIRMATION);
+                        String verdict = AgentConfirmation.await(appContext, taskId, a.id,
+                                reason, summary, timeout, cancelled);
+                        setTaskStatus(taskRec, ST_RUNNING);
+                        if ("granted".equals(verdict)) {
+                            RuntimeMetrics.recordConfirmation(true);
+                            dr2Success(step);
+                            trace.steps.add(step);
+                            JSONObject ok = AgentModels.result(taskId, a, "SUCCESS",
+                                    System.currentTimeMillis(), 0, null, null);
+                            results.put(ok);
+                            AuditLog.write("confirmation_granted",
+                                    confirmationPayload(taskId, planId, a, decision, digest, reason));
+                            sr.status = StepResult.SUCCEEDED;
+                            return ActionBatchExecutor.Flow.SKIP;
+                        }
+                        if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                            step.status = ST_TOTAL_TIMEOUT;
+                            step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（等待确认期间）";
+                            trace.steps.add(step);
+                            JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
+                                    System.currentTimeMillis(), timeout, null, step.error);
+                            putQuiet(to, "timeout_kind", "total_timeout");
+                            results.put(to);
+                            RuntimeMetrics.recordConfirmation(false);
+                            AuditLog.write("total_timeout", new JSONObject()
+                                    .put("task_id", taskId).put("plan_id", planId)
+                                    .put("action_id", a.id).put("phase", "confirmation")
+                                    .put("total_timeout_ms", totalTimeoutBudgetMs));
+                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                            outcome.finalError = a.id + "：" + step.error;
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = ST_TOTAL_TIMEOUT;
+                            sr.errorMessage = step.error;
+                            return ActionBatchExecutor.Flow.STOP;
+                        }
+                        String st = "timeout".equals(verdict) ? "NEED_CONFIRMATION" : "CANCELLED";
+                        step.status = st;
+                        step.error = "timeout".equals(verdict)
+                                ? "用户未在 " + timeout + "ms 内确认，计划停止" : "用户取消了确认";
                         trace.steps.add(step);
-                        results.put(AgentModels.result(taskId, a, "NEED_CONFIRMATION",
-                                System.currentTimeMillis(), 0, null, step.error));
-                        finalStatus = "NEED_CONFIRMATION";
-                        finalError = a.id + "：" + step.error;
-                        AuditLog.write("grant_invalid", new JSONObject()
+                        results.put(AgentModels.result(taskId, a, st,
+                                System.currentTimeMillis(), timeout, null, step.error));
+                        RuntimeMetrics.recordConfirmation(false);
+                        AuditLog.write("confirmation_" + ("timeout".equals(verdict) ? "timeout" : "denied"),
+                                confirmationPayload(taskId, planId, a, decision, digest, reason));
+                        outcome.finalStatus = st;
+                        outcome.finalError = a.id + "：" + step.error;
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = st;
+                        sr.errorMessage = step.error;
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+
+                    // 动作级授权校验与消费（单次消费；必须匹配任务实例/计划指纹/动作位置/摘要/有效期）
+                    if (decision.requiresConfirmation) {
+                        ActionGrants.Binding gb = new ActionGrants.Binding(instanceId, planFp, taskId, planId,
+                                a.id, index, digest);
+                        boolean granted = ActionGrants.isGranted(gb) && ActionGrants.consume(gb);
+                        if (!granted) {
+                            JSONObject p = new JSONObject();
+                            putQuiet(p, "task_id", taskId);
+                            putQuiet(p, "plan_id", planId);
+                            putQuiet(p, "action_id", a.id);
+                            putQuiet(p, "type", a.type);
+                            putQuiet(p, "policy_risk", decision.level);
+                            putQuiet(p, "side_effect", decision.sideEffect);
+                            putQuiet(p, "reasons", new JSONArray(decision.reasons));
+                            putQuiet(p, "action_digest", digest);
+                            putQuiet(p, "action_summary", RiskPolicy.summary(a));
+                            pendingExpired.put(p);
+                            step.status = "NEED_CONFIRMATION";
+                            step.error = "动作级确认授权缺失或已过期，已停止计划";
+                            trace.steps.add(step);
+                            results.put(AgentModels.result(taskId, a, "NEED_CONFIRMATION",
+                                    System.currentTimeMillis(), 0, null, step.error));
+                            outcome.finalStatus = "NEED_CONFIRMATION";
+                            outcome.finalError = a.id + "：" + step.error;
+                            AuditLog.write("grant_invalid", new JSONObject()
+                                    .put("task_id", taskId).put("task_instance_id", instanceId)
+                                    .put("plan_id", planId).put("plan_fingerprint", planFp)
+                                    .put("action_id", a.id).put("action_index", index)
+                                    .put("action_digest", digest));
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = "NEED_CONFIRMATION";
+                            sr.errorMessage = step.error;
+                            return ActionBatchExecutor.Flow.STOP;
+                        }
+                        curGrantConsumed = true;
+                        AuditLog.write("action_grant_consumed", new JSONObject()
                                 .put("task_id", taskId).put("task_instance_id", instanceId)
                                 .put("plan_id", planId).put("plan_fingerprint", planFp)
-                                .put("action_id", a.id).put("action_index", i)
-                                .put("action_digest", digest));
-                        break;
+                                .put("action_id", a.id).put("action_index", index)
+                                .put("action_digest", digest)
+                                .put("policy_risk", decision.level));
                     }
-                    grantConsumed = true;
-                    AuditLog.write("action_grant_consumed", new JSONObject()
-                            .put("task_id", taskId).put("task_instance_id", instanceId)
-                            .put("plan_id", planId).put("plan_fingerprint", planFp)
-                            .put("action_id", a.id).put("action_index", i)
-                            .put("action_digest", digest)
-                            .put("policy_risk", decision.level));
-                }
 
-                // 前置条件：立即求值，不等待
-                if (a.precondition != null && !a.precondition.isEmpty()) {
-                    Verifier.VerifyResult pre = verifier.verifyNow(a.precondition);
-                    if (!pre.success) {
-                        step.status = "PRECONDITION_FAILED";
-                        step.error = pre.detail;
-                        trace.steps.add(step);
-                        results.put(AgentModels.result(taskId, a, "PRECONDITION_FAILED",
-                                System.currentTimeMillis(), pre.waitedMs, null, pre.detail));
-                        finalStatus = "PRECONDITION_FAILED";
-                        finalError = a.id + "：" + pre.detail;
-                        break;
-                    }
-                }
-
-                // 执行（含重试；有副作用的动作强制不自动重试，避免重复发送/支付；
-                // 动作效果未核实（uncertain）时同样不自动重试，避免重复产生副作用）
-                ActionDispatcher.DispatchResult dr = null;
-                int attempt = 0;
-                int maxAttempts = Math.max(1, a.retry.maxAttempts);
-                boolean retryCapped = false;
-                boolean retryBlockedUncertain = false;
-                boolean claimLost = false;
-                if (decision.sideEffect && maxAttempts > 1) {
-                    maxAttempts = 1;
-                    retryCapped = true;
-                }
-                while (attempt < maxAttempts) {
-                    attempt++;
-                    if (cancelled.getAsBoolean()) {
-                        break;
-                    }
-                    // 派发前先校验并登记占位仍归属本实例（CLAIMED→DISPATCHED；已 DISPATCHED 幂等）：
-                    // 占位一旦过期/被其他实例占据，拒绝继续派发（尚未产生本次动作的副作用）。
-                    if (!PlanReplayGuard.markDispatched(replayFingerprint, instanceId)) {
-                        claimLost = true;
-                        break;
-                    }
-                    actionDispatched = true;
-                    try {
-                        dr = dispatcher.dispatch(a, cancelled);
-                    } catch (Exception e) {
-                        // 动作派发调用抛出异常：按「可能已产生副作用」处理，不释放占位（finally 标 UNCERTAIN）
-                        dispatchThrew = true;
-                        throw e;
-                    } catch (Error e) {
-                        dispatchThrew = true;
-                        throw e;
-                    }
-                    boolean uncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
-                    boolean retryable = ("FAILED".equals(dr.status) || "TIMEOUT".equals(dr.status))
-                            && !uncertain;
-                    if (!retryable || attempt >= maxAttempts) {
-                        if (uncertain && attempt < maxAttempts) {
-                            retryBlockedUncertain = true;
+                    // 前置条件：立即求值，不等待
+                    if (a.precondition != null && !a.precondition.isEmpty()) {
+                        Verifier.VerifyResult pre = verifier.verifyNow(a.precondition);
+                        if (!pre.success) {
+                            step.status = "PRECONDITION_FAILED";
+                            step.error = pre.detail;
+                            trace.steps.add(step);
+                            results.put(AgentModels.result(taskId, a, "PRECONDITION_FAILED",
+                                    System.currentTimeMillis(), pre.waitedMs, null, pre.detail));
+                            outcome.finalStatus = "PRECONDITION_FAILED";
+                            outcome.finalError = a.id + "：" + pre.detail;
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = "PRECONDITION_FAILED";
+                            sr.errorMessage = pre.detail;
+                            return ActionBatchExecutor.Flow.STOP;
                         }
-                        break;
                     }
-                    if (a.retry.backoffMs > 0) {
-                        Thread.sleep(a.retry.backoffMs);
-                    }
+                    return ActionBatchExecutor.Flow.CONTINUE;
                 }
-                if (claimLost) {
-                    finalStatus = "DUPLICATE_PLAN";
-                    finalError = a.id + "：计划执行占位已失效（过期或被其他实例占用），拒绝继续派发动作";
-                    step.status = "DUPLICATE_PLAN";
-                    step.error = finalError;
+
+                @Override
+                public ActionBatchExecutor.Flow dispatchStep(BatchExecutionContext ctx, int index,
+                                                             AgentModels.Action a, StepResult sr) throws Exception {
+                    TraceRecorder.Step step = curStep;
+                    if (step == null) {
+                        step = new TraceRecorder.Step(a.id, a.type);
+                        step.traceId = traceId;
+                        step.actionDigest = sr.actionDigest;
+                        step.startedAtMs = sr.startedAtMs;
+                        curStep = step;
+                    }
+                    RiskPolicy.Decision decision = curDecision;
+                    String digest = curDigest;
+                    if (decision == null) {
+                        String fg = outcome.expectedFg == null ? "" : outcome.expectedFg;
+                        decision = evalDecision(a, fg);
+                        curDecision = decision;
+                        digest = RiskPolicy.actionDigest(a);
+                        curDigest = digest;
+                    }
+
+                    // 执行（含重试；有副作用的动作强制不自动重试，避免重复发送/支付；
+                    // 动作效果未核实（uncertain）时同样不自动重试；副作用动作派发超时显式 UNCERTAIN、不盲目重试）
+                    ActionDispatcher.DispatchResult dr = null;
+                    int attempt = 0;
+                    int maxAttempts = Math.max(1, a.retry.maxAttempts);
+                    boolean retryCapped = false;
+                    boolean retryBlockedUncertain = false;
+                    boolean claimLost = false;
+                    if (decision.sideEffect && maxAttempts > 1) {
+                        maxAttempts = 1;
+                        retryCapped = true;
+                    }
+                    while (attempt < maxAttempts) {
+                        attempt++;
+                        if (cancelled.getAsBoolean()) {
+                            break;
+                        }
+                        // 派发前先校验并登记占位仍归属本实例（CLAIMED→DISPATCHED；已 DISPATCHED 幂等）：
+                        // 占位一旦过期/被其他实例占据，拒绝继续派发（尚未产生本次动作的副作用）。
+                        if (!PlanReplayGuard.markDispatched(outcome.replayFingerprint, instanceId)) {
+                            claimLost = true;
+                            break;
+                        }
+                        outcome.actionDispatched = true;
+                        try {
+                            dr = dispatcher.dispatch(a, cancelled);
+                        } catch (Exception e) {
+                            // 动作派发调用抛出异常：按「可能已产生副作用」处理，不释放占位（finally 标 UNCERTAIN）
+                            outcome.dispatchThrew = true;
+                            throw e;
+                        } catch (Error e) {
+                            outcome.dispatchThrew = true;
+                            throw e;
+                        }
+                        if (decision.sideEffect && "TIMEOUT".equals(dr.status)) {
+                            // 派发超时 ≠ 动作未发生：有副作用动作显式记为 UNCERTAIN，不自动重试
+                            dr.effectStatus = ActionDispatcher.EFFECT_UNCERTAIN;
+                            if (dr.effectDetail == null || dr.effectDetail.isEmpty()) {
+                                dr.effectDetail = "有副作用的动作派发超时：动作可能已执行，"
+                                        + "结果标记为 UNCERTAIN，不自动重试";
+                            }
+                        }
+                        boolean uncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
+                        boolean retryable = ("FAILED".equals(dr.status) || "TIMEOUT".equals(dr.status))
+                                && !uncertain;
+                        if (!retryable || attempt >= maxAttempts) {
+                            if (uncertain && attempt < maxAttempts) {
+                                retryBlockedUncertain = true;
+                            }
+                            break;
+                        }
+                        if (a.retry.backoffMs > 0) {
+                            sleepBackoffCancellable(a.retry.backoffMs, cancelled);
+                        }
+                    }
+                    curDr = dr;
+                    if (decision.sideEffect && outcome.actionDispatched) {
+                        ctx.dispatchedSideEffect = true;
+                    }
+                    if (claimLost) {
+                        outcome.finalStatus = "DUPLICATE_PLAN";
+                        outcome.finalError = a.id + "：计划执行占位已失效（过期或被其他实例占用），拒绝继续派发动作";
+                        step.status = "DUPLICATE_PLAN";
+                        step.error = outcome.finalError;
+                        trace.steps.add(step);
+                        results.put(AgentModels.result(taskId, a, "DUPLICATE_PLAN",
+                                System.currentTimeMillis(), 0, null, outcome.finalError));
+                        AuditLog.write("plan_claim_lost", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId)
+                                .put("action_id", a.id).put("type", a.type)
+                                .put("task_instance_id", instanceId));
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = "DUPLICATE_PLAN";
+                        sr.errorMessage = outcome.finalError;
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+                    // 可选步骤（optional）：目标不存在或候选无法消歧时记为 SKIPPED，不使整份计划失败
+                    boolean optionalSkipped = false;
+                    if (dr != null && a.optional
+                            && (ActionDispatcher.S_TARGET_NOT_FOUND.equals(dr.status)
+                            || ActionDispatcher.S_AMBIGUOUS_MATCH.equals(dr.status))) {
+                        optionalSkipped = true;
+                        dr.status = "SKIPPED";
+                        dr.effectStatus = ActionDispatcher.EFFECT_NOT_CHECKED;
+                        dr.error = null;
+                        dr.note = (dr.note == null || dr.note.isEmpty() ? "" : dr.note + "；")
+                                + "可选步骤已跳过（" + (a.type == null ? "?" : a.type) + "：目标不存在或无法唯一确定）";
+                    }
+                    step.actionMs = dr == null ? 0 : dr.durationMs;
+                    step.status = dr == null ? "CANCELLED" : dr.status;
+                    step.error = dr == null ? "cancelled" : dr.error;
+                    step.attempts = attempt;
+                    long waitMs = dr != null && "wait_until".equals(a.type) ? dr.durationMs : 0;
+                    step.waitMs = waitMs;
+                    if (dr != null) {
+                        sr.dispatchLatencyMs = dr.durationMs;
+                    }
+                    sr.waitLatencyMs = waitMs;
+                    if (waitMs > 0) {
+                        RuntimeMetrics.recordWait(waitMs);
+                    }
+                    if ("capture_screen".equals(a.type) && dr != null && "SUCCESS".equals(dr.status)) {
+                        RuntimeMetrics.incScreenshot();
+                    }
                     trace.steps.add(step);
-                    results.put(AgentModels.result(taskId, a, "DUPLICATE_PLAN",
-                            System.currentTimeMillis(), 0, null, finalError));
-                    AuditLog.write("plan_claim_lost", new JSONObject()
+                    if (dr != null) {
+                        RuntimeMetrics.recordAction(dr.durationMs);
+                    }
+
+                    if (dr == null) {
+                        boolean total = timedOut.getAsBoolean() && !cancelFlag.get();
+                        if (total) {
+                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                            outcome.finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs
+                                    + "ms（第 " + (index + 1) + " 步执行中）";
+                        } else {
+                            outcome.finalStatus = ST_CANCELLED;
+                            outcome.finalError = "第 " + (index + 1) + " 步取消";
+                        }
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = total ? ST_TOTAL_TIMEOUT : ST_CANCELLED;
+                        sr.errorMessage = outcome.finalError;
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+                    JSONObject actionResult = AgentModels.result(taskId, a, dr.status,
+                            System.currentTimeMillis(), dr.durationMs, dr.resolvedTarget, dr.error);
+                    putQuiet(actionResult, "policy_risk", decision.level);
+                    if (decision.modelRisk != null && !decision.modelRisk.isEmpty()) {
+                        putQuiet(actionResult, "model_risk", decision.modelRisk);
+                    }
+                    if (decision.sideEffect) {
+                        putQuiet(actionResult, "side_effect", true);
+                    }
+                    if (decision.semanticUnknown) {
+                        putQuiet(actionResult, "semantic_unknown", true);
+                    }
+                    if (decision.requiresConfirmation) {
+                        putQuiet(actionResult, "grant_bound", true);
+                    }
+                    if (decision.whitelisted) {
+                        putQuiet(actionResult, "whitelisted", true);
+                    }
+                    if (decision.trustedCaller) {
+                        putQuiet(actionResult, "trusted_caller", true);
+                    }
+                    if (decision.callerName != null && !decision.callerName.isEmpty()) {
+                        putQuiet(actionResult, "caller", decision.callerName);
+                    }
+                    if (retryCapped) {
+                        putQuiet(actionResult, "retry_capped", true);
+                    }
+                    if (retryBlockedUncertain) {
+                        putQuiet(actionResult, "retry_blocked_uncertain", true);
+                    }
+                    if (optionalSkipped) {
+                        putQuiet(actionResult, "optional_skipped", true);
+                    }
+                    // 动作效果核实结果（v1.24）：成功 ≠ 已生效；未核实时标记 uncertain 并提示上游先核实再决定是否重规划
+                    boolean effectUncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
+                    if (ActionDispatcher.EFFECT_CONFIRMED.equals(dr.effectStatus)) {
+                        putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_CONFIRMED);
+                        putQuiet(actionResult, "verified", true);
+                        if (dr.effectDetail != null && !dr.effectDetail.isEmpty()) {
+                            putQuiet(actionResult, "effect_detail", dr.effectDetail);
+                        }
+                    } else if (effectUncertain) {
+                        putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_UNCERTAIN);
+                        putQuiet(actionResult, "verified", false);
+                        putQuiet(actionResult, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
+                        JSONObject u = new JSONObject();
+                        putQuiet(u, "action_id", a.id);
+                        putQuiet(u, "type", a.type);
+                        putQuiet(u, "status", dr.status);
+                        putQuiet(u, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
+                        putQuiet(u, "action_summary", RiskPolicy.summary(a));
+                        uncertainActions.put(u);
+                        RuntimeMetrics.recordUncertain();
+                    }
+                    if (dr.note != null && !dr.note.isEmpty()) {
+                        putQuiet(actionResult, "note", dr.note);
+                    }
+                    if (dr.candidates != null) {
+                        actionResult.put("candidates", dr.candidates);
+                    }
+                    if (dr.imageBase64 != null) {
+                        actionResult.put("has_image", true);
+                        images.add(dr.imageBase64);
+                    }
+                    results.put(actionResult);
+                    AuditLog.write("action", new JSONObject()
                             .put("task_id", taskId).put("plan_id", planId)
+                            .put("trace_id", traceId).put("step_index", index)
                             .put("action_id", a.id).put("type", a.type)
-                            .put("task_instance_id", instanceId));
-                    break;
-                }
-                // 可选步骤（optional）：目标不存在或候选无法消歧时记为 SKIPPED，不使整份计划失败
-                boolean optionalSkipped = false;
-                if (dr != null && a.optional
-                        && (ActionDispatcher.S_TARGET_NOT_FOUND.equals(dr.status)
-                        || ActionDispatcher.S_AMBIGUOUS_MATCH.equals(dr.status))) {
-                    optionalSkipped = true;
-                    dr.status = "SKIPPED";
-                    dr.effectStatus = ActionDispatcher.EFFECT_NOT_CHECKED;
-                    dr.error = null;
-                    dr.note = (dr.note == null || dr.note.isEmpty() ? "" : dr.note + "；")
-                            + "可选步骤已跳过（" + (a.type == null ? "?" : a.type) + "：目标不存在或无法唯一确定）";
-                }
-                step.actionMs = dr == null ? 0 : dr.durationMs;
-                step.status = dr == null ? "CANCELLED" : dr.status;
-                step.error = dr == null ? "cancelled" : dr.error;
-                step.attempts = attempt;
-                long waitMs = dr != null && "wait_until".equals(a.type) ? dr.durationMs : 0;
-                step.waitMs = waitMs;
-                if (waitMs > 0) {
-                    RuntimeMetrics.recordWait(waitMs);
-                }
-                if ("capture_screen".equals(a.type) && dr != null && "SUCCESS".equals(dr.status)) {
-                    RuntimeMetrics.incScreenshot();
-                }
-                trace.steps.add(step);
-                if (dr != null) {
-                    RuntimeMetrics.recordAction(dr.durationMs);
+                            .put("status", dr.status).put("duration_ms", dr.durationMs)
+                            .put("policy_risk", decision.level)
+                            .put("model_risk", decision.modelRisk == null ? "" : decision.modelRisk)
+                            .put("side_effect", decision.sideEffect)
+                            .put("semantic_unknown", decision.semanticUnknown)
+                            .put("requires_confirmation", decision.requiresConfirmation)
+                            .put("whitelisted", decision.whitelisted)
+                            .put("trusted_caller", decision.trustedCaller)
+                            .put("trust_level", decision.trustLevel)
+                            .put("policy_id", decision.policyId)
+                            .put("matched_rule", decision.matchedRule)
+                            .put("action_class", decision.actionClass)
+                            .put("exempted", decision.exempted)
+                            .put("caller", decision.callerName == null ? "" : decision.callerName)
+                            .put("grant_consumed", curGrantConsumed)
+                            .put("action_digest", RiskPolicy.shortDigest(digest))
+                            .put("policy_reasons", new JSONArray(decision.reasons))
+                            .put("args", AuditLog.sanitizeArgs(a.args))
+                            .put("retry_capped", retryCapped)
+                            .put("effect_status", dr.effectStatus == null ? "" : dr.effectStatus)
+                            .put("optional_skipped", optionalSkipped)
+                            .put("state_version_before", sr.beforeStateVersion)
+                            .put("error", dr.error == null ? "" : dr.error));
+
+                    // 可选步骤命中缺失目标：已记 SKIPPED，继续后续动作（不触发失败策略）
+                    if (optionalSkipped) {
+                        sr.status = StepResult.SKIPPED;
+                        return ActionBatchExecutor.Flow.SKIP;
+                    }
+                    // launch_app 成功后更新计划预期前台（后续步骤的状态变化基线）
+                    if ("launch_app".equals(a.type) && "SUCCESS".equals(dr.status)) {
+                        String lp = a.argString("package", "").trim();
+                        outcome.expectedFg = lp;
+                    }
+                    if (!"SUCCESS".equals(dr.status)) {
+                        // 技能总超时：取消谓词到期导致动作返回 CANCELLED，也统一标记 TOTAL_TIMEOUT
+                        if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                            outcome.finalError = a.id + " (" + a.type + ")：超过技能总超时上限 "
+                                    + totalTimeoutBudgetMs + "ms（动作执行/等待期间）";
+                            putQuiet(actionResult, "timeout_kind", "total_timeout");
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = ST_TOTAL_TIMEOUT;
+                            sr.errorMessage = outcome.finalError;
+                            return ActionBatchExecutor.Flow.STOP;
+                        }
+                        // 失败策略：停止并给出重规划依据；on_failure=continue 时仅允许继续非副作用步骤
+                        // （后续副作用步骤由 ActionBatchExecutor 默认阻断）
+                        outcome.finalStatus = dr.status;
+                        outcome.finalError = a.id + " (" + a.type + ")：" + (dr.error == null ? dr.status : dr.error);
+                        sr.status = StepResult.FAILED;
+                        sr.errorCode = dr.status == null ? "FAILED" : dr.status;
+                        sr.errorMessage = dr.error == null ? "" : dr.error;
+                        if ("continue".equals(a.onFailure)) {
+                            return ActionBatchExecutor.Flow.SKIP;
+                        }
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+                    sr.status = effectUncertain ? StepResult.UNCERTAIN : StepResult.SUCCEEDED;
+                    return ActionBatchExecutor.Flow.CONTINUE;
                 }
 
-                if (dr == null) {
-                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
-                        finalStatus = ST_TOTAL_TIMEOUT;
-                        finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（第 " + (i + 1) + " 步执行中）";
-                    } else {
-                        finalStatus = ST_CANCELLED;
-                        finalError = "第 " + (i + 1) + " 步取消";
+                @Override
+                public ActionBatchExecutor.Flow verifyStep(BatchExecutionContext ctx, int index,
+                                                           AgentModels.Action a, StepResult sr) throws Exception {
+                    if (a.postcondition == null || a.postcondition.isEmpty()) {
+                        sr.status = StepResult.SUCCEEDED;
+                        return ActionBatchExecutor.Flow.CONTINUE;
                     }
-                    break;
-                }
-                JSONObject actionResult = AgentModels.result(taskId, a, dr.status,
-                        System.currentTimeMillis(), dr.durationMs, dr.resolvedTarget, dr.error);
-                putQuiet(actionResult, "policy_risk", decision.level);
-                if (decision.modelRisk != null && !decision.modelRisk.isEmpty()) {
-                    putQuiet(actionResult, "model_risk", decision.modelRisk);
-                }
-                if (decision.sideEffect) {
-                    putQuiet(actionResult, "side_effect", true);
-                }
-                if (decision.semanticUnknown) {
-                    putQuiet(actionResult, "semantic_unknown", true);
-                }
-                if (decision.requiresConfirmation) {
-                    putQuiet(actionResult, "grant_bound", true);
-                }
-                if (decision.whitelisted) {
-                    putQuiet(actionResult, "whitelisted", true);
-                }
-                if (decision.trustedCaller) {
-                    putQuiet(actionResult, "trusted_caller", true);
-                }
-                if (decision.callerName != null && !decision.callerName.isEmpty()) {
-                    putQuiet(actionResult, "caller", decision.callerName);
-                }
-                if (retryCapped) {
-                    putQuiet(actionResult, "retry_capped", true);
-                }
-                if (retryBlockedUncertain) {
-                    putQuiet(actionResult, "retry_blocked_uncertain", true);
-                }
-                if (optionalSkipped) {
-                    putQuiet(actionResult, "optional_skipped", true);
-                }
-                // 动作效果核实结果（v1.24）：成功 ≠ 已生效；未核实时标记 uncertain 并提示上游先核实再决定是否重规划
-                boolean effectUncertain = ActionDispatcher.EFFECT_UNCERTAIN.equals(dr.effectStatus);
-                if (ActionDispatcher.EFFECT_CONFIRMED.equals(dr.effectStatus)) {
-                    putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_CONFIRMED);
-                    putQuiet(actionResult, "verified", true);
-                    if (dr.effectDetail != null && !dr.effectDetail.isEmpty()) {
-                        putQuiet(actionResult, "effect_detail", dr.effectDetail);
+                    TraceRecorder.Step step = curStep;
+                    if (step == null) {
+                        step = new TraceRecorder.Step(a.id, a.type);
+                        step.traceId = traceId;
+                        step.actionDigest = sr.actionDigest;
+                        step.startedAtMs = sr.startedAtMs;
+                        curStep = step;
                     }
-                } else if (effectUncertain) {
-                    putQuiet(actionResult, "effect_status", ActionDispatcher.EFFECT_UNCERTAIN);
-                    putQuiet(actionResult, "verified", false);
-                    putQuiet(actionResult, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
-                    JSONObject u = new JSONObject();
-                    putQuiet(u, "action_id", a.id);
-                    putQuiet(u, "type", a.type);
-                    putQuiet(u, "status", dr.status);
-                    putQuiet(u, "effect_detail", dr.effectDetail == null ? "" : dr.effectDetail);
-                    putQuiet(u, "action_summary", RiskPolicy.summary(a));
-                    uncertainActions.put(u);
-                    RuntimeMetrics.recordUncertain();
-                }
-                if (dr.note != null && !dr.note.isEmpty()) {
-                    putQuiet(actionResult, "note", dr.note);
-                }
-                if (dr.candidates != null) {
-                    actionResult.put("candidates", dr.candidates);
-                }
-                if (dr.imageBase64 != null) {
-                    actionResult.put("has_image", true);
-                    images.add(dr.imageBase64);
-                }
-                results.put(actionResult);
-                AuditLog.write("action", new JSONObject()
-                        .put("task_id", taskId).put("plan_id", planId)
-                        .put("action_id", a.id).put("type", a.type)
-                        .put("status", dr.status).put("duration_ms", dr.durationMs)
-                        .put("policy_risk", decision.level)
-                        .put("model_risk", decision.modelRisk == null ? "" : decision.modelRisk)
-                        .put("side_effect", decision.sideEffect)
-                        .put("semantic_unknown", decision.semanticUnknown)
-                        .put("requires_confirmation", decision.requiresConfirmation)
-                        .put("whitelisted", decision.whitelisted)
-                        .put("trusted_caller", decision.trustedCaller)
-                        .put("trust_level", decision.trustLevel)
-                        .put("policy_id", decision.policyId)
-                        .put("matched_rule", decision.matchedRule)
-                        .put("action_class", decision.actionClass)
-                        .put("exempted", decision.exempted)
-                        .put("caller", decision.callerName == null ? "" : decision.callerName)
-                        .put("grant_consumed", grantConsumed)
-                        .put("action_digest", RiskPolicy.shortDigest(digest))
-                        .put("policy_reasons", new JSONArray(decision.reasons))
-                        .put("args", AuditLog.sanitizeArgs(a.args))
-                        .put("retry_capped", retryCapped)
-                        .put("effect_status", dr.effectStatus == null ? "" : dr.effectStatus)
-                        .put("optional_skipped", optionalSkipped)
-                        .put("error", dr.error == null ? "" : dr.error));
-
-                // 可选步骤命中缺失目标：已记 SKIPPED，继续后续动作（不触发失败策略）
-                if (optionalSkipped) {
-                    continue;
-                }
-                // launch_app 成功后更新计划预期前台（后续步骤的状态变化基线）
-                if ("launch_app".equals(a.type) && "SUCCESS".equals(dr.status)) {
-                    String lp = a.argString("package", "").trim();
-                    expectedFg = lp;
-                }
-                if (!"SUCCESS".equals(dr.status)) {
-                    // 技能总超时：取消谓词到期导致动作返回 CANCELLED，也统一标记 TOTAL_TIMEOUT
-                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
-                        finalStatus = ST_TOTAL_TIMEOUT;
-                        finalError = a.id + " (" + a.type + ")：超过技能总超时上限 "
-                                + totalTimeoutBudgetMs + "ms（动作执行/等待期间）";
-                        putQuiet(actionResult, "timeout_kind", "total_timeout");
-                        break;
-                    }
-                    // 失败策略：停止并给出重规划依据
-                    finalStatus = dr.status;
-                    finalError = a.id + " (" + a.type + ")：" + (dr.error == null ? dr.status : dr.error);
-                    if ("continue".equals(a.onFailure)) {
-                        continue;
-                    }
-                    break;
-                }
-
-                // 后置条件验证（本地轮询 L1/L2）
-                if (a.postcondition != null && !a.postcondition.isEmpty()) {
+                    JSONObject resolvedTarget = curDr == null ? null : curDr.resolvedTarget;
                     long v0 = android.os.SystemClock.uptimeMillis();
                     Verifier.VerifyResult post = verifier.verifyWait(
                             a.postcondition, a.timeoutMs, 250, cancelled);
                     step.verifyMs = android.os.SystemClock.uptimeMillis() - v0;
                     step.verifyLevel = post.level;
+                    sr.verificationLatencyMs = step.verifyMs;
                     RuntimeMetrics.recordVerify(step.verifyMs);
                     if (!post.success) {
                         if (timedOut.getAsBoolean() && !cancelFlag.get()) {
                             step.status = ST_TOTAL_TIMEOUT;
                             step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（后置条件验证期间）";
                             JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
-                                    System.currentTimeMillis(), post.waitedMs, dr.resolvedTarget, step.error);
+                                    System.currentTimeMillis(), post.waitedMs, resolvedTarget, step.error);
                             putQuiet(to, "timeout_kind", "total_timeout");
                             results.put(to);
-                            finalStatus = ST_TOTAL_TIMEOUT;
-                            finalError = a.id + "：" + step.error;
+                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                            outcome.finalError = a.id + "：" + step.error;
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = ST_TOTAL_TIMEOUT;
+                            sr.errorMessage = step.error;
                         } else {
                             step.status = "POSTCONDITION_FAILED";
                             step.error = post.detail;
                             results.put(AgentModels.result(taskId, a, "POSTCONDITION_FAILED",
-                                    System.currentTimeMillis(), post.waitedMs, dr.resolvedTarget,
+                                    System.currentTimeMillis(), post.waitedMs, resolvedTarget,
                                     "后置条件未满足：" + post.detail));
-                            finalStatus = "POSTCONDITION_FAILED";
-                            finalError = a.id + " 后置条件未满足：" + post.detail;
+                            outcome.finalStatus = "POSTCONDITION_FAILED";
+                            outcome.finalError = a.id + " 后置条件未满足：" + post.detail;
+                            sr.status = StepResult.FAILED;
+                            sr.errorCode = "POSTCONDITION_FAILED";
+                            sr.errorMessage = post.detail;
                         }
-                        break;
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
+                    // 后置条件通过：效果已由后置条件确认，不再因派发阶段 effect=uncertain 阻断后续步骤
+                    sr.status = StepResult.SUCCEEDED;
+                    return ActionBatchExecutor.Flow.CONTINUE;
+                }
+
+                @Override
+                public void onBlockedAfterFailure(BatchExecutionContext ctx, int index,
+                                                  AgentModels.Action a, StepResult sr, StepResult previous) throws Exception {
+                    String msg = "上一步 " + previous.stepId + "（" + previous.status
+                            + "）后，后续有副作用动作 " + a.id + "（" + a.type
+                            + "）默认停止，避免在结果不确定/失败状态下继续产生副作用；请先核实当前状态再重新规划";
+                    TraceRecorder.Step step = new TraceRecorder.Step(a.id, a.type);
+                    step.traceId = traceId;
+                    step.actionDigest = sr.actionDigest;
+                    step.startedAtMs = sr.startedAtMs;
+                    step.status = ST_REPLAN_REQUIRED;
+                    step.error = msg;
+                    trace.steps.add(step);
+                    JSONObject res = AgentModels.result(taskId, a, ST_REPLAN_REQUIRED,
+                            System.currentTimeMillis(), 0, null, msg);
+                    putQuiet(res, "blocked_by_previous_step", previous.stepId);
+                    putQuiet(res, "previous_status", previous.status);
+                    results.put(res);
+                    outcome.finalStatus = ST_REPLAN_REQUIRED;
+                    outcome.finalError = a.id + "：" + msg;
+                    sr.errorMessage = msg;
+                    ctx.recoveryRequired = true;
+                    AuditLog.write("side_effect_blocked_after_failure", new JSONObject()
+                            .put("task_id", taskId).put("plan_id", planId)
+                            .put("task_instance_id", instanceId).put("trace_id", traceId)
+                            .put("step_id", a.id).put("type", a.type).put("step_index", index)
+                            .put("previous_step_id", previous.stepId)
+                            .put("previous_status", previous.status));
+                }
+
+                @Override
+                public void onCancelled(BatchExecutionContext ctx, int index, String phase) {
+                    if ("pre".equals(phase)) {
+                        if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                            outcome.finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs
+                                    + "ms（第 " + (index + 1) + " 步前）";
+                        } else {
+                            outcome.finalStatus = ST_CANCELLED;
+                            outcome.finalError = "第 " + (index + 1) + " 步前任务被取消";
+                        }
+                        return;
+                    }
+                    // 派发前取消/超时：与既有「派发循环取消 → dr=null」语义一致
+                    TraceRecorder.Step step = curStep;
+                    if (step != null) {
+                        step.actionMs = 0;
+                        step.status = "CANCELLED";
+                        step.error = "cancelled";
+                        step.attempts = 1;
+                        trace.steps.add(step);
+                    }
+                    if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                        outcome.finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs
+                                + "ms（第 " + (index + 1) + " 步执行中）";
+                    } else {
+                        outcome.finalStatus = ST_CANCELLED;
+                        outcome.finalError = "第 " + (index + 1) + " 步取消";
                     }
                 }
+
+                @Override
+                public void onDeadline(BatchExecutionContext ctx, int index, String phase) {
+                    if ("pre".equals(phase)) {
+                        outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                        outcome.finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs
+                                + "ms（第 " + (index + 1) + " 步前）";
+                        return;
+                    }
+                    TraceRecorder.Step step = curStep;
+                    if (step != null) {
+                        step.actionMs = 0;
+                        step.status = "CANCELLED";
+                        step.error = "cancelled";
+                        step.attempts = 1;
+                        trace.steps.add(step);
+                    }
+                    outcome.finalStatus = ST_TOTAL_TIMEOUT;
+                    outcome.finalError = "超过技能总超时上限 " + totalTimeoutBudgetMs
+                            + "ms（第 " + (index + 1) + " 步执行中）";
+                }
+
+                @Override
+                public void onStepRecorded(BatchExecutionContext ctx, int index,
+                                           AgentModels.Action a, StepResult sr) {
+                    if (curStep != null) {
+                        curStep.actionDigest = sr.actionDigest;
+                        curStep.errorCode = sr.errorCode;
+                        curStep.endedAtMs = sr.endedAtMs;
+                        curStep.stateVersionBefore = sr.beforeStateVersion;
+                        curStep.stateVersionAfter = sr.afterStateVersion;
+                    }
+                    if (targetDisplay <= 0 && StepResult.SUCCEEDED.equals(sr.status)) {
+                        try {
+                            PerceptionProvider.Snapshot sn = perception.snapshotLight();
+                            if (sn != null) {
+                                ctx.stateVersion = sn.stateVersion;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    try {
+                        JSONObject srAudit = new JSONObject();
+                        srAudit.put("task_id", taskId);
+                        srAudit.put("task_instance_id", instanceId);
+                        srAudit.put("plan_id", planId);
+                        srAudit.put("trace_id", traceId);
+                        srAudit.put("step_id", sr.stepId);
+                        srAudit.put("step_index", index);
+                        srAudit.put("action_type", sr.actionType);
+                        srAudit.put("status", sr.status);
+                        srAudit.put("action_digest", RiskPolicy.shortDigest(sr.actionDigest));
+                        srAudit.put("started_at_ms", sr.startedAtMs);
+                        srAudit.put("ended_at_ms", sr.endedAtMs);
+                        srAudit.put("dispatch_latency_ms", sr.dispatchLatencyMs);
+                        srAudit.put("wait_latency_ms", sr.waitLatencyMs);
+                        srAudit.put("verification_latency_ms", sr.verificationLatencyMs);
+                        srAudit.put("state_version_before", sr.beforeStateVersion);
+                        srAudit.put("state_version_after", sr.afterStateVersion);
+                        if (sr.errorCode != null && !sr.errorCode.isEmpty()) {
+                            srAudit.put("error_code", sr.errorCode);
+                        }
+                        if (sr.errorMessage != null && !sr.errorMessage.isEmpty()) {
+                            srAudit.put("error_message", sr.errorMessage);
+                        }
+                        AuditLog.write("step_result", srAudit);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+
+            try {
+                new ActionBatchExecutor().execute(bctx, plan.actions, driver);
+            } finally {
+                // 无论正常返回还是异常退出，都把 driver 写入的终态/派发标记同步回外层，
+                // 保证 finally 中的防重放终态迁移（DISPATCHED/UNCERTAIN/COMPLETED）与审计看到真实值
+                finalStatus = outcome.finalStatus == null ? ST_FAILED : outcome.finalStatus;
+                finalError = outcome.finalError;
+                actionDispatched = outcome.actionDispatched;
+                dispatchThrew = outcome.dispatchThrew;
             }
+            actionDispatched = outcome.actionDispatched;
+            dispatchThrew = outcome.dispatchThrew;
 
             // 若因中途授权失效停止，标记为需要确认（已在循环内设置 finalStatus）
             // ---- 8) completion 验证
@@ -1203,26 +1512,26 @@ public final class AgentRuntime {
             if (replayClaimed && replayFingerprint != null) {
                 try {
                     boolean success = ST_SUCCESS.equals(finalStatus);
-                    String outcome;
+                    String replayOutcome;
                     boolean changed;
                     if (dispatchThrew) {
                         changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
-                        outcome = "uncertain_dispatch_exception";
+                        replayOutcome = "uncertain_dispatch_exception";
                     } else if (success && uncertainActions.length() > 0) {
                         changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
-                        outcome = "uncertain_success";
+                        replayOutcome = "uncertain_success";
                     } else if (success) {
                         changed = PlanReplayGuard.markCompleted(replayFingerprint, instanceId);
-                        outcome = "completed";
+                        replayOutcome = "completed";
                     } else if (!actionDispatched) {
                         changed = PlanReplayGuard.releaseIfOwned(replayFingerprint, instanceId);
-                        outcome = changed ? "released" : "release_failed";
+                        replayOutcome = changed ? "released" : "release_failed";
                     } else if (uncertainActions.length() > 0) {
                         changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
-                        outcome = "uncertain_failed";
+                        replayOutcome = "uncertain_failed";
                     } else {
                         changed = true;
-                        outcome = "kept_dispatched";
+                        replayOutcome = "kept_dispatched";
                     }
                     AuditLog.write("replay_finalize", new JSONObject()
                             .put("task_id", taskId).put("plan_id", planId)
@@ -1230,7 +1539,7 @@ public final class AgentRuntime {
                             .put("final_status", finalStatus)
                             .put("action_dispatched", actionDispatched)
                             .put("dispatch_threw", dispatchThrew)
-                            .put("outcome", outcome)
+                            .put("outcome", replayOutcome)
                             .put("changed", changed)
                             .put("state", PlanReplayGuard.stateOf(replayFingerprint)));
                 } catch (Throwable ignored) {
@@ -1242,7 +1551,7 @@ public final class AgentRuntime {
             JSONObject auditEnd = new JSONObject();
             try {
                 auditEnd.put("task_id", taskId).put("task_instance_id", instanceId)
-                        .put("plan_id", planId)
+                        .put("plan_id", planId).put("trace_id", traceId)
                         .put("final_status", finalStatus)
                         .put("display_id", display)
                         .put("total_ms", System.currentTimeMillis() - startedAt)
@@ -1256,6 +1565,14 @@ public final class AgentRuntime {
         }
 
         JSONObject out = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+        out.put("trace_id", traceId);
+        if (!bctx.stepResults.isEmpty()) {
+            JSONArray stepArr = new JSONArray();
+            for (StepResult sr : bctx.stepResults) {
+                stepArr.put(sr.toJson());
+            }
+            out.put("step_results", stepArr);
+        }
         if (finalError != null) {
             out.put("error", finalError);
         }
@@ -1376,6 +1693,36 @@ public final class AgentRuntime {
         } catch (Exception ignored) {
         }
         return arr;
+    }
+
+    /** P2：ActionBatchExecutor.StepDriver 与 executePlan 外层共享的可变执行状态 */
+    private static final class Outcome {
+        String finalStatus = ST_FAILED;
+        String finalError;
+        String expectedFg = "";
+        boolean actionDispatched;
+        boolean dispatchThrew;
+        String replayFingerprint;
+    }
+
+    /** 重试退避可被取消打断（20ms 切片），避免取消/总超时后仍睡满 backoff */
+    private static void sleepBackoffCancellable(long ms, java.util.function.BooleanSupplier cancelled) {
+        long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, ms);
+        while (true) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                return;
+            }
+            long remain = deadline - android.os.SystemClock.uptimeMillis();
+            if (remain <= 0) {
+                return;
+            }
+            try {
+                Thread.sleep(Math.min(20L, remain));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static TraceRecorder.Step newStep(String id, String type, String status,

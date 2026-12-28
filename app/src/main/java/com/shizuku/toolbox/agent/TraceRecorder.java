@@ -29,6 +29,14 @@ public final class TraceRecorder {
         String status;
         String error;
         int attempts = 1;
+        // APERT Runtime P2：步级记录字段（trace_id / action_digest / 起止时间 / state_version / error_code）
+        String traceId;
+        String actionDigest;
+        String errorCode;
+        long startedAtMs = System.currentTimeMillis();
+        long endedAtMs;
+        long stateVersionBefore = -1;
+        long stateVersionAfter = -1;
 
         Step(String actionId, String type) {
             this.actionId = actionId;
@@ -50,6 +58,25 @@ public final class TraceRecorder {
                     // 错误信息可能回显输入内容/目标文本：统一脱敏后才保留
                     o.put("error", PrivacySanitizer.redactFreeText(error));
                 }
+                if (traceId != null && !traceId.isEmpty()) {
+                    o.put("trace_id", traceId);
+                }
+                if (actionDigest != null && !actionDigest.isEmpty()) {
+                    o.put("action_digest", RiskPolicy.shortDigest(actionDigest));
+                }
+                if (errorCode != null && !errorCode.isEmpty()) {
+                    o.put("error_code", errorCode);
+                }
+                o.put("started_at_ms", startedAtMs);
+                if (endedAtMs > 0) {
+                    o.put("ended_at_ms", endedAtMs);
+                }
+                if (stateVersionBefore >= 0) {
+                    o.put("state_version_before", stateVersionBefore);
+                }
+                if (stateVersionAfter >= 0) {
+                    o.put("state_version_after", stateVersionAfter);
+                }
             } catch (Exception ignored) {
             }
             return o;
@@ -65,6 +92,8 @@ public final class TraceRecorder {
         public int modelActionsPlanned;   // 计划中的动作数（模型输出）
         public long totalMs;
         public String summary = "";
+        /** APERT Runtime P2：任务级 trace_id（关联模型调用/感知/派发/等待/验证/恢复/审计） */
+        public String traceId = "";
 
         TaskTrace(String taskId, String goal) {
             this.taskId = taskId;
@@ -76,6 +105,9 @@ public final class TraceRecorder {
             JSONObject o = new JSONObject();
             try {
                 o.put("task_id", taskId);
+                if (traceId != null && !traceId.isEmpty()) {
+                    o.put("trace_id", traceId);
+                }
                 o.put("goal", goal);
                 o.put("started_at", new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
                         .format(new Date(startedAt)));

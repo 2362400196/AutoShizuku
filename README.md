@@ -57,6 +57,11 @@
   - **事件源不可用降级**：主屏无障碍断连/虚拟屏等场景降级为低频（`fallback interval`）、**有上限**（`MAX_FALLBACK_POLLS`）的兜底感知，并记 `event_wait_source_unavailable` / `event_wait_fallback_used` 指标；达到上限仍不满足返回 `SOURCE_UNAVAILABLE`
   - **接入真实调用链**：`UiTreeService` 新增事件订阅（窗口状态/内容变化时递增 `STATE_EPOCH` 并通知 `EventWaiter.Listener`）；`ActionDispatcher.waitEpochChange()`（删除 40ms 轮询）、`verifyEffect()`（按动作类型给等待预算：`launch_app` 1500ms、`press_back/scroll/swipe` 600ms、其余 800ms；到达即返回）、`wait_until`（事件驱动，`poll_interval_ms` 仅作事件源不可用兜底间隔）、`AgentRuntime` 后置验证 `Verifier.verifyWait()`（条件满足立即返回，不再等下一个 250ms 周期）全部复用同一 `EventWaiter`；`doLaunchApp`/`doInputText` 的盲睡改为可取消、可被事件提前唤醒的等待
   - **单测**：新增 `EventWaiterTest` 22 例（事件先于等待/等待先于事件/无关事件过滤/事件后条件不满足继续等待/去抖合并/超时仅一次兜底/取消与超时区分/中断恢复标记/各路径监听器释放/事件源不可用降级与有上限兜底/指标/`Verifier` 取消与超时语义），全量 177 例 0 失败
+- **本地批量编排 ActionBatchExecutor（v1.36，APERT Runtime 性能与可靠性改造 P2）**：把计划内多步动作的连续执行收敛到单一编排器，协调既有组件而非复制第二套状态机（`AgentRuntime.executePlan()` 仍是唯一入口，统一校验/风险/授权/防重放不变）：
+  - **步级状态机**：新增纯 Java 的 `BatchExecutionContext`（`taskInstanceId/planFingerprint/traceId/basedOnStateVersion/deadlineUptimeMs/cancellationToken/stateVersion/stepResults/dispatchedSideEffect/recoveryRequired`，同一上下文只允许执行一次，重复/并发直接拒绝）、`StepResult`（`stepId/actionType/status PENDING/RUNNING/SUCCEEDED/FAILED/UNCERTAIN/SKIPPED/actionDigest/起止时间/dispatchLatencyMs/waitLatencyMs/verificationLatencyMs/beforeStateVersion/afterStateVersion/errorCode/errorMessage`，`toJson` 摘要脱敏）与 `ActionBatchExecutor`（`StepDriver` 驱动 `prepare→dispatch→verify→record`，`Flow CONTINUE/SKIP/STOP`）；`AgentRuntime` 原动作 `for` 循环整体迁移为 `StepDriver` 实现，每步依次做取消/deadline 检查 → 前置条件 → 风险策略/确认授权 → 派发 → 后置条件验证
+  - **副作用保护**：有副作用动作派发返回 `TIMEOUT` 时显式记 `effect_status=uncertain`（派发超时 ≠ 动作未发生），不自动重试；上一步 `FAILED`/`UNCERTAIN` 后默认停止后续有副作用步骤（`on_failure=continue` 也只允许继续只读步骤），被阻断步骤记 `BLOCKED_AFTER_FAILURE` 并把整份计划终止为 `REPLAN_REQUIRED`（`side_effect_blocked_after_failure` 审计）；取消/deadline 在步前与派发前各检查一次，命中即不再派发；重试退避改为可取消切片等待
+  - **步级可观测**：每任务分配 `trace_id` 贯穿 `step_result` 审计与 `action` 审计；`execute_plan` 结果新增 `trace_id` 与 `step_results`（每步 `step_id/action_type/status/action_digest/开始结束时间/各阶段延迟/state_version_before/after/error_code/error_message`）；`TraceRecorder.Step` 同步补充对应字段
+  - **单测**：新增 `ActionBatchExecutorTest` 14 例（顺序执行与步级记录/前置失败不派发/后置失败停止/步前取消不派发/准备阶段取消/步前 deadline/中途 deadline/派发失败默认停止/`continue` 后只读继续且副作用阻断/UNCERTAIN 不重试且阻断后续副作用/上下文不可重复执行/空计划/异常传播），全量 191 例 0 失败
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -159,7 +164,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例，共 177 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例，共 191 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

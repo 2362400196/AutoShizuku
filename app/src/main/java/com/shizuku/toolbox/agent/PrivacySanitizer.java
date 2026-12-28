@@ -29,10 +29,16 @@ public final class PrivacySanitizer {
     private static final Set<String> SAFE_KEYS = new HashSet<>(Arrays.asList(
             // 身份与结构
             "task_id", "task_instance_id", "external_task_id", "plan_id", "action_id", "id",
-            "type", "event", "ts", "seq", "index", "display_id", "display", "draft_id", "skill_id",
+            "trace_id", "step_id", "next_step_id", "previous_step_id", "blocked_by_previous_step",
+            "type", "action_type", "previous_status", "event", "ts", "seq", "index", "display_id",
+            "display", "draft_id", "skill_id",
             // 状态与结果
             "status", "final_status", "error_code", "code", "step_index", "total_steps",
             "total_ms", "duration_ms", "action_ms", "wait_ms", "verify_ms", "verify_level",
+            "started_at_ms", "ended_at_ms", "dispatch_latency_ms", "wait_latency_ms",
+            "verification_latency_ms", "state_version_before", "state_version_after",
+            "captured_at", "completeness", "snapshot_count", "ui_tree_count",
+            "screenshot_count", "ocr_count",
             "attempts", "started_at", "updated_at", "created_at", "issued_at", "expires_at",
             "ttl_ms", "remaining_ms", "elapsed_ms", "has_image", "optional", "optional_skipped",
             "retry_capped", "retry_blocked_uncertain", "grant_consumed", "grant_bound",

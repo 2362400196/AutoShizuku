@@ -11,8 +11,8 @@ android {
         applicationId 'com.shizuku.toolbox'
         minSdk 26
         targetSdk 33
-        versionCode 58
-        versionName "1.35.0"
+        versionCode 59
+        versionName "1.36.0"
     }
 
     buildFeatures {

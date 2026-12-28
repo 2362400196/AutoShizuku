@@ -1,0 +1,84 @@
+package com.shizuku.toolbox.agent;
+
+import org.json.JSONObject;
+
+/**
+ * 单步执行记录（APERT Runtime P2）：
+ * 由 ActionBatchExecutor 在每一步生命周期结束后写入 BatchExecutionContext.stepResults，
+ * 并同步到 Trace/Audit（step_id / action_digest / 起止时间 / 结果 / 失败原因 / state_version / trace_id）。
+ *
+ * 纯 Java，可 JVM 单测。
+ */
+public final class StepResult {
+
+    public static final String PENDING = "PENDING";
+    public static final String RUNNING = "RUNNING";
+    public static final String SUCCEEDED = "SUCCEEDED";
+    public static final String FAILED = "FAILED";
+    public static final String UNCERTAIN = "UNCERTAIN";
+    public static final String SKIPPED = "SKIPPED";
+
+    public final String stepId;
+    public final String actionType;
+
+    public int stepIndex = -1;
+    public String traceId = "";
+    public String actionDigest = "";
+    /** PENDING / RUNNING / SUCCEEDED / FAILED / UNCERTAIN / SKIPPED */
+    public String status = PENDING;
+
+    public long startedAtMs;
+    public long endedAtMs;
+
+    public long dispatchLatencyMs;
+    public long waitLatencyMs;
+    public long verificationLatencyMs;
+
+    public long beforeStateVersion;
+    public long afterStateVersion;
+
+    /** 失败/不确定时的错误码（如 TIMEOUT / POSTCONDITION_FAILED / CANCELLED / TOTAL_TIMEOUT） */
+    public String errorCode = "";
+    public String errorMessage = "";
+
+    public StepResult(String stepId, String actionType) {
+        this.stepId = stepId == null ? "" : stepId;
+        this.actionType = actionType == null ? "" : actionType;
+    }
+
+    public boolean isTerminal() {
+        return SUCCEEDED.equals(status) || FAILED.equals(status) || UNCERTAIN.equals(status)
+                || SKIPPED.equals(status);
+    }
+
+    public JSONObject toJson() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("step_id", stepId);
+            o.put("step_index", stepIndex);
+            o.put("action_type", actionType);
+            o.put("status", status);
+            if (actionDigest != null && !actionDigest.isEmpty()) {
+                o.put("action_digest", RiskPolicy.shortDigest(actionDigest));
+            }
+            if (traceId != null && !traceId.isEmpty()) {
+                o.put("trace_id", traceId);
+            }
+            o.put("started_at_ms", startedAtMs);
+            o.put("ended_at_ms", endedAtMs);
+            o.put("dispatch_latency_ms", dispatchLatencyMs);
+            o.put("wait_latency_ms", waitLatencyMs);
+            o.put("verification_latency_ms", verificationLatencyMs);
+            o.put("before_state_version", beforeStateVersion);
+            o.put("after_state_version", afterStateVersion);
+            if (errorCode != null && !errorCode.isEmpty()) {
+                o.put("error_code", errorCode);
+            }
+            if (errorMessage != null && !errorMessage.isEmpty()) {
+                o.put("error_message", PrivacySanitizer.redactFreeText(errorMessage));
+            }
+        } catch (Exception ignored) {
+        }
+        return o;
+    }
+}

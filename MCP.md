@@ -53,6 +53,12 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **事件源不可用降级**：无障碍未连接 / 虚拟屏等场景使用低频、有上限（`MAX_FALLBACK_POLLS`）的兜底感知并记指标；达到上限仍不满足返回 `SOURCE_UNAVAILABLE`。
 > - **真实调用链接入**：`UiTreeService` 新增无障碍事件订阅（`eventSource()` / `addEventListener` / `removeEventListener`）；`ActionDispatcher.waitEpochChange()`（移除 40ms 轮询）、`verifyEffect()`（按动作类型给等待预算，事件到达即返回）、`wait_until`（事件驱动，`poll_interval_ms` 仅作降级兜底间隔）、`Verifier.verifyWait()`（条件满足立即返回，不等 250ms 周期）统一复用 `EventWaiter`；`doLaunchApp` / `doInputText` 的盲睡改为可取消等待。
 > - **单测**：新增 `EventWaiterTest` 22 例，全量 177 例 0 失败。
+>
+> **v1.36 本地批量编排 ActionBatchExecutor（APERT Runtime 性能与可靠性改造 P2）**
+> - **单一编排器**：新增纯 Java 的 `ActionBatchExecutor` / `BatchExecutionContext` / `StepResult`，在 `AgentRuntime.executePlan()` 内接管多步动作的连续执行（统一校验、风险策略、确认授权、防重放与占位生命周期保持不变，`execute_plan` 仍是唯一执行入口）；同一 `BatchExecutionContext` 只允许执行一次，重复/并发执行直接抛错。
+> - **步级记录**：每步记录 `step_id / action_type / status(PENDING/RUNNING/SUCCEEDED/FAILED/UNCERTAIN/SKIPPED) / action_digest / 开始结束时间 / dispatchLatencyMs / waitLatencyMs / verificationLatencyMs / beforeStateVersion / afterStateVersion / errorCode / errorMessage`；`execute_plan` 结果新增 `trace_id` 与 `step_results`，并写 `step_result` 审计；`action` 审计补充 `trace_id / step_index / state_version_before`。
+> - **副作用保护**：有副作用动作派发超时（`TIMEOUT`）显式记 `effect_status=uncertain` 且不自动重试；上一步 `FAILED`/`UNCERTAIN` 后默认停止后续有副作用步骤（`on_failure=continue` 也只继续只读步骤），被阻断步骤记 `error_code=BLOCKED_AFTER_FAILURE`、整份计划以 `REPLAN_REQUIRED` 终止并写 `side_effect_blocked_after_failure` 审计；取消/deadline 在每步前与派发前各检查一次，命中后不再派发。
+> - **单测**：新增 `ActionBatchExecutorTest` 14 例，全量 191 例 0 失败。
 
 ## 1. 快速开始
 
