@@ -400,6 +400,11 @@ public final class AgentRuntime {
         boolean replayClaimed = false;
         boolean actionDispatched = false;
         boolean dispatchThrew = false;
+        // APERT Runtime P4：任务级恢复预算（同一 task_id 跨重规划累计；成功清零；耗尽后拒绝继续恢复）
+        int recoveryPriorAtStart = 0;
+        int recoveryMax = ExecutionStrategySelector.DEFAULT_MAX_RECOVERIES;
+        int recoveryCountFinal = 0;
+        boolean recoveryBudgetExhausted = false;
         // P2：driver 写入的可变终态/派发标记（异常退出时也同步回外层局部变量，供 finally 防重放终态使用）
         final Outcome outcome = new Outcome();
         outcome.finalStatus = ST_FAILED;
@@ -422,6 +427,30 @@ public final class AgentRuntime {
                 return o;
             }
             instanceRegistered = true;
+
+            // APERT Runtime P4：任务级恢复预算守卫——同一 task_id 的自动恢复次数达上限后拒绝继续恢复，
+            // 禁止一次失败就无限重规划/无限切换执行模式（成功任务会清零预算）
+            recoveryPriorAtStart = ExecutionStrategySelector.beginTask(taskId);
+            recoveryMax = ExecutionStrategySelector.maxRecoveries(taskId);
+            recoveryCountFinal = recoveryPriorAtStart;
+            if (recoveryPriorAtStart >= recoveryMax) {
+                finalStatus = "RECOVERY_LIMIT_EXCEEDED";
+                finalError = "任务 " + taskId + " 自动恢复次数已达上限（" + recoveryPriorAtStart + "/"
+                        + recoveryMax + "），停止继续恢复；请先人工核实设备当前状态，再使用新的 task_id 重新规划";
+                AuditLog.write("recovery_limit_exceeded", new JSONObject()
+                        .put("task_id", taskId).put("plan_id", planId).put("trace_id", traceId)
+                        .put("task_instance_id", instanceId)
+                        .put("recovery_count", recoveryPriorAtStart).put("max_recoveries", recoveryMax));
+                JSONObject o = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
+                o.put("trace_id", traceId);
+                o.put("error", finalError);
+                o.put("recovery_count", recoveryPriorAtStart);
+                o.put("recovery_budget_exhausted", true);
+                o.put("recovery_required", false);
+                o.put("recovery_limit_hint", "同一 task_id 的自动恢复次数已达上限，禁止无限重规划或反复切换执行模式；"
+                        + "请先人工核实当前页面与不确定副作用，再以新的 task_id 重新规划。");
+                return o;
+            }
 
             // ---- 1) 校验（非法计划不进入执行器）
             // 新协议：based_on_state_version 必填整数（缺失/类型错误/负数 → INVALID_PLAN）；
@@ -723,6 +752,9 @@ public final class AgentRuntime {
                 private String curDigest;
                 private boolean curGrantConsumed;
                 private ActionDispatcher.DispatchResult curDr;
+                private PerceptionProvider.Snapshot curSnap;
+                private String curStrategy = "";
+                private String curStrategyReason = "";
 
                 private RiskPolicy.Decision evalDecision(AgentModels.Action a, String fgNow) {
                     JSONObject actx = new JSONObject();
@@ -776,6 +808,7 @@ public final class AgentRuntime {
                     try {
                         PerceptionProvider.Snapshot sn = perception.snapshotLight();
                         if (sn != null) {
+                            curSnap = sn;
                             if (sn.foregroundPackage != null && !sn.foregroundPackage.isEmpty()) {
                                 fgNow = sn.foregroundPackage;
                             }
@@ -1004,6 +1037,45 @@ public final class AgentRuntime {
                         curDigest = digest;
                     }
 
+                    // APERT Runtime P4：自适应执行策略选择（只选策略与记录原因，不替换既有执行路径）
+                    try {
+                        PerceptionProvider.Snapshot stratSnap = curSnap;
+                        if (stratSnap == null) {
+                            try {
+                                stratSnap = perception.snapshotLight();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        ExecutionStrategySelector.Context sctx = new ExecutionStrategySelector.Context();
+                        sctx.actionType = a.type;
+                        sctx.args = a.args;
+                        sctx.a11yConnected = stratSnap == null ? targetDisplay <= 0 : stratSnap.a11yConnected;
+                        sctx.treeEmpty = stratSnap != null && stratSnap.a11yEmpty;
+                        sctx.ocrAvailable = stratSnap != null && stratSnap.ocrUsed;
+                        sctx.sideEffect = decision.sideEffect;
+                        sctx.remainingMs = ctx.remainingMs();
+                        sctx.recoveryCount = ExecutionStrategySelector.recoveryCount(taskId);
+                        sctx.maxRecoveries = ExecutionStrategySelector.maxRecoveries(taskId);
+                        ExecutionStrategySelector.Decision sdec = ExecutionStrategySelector.select(sctx);
+                        curStrategy = sdec.strategy;
+                        curStrategyReason = sdec.reason;
+                        sr.strategy = sdec.strategy;
+                        sr.strategyReason = sdec.reason;
+                        if (curStep != null) {
+                            curStep.strategy = sdec.strategy;
+                            curStep.strategyReason = sdec.reason;
+                        }
+                        AuditLog.write("strategy_selected", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId)
+                                .put("trace_id", traceId).put("step_id", a.id)
+                                .put("action_type", a.type)
+                                .put("strategy", sdec.strategy)
+                                .put("strategy_reason", sdec.reason)
+                                .put("side_effect", decision.sideEffect)
+                                .put("recovery_count", ExecutionStrategySelector.recoveryCount(taskId)));
+                    } catch (Throwable ignored) {
+                    }
+
                     // 执行（含重试；有副作用的动作强制不自动重试，避免重复发送/支付；
                     // 动作效果未核实（uncertain）时同样不自动重试；副作用动作派发超时显式 UNCERTAIN、不盲目重试）
                     ActionDispatcher.DispatchResult dr = null;
@@ -1197,6 +1269,8 @@ public final class AgentRuntime {
                             .put("task_id", taskId).put("plan_id", planId)
                             .put("trace_id", traceId).put("step_index", index)
                             .put("action_id", a.id).put("type", a.type)
+                            .put("strategy", curStrategy == null ? "" : curStrategy)
+                            .put("strategy_reason", curStrategyReason == null ? "" : curStrategyReason)
                             .put("status", dr.status).put("duration_ms", dr.durationMs)
                             .put("policy_risk", decision.level)
                             .put("model_risk", decision.modelRisk == null ? "" : decision.modelRisk)
@@ -1406,6 +1480,10 @@ public final class AgentRuntime {
                         curStep.endedAtMs = sr.endedAtMs;
                         curStep.stateVersionBefore = sr.beforeStateVersion;
                         curStep.stateVersionAfter = sr.afterStateVersion;
+                        if (sr.strategy != null && !sr.strategy.isEmpty()) {
+                            curStep.strategy = sr.strategy;
+                            curStep.strategyReason = sr.strategyReason;
+                        }
                     }
                     if (targetDisplay <= 0 && StepResult.SUCCEEDED.equals(sr.status)) {
                         try {
@@ -1426,6 +1504,12 @@ public final class AgentRuntime {
                         srAudit.put("step_index", index);
                         srAudit.put("action_type", sr.actionType);
                         srAudit.put("status", sr.status);
+                        if (sr.strategy != null && !sr.strategy.isEmpty()) {
+                            srAudit.put("strategy", sr.strategy);
+                        }
+                        if (sr.strategyReason != null && !sr.strategyReason.isEmpty()) {
+                            srAudit.put("strategy_reason", sr.strategyReason);
+                        }
                         srAudit.put("action_digest", RiskPolicy.shortDigest(sr.actionDigest));
                         srAudit.put("started_at_ms", sr.startedAtMs);
                         srAudit.put("ended_at_ms", sr.endedAtMs);
@@ -1536,6 +1620,43 @@ public final class AgentRuntime {
                         || "TASK_CANCELLED".equals(finalStatus))) {
                     RuntimeMetrics.recordReplan();
                 }
+                // APERT Runtime P4：恢复预算记账——成功清零；页面偏离/前置后置失败/不确定副作用消耗一次恢复预算；
+                // 预算耗尽或 deadline 到期时拒绝继续恢复，只记录原因不无限重规划
+                try {
+                    if (ST_SUCCESS.equals(finalStatus)) {
+                        ExecutionStrategySelector.resetTask(taskId);
+                        recoveryCountFinal = 0;
+                    } else if (isRecoveryStatus(finalStatus)
+                            || ("FAILED".equals(finalStatus) && uncertainActions.length() > 0)) {
+                        ExecutionStrategySelector.Context rctx = new ExecutionStrategySelector.Context();
+                        rctx.failureKind = finalStatus;
+                        rctx.recoveryCount = recoveryPriorAtStart;
+                        rctx.maxRecoveries = recoveryMax;
+                        rctx.remainingMs = uptimeDeadline > 0
+                                ? Math.max(0L, uptimeDeadline - android.os.SystemClock.uptimeMillis())
+                                : Long.MAX_VALUE;
+                        rctx.sideEffect = bctx.dispatchedSideEffect;
+                        ExecutionStrategySelector.Decision rdec = ExecutionStrategySelector.select(rctx);
+                        if (rdec.allowed) {
+                            recoveryCountFinal = ExecutionStrategySelector.recordRecovery(taskId);
+                        } else {
+                            recoveryCountFinal = recoveryPriorAtStart;
+                            recoveryBudgetExhausted = true;
+                        }
+                        AuditLog.write("recovery_decision", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId).put("trace_id", traceId)
+                                .put("final_status", finalStatus)
+                                .put("strategy", rdec.strategy)
+                                .put("strategy_reason", rdec.reason)
+                                .put("allowed", rdec.allowed)
+                                .put("recovery_count", recoveryCountFinal)
+                                .put("max_recoveries", recoveryMax)
+                                .put("side_effect_dispatched", bctx.dispatchedSideEffect));
+                    } else {
+                        recoveryCountFinal = recoveryPriorAtStart;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
             if (instanceRegistered) {
                 // 仅释放本实例占位（外部 task_id 全局唯一，实例结束即释放，避免误删其他实例）
@@ -1603,6 +1724,16 @@ public final class AgentRuntime {
 
         JSONObject out = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
         out.put("trace_id", traceId);
+        out.put("recovery_count", recoveryCountFinal);
+        if (recoveryBudgetExhausted) {
+            out.put("recovery_budget_exhausted", true);
+            out.put("recovery_required", false);
+            out.put("recovery_limit_hint", "本任务自动恢复次数已用尽（" + recoveryCountFinal + "/" + recoveryMax
+                    + "），禁止继续自动重规划或反复切换执行模式；请先人工核实当前页面与不确定副作用，"
+                    + "再以新的 task_id 重新规划。");
+        } else if (isRecoveryStatus(finalStatus) && recoveryCountFinal > 0) {
+            out.put("recovery_required", true);
+        }
         if (perceptionStats.length() > 0) {
             out.put("perception_stats", perceptionStats);
         }
@@ -1736,6 +1867,21 @@ public final class AgentRuntime {
     }
 
     /** P2：ActionBatchExecutor.StepDriver 与 executePlan 外层共享的可变执行状态 */
+    /** APERT Runtime P4：需要进入恢复（重新感知定位/重规划）的终态类型 */
+    private static boolean isRecoveryStatus(String status) {
+        if (status == null) {
+            return false;
+        }
+        switch (status) {
+            case ST_REPLAN_REQUIRED:
+            case "POSTCONDITION_FAILED":
+            case "PRECONDITION_FAILED":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static final class Outcome {
         String finalStatus = ST_FAILED;
         String finalError;

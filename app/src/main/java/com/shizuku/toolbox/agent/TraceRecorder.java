@@ -37,6 +37,9 @@ public final class TraceRecorder {
         long endedAtMs;
         long stateVersionBefore = -1;
         long stateVersionAfter = -1;
+        // APERT Runtime P4：策略选择（native / semantic / vision / recovery）与原因
+        String strategy;
+        String strategyReason;
 
         Step(String actionId, String type) {
             this.actionId = actionId;
@@ -66,6 +69,12 @@ public final class TraceRecorder {
                 }
                 if (errorCode != null && !errorCode.isEmpty()) {
                     o.put("error_code", errorCode);
+                }
+                if (strategy != null && !strategy.isEmpty()) {
+                    o.put("strategy", strategy);
+                }
+                if (strategyReason != null && !strategyReason.isEmpty()) {
+                    o.put("strategy_reason", strategyReason);
                 }
                 o.put("started_at_ms", startedAtMs);
                 if (endedAtMs > 0) {

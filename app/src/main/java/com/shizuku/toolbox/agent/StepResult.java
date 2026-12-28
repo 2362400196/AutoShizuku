@@ -41,6 +41,10 @@ public final class StepResult {
     public String errorCode = "";
     public String errorMessage = "";
 
+    /** APERT Runtime P4：本步执行的策略（native / semantic / vision / recovery）与选择原因 */
+    public String strategy = "";
+    public String strategyReason = "";
+
     public StepResult(String stepId, String actionType) {
         this.stepId = stepId == null ? "" : stepId;
         this.actionType = actionType == null ? "" : actionType;
@@ -76,6 +80,12 @@ public final class StepResult {
             }
             if (errorMessage != null && !errorMessage.isEmpty()) {
                 o.put("error_message", PrivacySanitizer.redactFreeText(errorMessage));
+            }
+            if (strategy != null && !strategy.isEmpty()) {
+                o.put("strategy", strategy);
+            }
+            if (strategyReason != null && !strategyReason.isEmpty()) {
+                o.put("strategy_reason", strategyReason);
             }
         } catch (Exception ignored) {
         }

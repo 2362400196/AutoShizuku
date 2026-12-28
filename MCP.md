@@ -66,6 +66,11 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **任务隔离与元数据**：`Snapshot` 增加 `captured_at / source / completeness`；任务开始 `setTaskScope(instanceId)`、结束清空缓存并复位作用域，敏感文本不跨任务复用、不长期驻留；`snapshotFresh()` 清空两层。
 > - **验收计数**：`snapshot_count / ui_tree_count / screenshot_count / ocr_count`（含 `cache_hits / cache_misses`）按任务差量写入 `perception_stats` 审计并在 `execute_plan` 结果返回。
 > - **单测**：新增 `PerceptionCacheTest` 15 例，全量 206 例 0 失败。
+>
+> **v1.38 自适应执行策略选择层 ExecutionStrategySelector（APERT Runtime 性能与可靠性改造 P4）**
+> - **策略选择**：`native`（系统 Intent/已授权 API，优先；`launch_app` 校验包名）→ `semantic`（无障碍控件树可用，UI 首选）→ `vision`（语义不足时升级截图/OCR 坐标模式）→ `recovery`（页面偏离/前置后置失败/不确定副作用时重新感知定位规划）；每步选择的 `strategy`/`strategy_reason` 写入 `step_results`、Trace 与 `action`/`step_result`/`strategy_selected` 审计。
+> - **恢复预算**：同一 `task_id` 累计最多 3 次恢复（成功清零），预算耗尽或总 deadline 到期拒绝恢复；耗尽后新计划返回 `final_status=RECOVERY_LIMIT_EXCEEDED`（`recovery_budget_exhausted=true`）；`execute_plan` 结果新增 `recovery_count`/`recovery_required`；不随一次失败自动轮换策略，副作用动作恢复不降级确认授权。
+> - **单测**：新增 `ExecutionStrategyTest` 11 例，全量 217 例 0 失败。
 
 ## 1. 快速开始
 

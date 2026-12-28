@@ -68,6 +68,11 @@
   - **状态元数据与作用域**：`Snapshot` 新增 `capturedAt`（单调时钟，缓存命中保持原始采集时间）、`source`、`completeness` 并输出到状态 JSON；任务开始时 `setTaskScope(instanceId)`、结束时清空并复位作用域，任务间互不复用缓存、敏感文本不长期驻留；`snapshotFresh()` 同时清空两层
   - **验收计数**：`snapshot_count / ui_tree_count / screenshot_count / ocr_count`（另含 `cache_hits / cache_misses`）按任务差量写入 `perception_stats` 审计，并在 `execute_plan` 结果中返回 `perception_stats`
   - **单测**：新增 `PerceptionCacheTest` 15 例（语义层 TTL/epoch/窗口纪元/动作代数失效、OCR 层跨内容事件保持命中且 TTL/窗口/页面动作失效、动作分类表、静态失效代数推进、任务作用域隔离、清空、8 线程并发读写安全、验收计数、快照字段 copy/JSON），全量 206 例 0 失败
+- **自适应执行策略选择层 ExecutionStrategySelector（v1.38，APERT Runtime 性能与可靠性改造 P4）**：只做策略选择与恢复预算守卫，不新增并行执行引擎（真正执行仍走既有 `ActionDispatcher`/`PerceptionProvider`/`AgentRuntime`）：
+  - **四种策略**：`native`（系统 Intent/已授权 API：`launch_app` 校验包名、`press_back`/`key`/`capture_screen`/`wait_until` 等，优先）→ `semantic`（无障碍控件树可用，UI 首选）→ `vision`（控件树为空/不可用等语义不足时升级截图/OCR 坐标模式，不每步调用视觉模型）→ `recovery`（页面偏离/前置后置失败/不确定副作用 → 重新感知定位规划）
+  - **禁止无限切模式**：同一页面状态选择结果确定、不随一次失败自动轮换策略；恢复受任务级预算约束（同一 `task_id` 跨重规划累计最多 3 次，成功清零），预算耗尽或总 deadline 到期即拒绝继续恢复并返回原因；耗尽后新计划直接返回 `RECOVERY_LIMIT_EXCEEDED`（`recovery_budget_exhausted=true`、`recovery_limit_hint`）
+  - **接入真实调用链**：每步派发前选择策略并把 `strategy`/`strategy_reason` 写入 `StepResult`、`step_results`、`TraceRecorder.Step`、`action`/`step_result` 审计与 `strategy_selected` 审计；`execute_plan` 结果返回 `recovery_count`/`recovery_required`；副作用动作恢复时保留副作用保护（授权确认不降级）
+  - **单测**：新增 `ExecutionStrategyTest` 11 例（native 优先/非法包名降级/语义首选/语义不足升级 vision/恢复预算内允许/预算耗尽与 deadline 拒绝/单次失败不轮换策略/动作分类/null 安全恢复预算生命周期/决策与步级 JSON），全量 217 例 0 失败
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -170,7 +175,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例 + v1.37 感知分层缓存 PerceptionCache 15 例，共 206 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例 + v1.37 感知分层缓存 PerceptionCache 15 例 + v1.38 自适应执行策略 ExecutionStrategySelector 11 例，共 217 例）
 ./gradlew :app:testDebugUnitTest
 ```
 
