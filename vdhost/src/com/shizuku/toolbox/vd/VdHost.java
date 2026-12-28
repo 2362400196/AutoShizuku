@@ -39,11 +39,13 @@ import java.nio.charset.StandardCharsets;
  * 需要时写入 /data/local/tmp 并用 app_process 启动。
  *
  * 通信：只在 127.0.0.1 的固定端口监听，应用进程通过本地 TCP 连接发送文本行指令：
- *   HELLO                -> OK VDHOST/1
+ *   HELLO                -> OK VDHOST/2（/2 起支持 WATCH + EVENT 帧推送）
  *   CREATE w h dpi       -> OK <displayId> | ERR <msg>
  *   DESTROY              -> OK
  *   STATUS               -> OK 0 | OK 1 <displayId> <w> <h> <dpi>
  *   SHOT                 -> FRAME <len>\n + <len 字节 JPEG> | NONE | ERR <msg>
+ *   WATCH 1|0            -> OK（订阅/退订帧到达事件，按需推送避免空闲占满 socket）
+ *   EVENT FRAME <id> <seq>（服务端主动推送；仅在 WATCH 1 且距上次推送 >= 40ms 时发送）
  *   PING                 -> PONG
  *   QUIT                 -> OK（随后退出）
  * 客户端断开连接后宿主会释放虚拟屏并退出，避免残留离屏屏。
@@ -71,6 +73,14 @@ public final class VdHost {
     private static volatile boolean running;
     private static Image pending;
     private static byte[] lastJpeg;
+    /** 帧到达事件推送：仅在客户端 WATCH 1 订阅期间发送，避免空闲期写满 socket */
+    private static final Object WRITE_LOCK = new Object();
+    private static volatile OutputStream clientOut;
+    private static volatile boolean eventsEnabled;
+    private static volatile long frameSeq;
+    private static volatile long lastEventAtMs;
+    /** 帧事件最小间隔（约 25 次/秒），高频帧由客户端 EventWaiter 去抖合并 */
+    private static final long FRAME_EVENT_INTERVAL_MS = 40L;
 
     private VdHost() {
     }
@@ -111,6 +121,8 @@ public final class VdHost {
         try {
             handleClient(socket);
         } finally {
+            eventsEnabled = false;
+            clientOut = null;
             try {
                 socket.close();
             } catch (Throwable ignored) {
@@ -142,102 +154,146 @@ public final class VdHost {
     private static void handleClient(Socket socket) throws IOException {
         InputStream in = new BufferedInputStream(socket.getInputStream(), 4096);
         OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
-        while (true) {
-            String line = readLine(in);
-            if (line == null) {
+        clientOut = out;
+        try {
+            while (true) {
+                String line = readLine(in);
+                if (line == null) {
+                    return;
+                }
+                line = line.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                String[] p = line.split("\\s+");
+                String cmd = p[0].toUpperCase();
+                switch (cmd) {
+                    case "HELLO":
+                        writeOut(out, "OK VDHOST/2");
+                        break;
+                    case "WATCH": {
+                        eventsEnabled = p.length > 1 && !"0".equals(p[1]);
+                        writeOut(out, "OK");
+                        break;
+                    }
+                    case "PING":
+                        writeOut(out, "PONG");
+                        break;
+                    case "CREATE": {
+                        int w = parseInt(p, 1, 1080);
+                        int h = parseInt(p, 2, 2400);
+                        int dpi = parseInt(p, 3, 440);
+                        String resp;
+                        synchronized (LOCK) {
+                            resp = createLocked(w, h, dpi);
+                        }
+                        writeOut(out, resp);
+                        break;
+                    }
+                    case "DESTROY":
+                        synchronized (LOCK) {
+                            destroyLocked();
+                        }
+                        writeOut(out, "OK");
+                        break;
+                    case "STATUS": {
+                        String resp;
+                        synchronized (LOCK) {
+                            if (vd == null) {
+                                resp = "OK 0";
+                            } else {
+                                int w = vdWidth;
+                                int h = vdHeight;
+                                int rot = currentRotationLocked();
+                                if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
+                                    w = vdHeight;
+                                    h = vdWidth;
+                                }
+                                resp = "OK 1 " + displayId + " " + w + " " + h + " " + vdDpi;
+                            }
+                        }
+                        writeOut(out, resp);
+                        break;
+                    }
+                    case "SHOT": {
+                        byte[] jpeg = null;
+                        String err = null;
+                        synchronized (LOCK) {
+                            if (vd == null) {
+                                err = "虚拟屏未创建";
+                            } else if (pending != null) {
+                                try {
+                                    jpeg = encodeJpeg(pending, currentRotationLocked());
+                                } catch (Throwable t) {
+                                    err = "编码失败：" + t;
+                                } finally {
+                                    try {
+                                        pending.close();
+                                    } catch (Throwable ignored) {
+                                    }
+                                    pending = null;
+                                }
+                                if (jpeg != null) {
+                                    lastJpeg = jpeg;
+                                }
+                            } else {
+                                jpeg = lastJpeg;
+                            }
+                        }
+                        if (err != null) {
+                            writeOut(out, "ERR " + err);
+                        } else if (jpeg == null) {
+                            writeOut(out, "NONE");
+                        } else {
+                            // 整个 FRAME 响应（头 + 二进制载荷）必须在 WRITE_LOCK 内写出，
+                            // 防止帧事件行插入 JPEG 字节流中间
+                            synchronized (WRITE_LOCK) {
+                                writeLine(out, "FRAME " + jpeg.length);
+                                out.write(jpeg);
+                                out.flush();
+                            }
+                        }
+                        break;
+                    }
+                    case "QUIT":
+                        writeOut(out, "OK");
+                        return;
+                    default:
+                        writeOut(out, "ERR unknown command");
+                        break;
+                }
+            }
+        } finally {
+            eventsEnabled = false;
+            clientOut = null;
+        }
+    }
+
+    private static void writeOut(OutputStream out, String s) throws IOException {
+        synchronized (WRITE_LOCK) {
+            writeLine(out, s);
+        }
+    }
+
+    /** 推送帧到达事件（仅在 WATCH 1 且满足最小间隔时发送；异常不打断帧消费线程） */
+    private static void sendFrameEvent(int did, long seq) {
+        if (!eventsEnabled || did <= 0) {
+            return;
+        }
+        long now = System.nanoTime() / 1_000_000L;
+        if (now - lastEventAtMs < FRAME_EVENT_INTERVAL_MS) {
+            return;
+        }
+        lastEventAtMs = now;
+        synchronized (WRITE_LOCK) {
+            OutputStream o = clientOut;
+            if (o == null || !eventsEnabled) {
                 return;
             }
-            line = line.trim();
-            if (line.isEmpty()) {
-                continue;
-            }
-            String[] p = line.split("\\s+");
-            String cmd = p[0].toUpperCase();
-            switch (cmd) {
-                case "HELLO":
-                    writeLine(out, "OK VDHOST/1");
-                    break;
-                case "PING":
-                    writeLine(out, "PONG");
-                    break;
-                case "CREATE": {
-                    int w = parseInt(p, 1, 1080);
-                    int h = parseInt(p, 2, 2400);
-                    int dpi = parseInt(p, 3, 440);
-                    String resp;
-                    synchronized (LOCK) {
-                        resp = createLocked(w, h, dpi);
-                    }
-                    writeLine(out, resp);
-                    break;
-                }
-                case "DESTROY":
-                    synchronized (LOCK) {
-                        destroyLocked();
-                    }
-                    writeLine(out, "OK");
-                    break;
-                case "STATUS": {
-                    String resp;
-                    synchronized (LOCK) {
-                        if (vd == null) {
-                            resp = "OK 0";
-                        } else {
-                            int w = vdWidth;
-                            int h = vdHeight;
-                            int rot = currentRotationLocked();
-                            if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) {
-                                w = vdHeight;
-                                h = vdWidth;
-                            }
-                            resp = "OK 1 " + displayId + " " + w + " " + h + " " + vdDpi;
-                        }
-                    }
-                    writeLine(out, resp);
-                    break;
-                }
-                case "SHOT": {
-                    byte[] jpeg = null;
-                    String err = null;
-                    synchronized (LOCK) {
-                        if (vd == null) {
-                            err = "虚拟屏未创建";
-                        } else if (pending != null) {
-                            try {
-                                jpeg = encodeJpeg(pending, currentRotationLocked());
-                            } catch (Throwable t) {
-                                err = "编码失败：" + t;
-                            } finally {
-                                try {
-                                    pending.close();
-                                } catch (Throwable ignored) {
-                                }
-                                pending = null;
-                            }
-                            if (jpeg != null) {
-                                lastJpeg = jpeg;
-                            }
-                        } else {
-                            jpeg = lastJpeg;
-                        }
-                    }
-                    if (err != null) {
-                        writeLine(out, "ERR " + err);
-                    } else if (jpeg == null) {
-                        writeLine(out, "NONE");
-                    } else {
-                        writeLine(out, "FRAME " + jpeg.length);
-                        out.write(jpeg);
-                        out.flush();
-                    }
-                    break;
-                }
-                case "QUIT":
-                    writeLine(out, "OK");
-                    return;
-                default:
-                    writeLine(out, "ERR unknown command");
-                    break;
+            try {
+                writeLine(o, "EVENT FRAME " + did + " " + seq);
+                o.flush();
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -282,6 +338,8 @@ public final class VdHost {
             vdDpi = dpi;
             pending = null;
             lastJpeg = null;
+            frameSeq = 0;
+            lastEventAtMs = 0;
             running = true;
             final ImageReader fr = r;
             consumer = new Thread(() -> consumeFrames(fr), "vd-frames");
@@ -318,9 +376,14 @@ public final class VdHost {
                 continue;
             }
             Image old;
+            long seq;
+            int did;
             synchronized (LOCK) {
                 old = pending;
                 pending = img;
+                frameSeq++;
+                seq = frameSeq;
+                did = displayId;
             }
             if (old != null) {
                 try {
@@ -328,6 +391,8 @@ public final class VdHost {
                 } catch (Throwable ignored) {
                 }
             }
+            // 新帧到达 → 通知已订阅的客户端（EventWaiter 收到后重新求值条件，不直接判定成功）
+            sendFrameEvent(did, seq);
         }
     }
 
@@ -362,6 +427,8 @@ public final class VdHost {
         vdHeight = 0;
         vdDpi = 0;
         lastJpeg = null;
+        frameSeq = 0;
+        lastEventAtMs = 0;
         consumer = null;
     }
 

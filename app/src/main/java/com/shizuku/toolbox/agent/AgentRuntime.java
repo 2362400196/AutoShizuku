@@ -65,6 +65,9 @@ public final class AgentRuntime {
     private static final ConcurrentHashMap<String, String> ACTIVE_IDS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AtomicBoolean> CANCEL_FLAGS =
             new ConcurrentHashMap<>();
+    /** APERT Runtime P1：taskId → 主动唤醒取消信号（requestCancel 时立即唤醒事件等待） */
+    private static final ConcurrentHashMap<String, EventWaiter.CancellationToken.Signal> CANCEL_SIGNALS =
+            new ConcurrentHashMap<>();
     /** displayId → 当前持有执行权的 taskId（原子 putIfAbsent，try/finally 释放） */
     private static final ConcurrentHashMap<Integer, String> DISPLAY_OWNER =
             new ConcurrentHashMap<>();
@@ -254,6 +257,13 @@ public final class AgentRuntime {
             ActionGrants.revokeTask(taskId);               // 回收未消费的授权
             AtomicBoolean f = CANCEL_FLAGS.get(taskId);
             boolean ok = f != null && f.compareAndSet(false, true);
+            if (ok) {
+                // 主动唤醒：立即 notifyAll 所有正在等待事件/条件的同任务等待者，不必等下一轮切片重检
+                EventWaiter.CancellationToken.Signal sig = CANCEL_SIGNALS.get(taskId);
+                if (sig != null) {
+                    sig.cancel();
+                }
+            }
             out.put("ok", ok);
             if (!ok) {
                 out.put("error", "任务已在取消中或已结束");
@@ -448,6 +458,8 @@ public final class AgentRuntime {
         boolean taskRegistered = false;
         boolean instanceRegistered = false;
         AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        final EventWaiter.CancellationToken.Signal cancelSignal =
+                new EventWaiter.CancellationToken.Signal();
         JSONObject taskRec = new JSONObject();
         JSONArray pendingExpired = new JSONArray();
         JSONArray uncertainActions = new JSONArray();
@@ -760,6 +772,7 @@ public final class AgentRuntime {
 
             // ---- 6) 注册任务状态与取消标记（状态绑定本任务实例）
             CANCEL_FLAGS.put(taskId, cancelFlag);
+            CANCEL_SIGNALS.put(taskId, cancelSignal);
             taskRegistered = true;
             synchronized (taskRec) {
                 putQuiet(taskRec, "task_id", taskId);
@@ -788,6 +801,8 @@ public final class AgentRuntime {
             BooleanSupplier cancelled = () ->
                     cancelFlag.get() || timedOut.getAsBoolean();
             dispatcher.setCancelHook(cancelled);
+            // 事件等待使用可主动唤醒的取消令牌（requestCancel 时立即唤醒，不依赖轮询切片）
+            dispatcher.setCancellation(cancelSignal);
 
             trace.modelActionsPlanned = plan.actions.size();
             trace.steps.add(newStep("state", "snapshot", "SUCCESS",
@@ -1492,8 +1507,14 @@ public final class AgentRuntime {
                     }
                     JSONObject resolvedTarget = curDr == null ? null : curDr.resolvedTarget;
                     long v0 = android.os.SystemClock.uptimeMillis();
-                    Verifier.VerifyResult post = verifier.verifyWait(
-                            a.postcondition, a.timeoutMs, 250, cancelled);
+                    // 后置条件等待预算不超过任务总 deadline；取消由主动唤醒令牌立即打断
+                    int postTimeoutMs = a.timeoutMs;
+                    long postRemainMs = bctx.remainingMs();
+                    if (postRemainMs != Long.MAX_VALUE) {
+                        postTimeoutMs = (int) Math.max(0L, Math.min(postTimeoutMs, postRemainMs));
+                    }
+                    Verifier.VerifyResult post = verifier.verifyWaitWithToken(
+                            a.postcondition, postTimeoutMs, 250, cancelSignal);
                     step.verifyMs = android.os.SystemClock.uptimeMillis() - v0;
                     step.verifyLevel = post.level;
                     sr.verificationLatencyMs = step.verifyMs;
@@ -1717,7 +1738,13 @@ public final class AgentRuntime {
             if (ST_SUCCESS.equals(finalStatus) && plan.completion != null
                     && !plan.completion.isEmpty()) {
                 long compT0 = android.os.SystemClock.uptimeMillis();
-                Verifier.VerifyResult comp = verifier.verifyWait(plan.completion, 5000, 300, cancelled);
+                int compTimeoutMs = 5000;
+                long compRemainMs = bctx.remainingMs();
+                if (compRemainMs != Long.MAX_VALUE) {
+                    compTimeoutMs = (int) Math.max(0L, Math.min(compTimeoutMs, compRemainMs));
+                }
+                Verifier.VerifyResult comp = verifier.verifyWaitWithToken(
+                        plan.completion, compTimeoutMs, 300, cancelSignal);
                 RuntimeMetrics.recordVerify(android.os.SystemClock.uptimeMillis() - compT0);
                 if (!comp.success) {
                     if (timedOut.getAsBoolean() && !cancelFlag.get()) {
@@ -1772,6 +1799,7 @@ public final class AgentRuntime {
             }
             if (taskRegistered) {
                 CANCEL_FLAGS.remove(taskId);
+                CANCEL_SIGNALS.remove(taskId);
                 try {
                     synchronized (taskRec) {
                         putQuiet(taskRec, "status", finalStatus);

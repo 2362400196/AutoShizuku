@@ -117,3 +117,90 @@ JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:testDebugUnit
 JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug :app:testDebugUnitTest
 # tests=257 failures=0 errors=0 skipped=0
 ```
+
+---
+
+## P1 EventWaiter 主动唤醒 / 事件竞态 / 虚拟屏独立等待源
+
+### 变更清单
+
+- `app/src/main/java/com/shizuku/toolbox/agent/EventWaiter.java`（重构等待循环与令牌能力）：
+  - `CancellationToken` 保持函数式接口兼容旧 lambda，新增默认方法 `cancel()/register(Runnable)/unregister(Runnable)/supportsWakeup()`；
+    新增 `CancellationToken.Signal`：`cancel()` 设置取消标记并同步执行已注册唤醒回调（幂等），
+    `register/unregister` 管理唤醒回调，`supportsWakeup()=true`；`cancel()` 主动 `notifyAll` 等待线程，
+    正常等待不再依赖固定 ~20ms cancel slice 轮询（仅不支持回调的旧式 lambda 令牌保留有界重检间隔）。
+  - deadline 用单调时钟 `System.nanoTime()` + `Object.wait(ms, nanos)` 定时等待；`waitUntilNanos` 按剩余时间精确等待。
+  - 事件只触发条件重检查；取消与事件同时到达时取消优先；未被过滤接受的无关事件不触发求值/不直接成功。
+  - 源可用性变化回调（`EventSource.addAvailabilityListener/removeAvailabilityListener/supportsAvailabilityEvents`）：
+    主屏无障碍连接/断开、虚拟屏创建/销毁/宿主断连时主动唤醒等待者；服务断开/源不可用且条件未满足时
+    显式返回 `SOURCE_UNAVAILABLE("source_unavailable")`，不静默成功；`!pushCapable` 的可用源按同一路径降级。
+  - 降级兜底：源不可用或无推送能力时使用低频、有上限（`MAX_FALLBACK_POLLS`）兜底轮询；
+    `WaitResult` 新增 `degradedWait` 与 JSON `degraded_wait=true`，`metrics()` 新增 `event_wait_degraded`。
+  - 所有退出路径（满足/超时/取消/中断/异常）在 `finally` 注销取消回调、可用性监听与事件监听，无泄漏。
+- `app/src/main/java/com/shizuku/toolbox/agent/VirtualDisplayEventSource.java`（新增，纯 Java）：
+  - 按 `displayId` 独立维护版本/可用性/推送能力/监听者/可用性监听者；生命周期事件（创建/销毁/断连）
+    与帧到达事件（`EVENT_FRAME`）独立版本递增，绝不使用主屏 `UiTreeService.stateEpoch`。
+  - 首个监听者注册触发 `WATCH 1`、最后一个注销触发 `WATCH 0`（`WatchHook` 由 `ShellManager` 注入），
+    避免无等待者时宿主持续推送占满 socket；`pushCapable=false`（旧宿主 VDHOST/1 或未确认）时由 EventWaiter 标记 `degraded_wait=true`。
+- `app/src/main/java/com/shizuku/toolbox/agent/EventSources.java`（新增）：`forDisplay(displayId)` 主屏→`UiTreeService.eventSource()`，
+  虚拟屏→`VirtualDisplayEventSource.forDisplay(displayId)`。
+- `vdhost/src/com/shizuku/toolbox/vd/VdHost.java` + 重新编译 `app/src/main/assets/vdhost.dex`：
+  - 握手升级为 `OK VDHOST/2`（客户端兼容 `/1` 旧宿主）；新增 `WATCH 1|0` 命令；
+  - 帧消费线程在新帧到达时按最小间隔 40ms 推送 `EVENT FRAME <displayId> <seq>`；
+  - 引入 `WRITE_LOCK` 串行化响应与推送事件写入（FRAME 头+JPEG 载荷原子写出，避免事件行插入二进制载荷）。
+- `app/src/main/java/com/shizuku/toolbox/ShellManager.java`：
+  - 握手解析宿主版本并记录 `vdPushCapable`；`vdRequestLocked/vdShotLocked` 统一经 `readVdResponseLine`
+    跳过/分发 `EVENT` 行；新增 `handleVdEventLine` → `VirtualDisplayEventSource.onFrame`；
+  - 创建/状态/销毁/关闭连接时更新虚拟屏事件源状态（active/pushCapable/宿主不可用）；
+  - 构造时注入 `VirtualDisplayEventSource.setWatchHook(this::vdSetWatch)`，重连时若有等待者自动补发 `WATCH 1`。
+- `app/src/main/java/com/shizuku/toolbox/service/UiTreeService.java`：
+  - 事件源新增可用性监听（`supportsAvailabilityEvents=true`）；`onServiceConnected/onUnbind/onDestroy`
+    主动通知可用性变化，唤醒等待者（不再靠轮询发现无障碍断开）。
+- `app/src/main/java/com/shizuku/toolbox/agent/Verifier.java`：
+  - `defaultWaiter` 按 `perception.display()` 选择 `EventSources.forDisplay`（虚拟屏不再直接退化为 `UNAVAILABLE_SOURCE`）；
+  - 新增 `verifyWaitWithToken(cond, timeoutMs, pollMs, CancellationToken)`；旧 `BooleanSupplier` 签名保持兼容；
+  - `VerifyResult` 增加 `waitStatus/degradedWait/sourceUnavailable`，`toJson` 输出 `wait_status/degraded_wait/source_unavailable`；
+    源不可用返回明确 `SOURCE_UNAVAILABLE` 详情，不伪装成超时/成功。
+- `app/src/main/java/com/shizuku/toolbox/agent/ActionDispatcher.java`：
+  - 按 `display` 构造 `waitSource = EventSources.forDisplay(display)`，`waiter` 使用该源；
+  - `waitEpochChange` 读 `waitSource.currentVersion()`（主屏=stateEpoch，虚拟屏=虚拟屏独立版本），不再对虚拟屏直接返回 false；
+  - 虚拟屏在源可用且 `pushCapable` 时纳入动作效果核实（帧到达事件确认，`input_text` 焦点回读仍仅主屏）；
+  - `settleAfterChange` 虚拟屏走虚拟屏事件源等待（帧变化或超时，可被取消唤醒），不读主屏 `stateEpoch`；
+  - 新增 `setCancellation(CancellationToken)`，等待使用主动唤醒令牌（未设置时退回旧式 `cancelHook` lambda）；
+  - `wait_until` 对 `SOURCE_UNAVAILABLE` 显式返回 `FAILED` + `SOURCE_UNAVAILABLE` 原因；`degradedWait` 记录到 `DispatchResult` 与备注。
+- `app/src/main/java/com/shizuku/toolbox/agent/AgentRuntime.java`：
+  - 新增 `CANCEL_SIGNALS`（taskId→`CancellationToken.Signal`）：任务注册时绑定，`requestCancel` 成功时立即 `cancel()` 主动唤醒
+    同任务事件等待者；finally 清理；`dispatcher.setCancellation(cancelSignal)`；
+  - 后置条件 / completion 验证改用 `verifyWaitWithToken(..., cancelSignal)`，等待预算按任务剩余总 deadline 截断。
+- 测试：
+  - `EventWaiterTest` 新增 10 例：Signal 主动取消不等大切片、取消前直接返回无注册无回调泄漏、
+    满足/超时/中断路径回调与监听释放、取消与事件同时到达取消优先、并发取消/事件竞态无超时无泄漏、
+    无关事件不触发成功、可用性断开唤醒转兜底、源不可用显式 `SOURCE_UNAVAILABLE` + `degraded_wait`、
+    可用源无推送能力降级标记（超时为 TIMEOUT 而非 SOURCE_UNAVAILABLE）、单调时钟定时等待精度。
+  - 新增 `VirtualDisplayWaitTest`（10 例）：虚拟屏帧事件满足、无帧超时、Signal 取消主动唤醒、
+    宿主断连返回 `SOURCE_UNAVAILABLE`、断连唤醒转低频兜底提前满足、旧宿主无推送能力 `degraded_wait`、
+    按 displayId 版本隔离、`EventSources` 按 displayId 选择独立源、WATCH 钩子随监听者生命周期触发、
+    Verifier 虚拟屏默认等待源 + 取消 + 断连显式 `SOURCE_UNAVAILABLE`/`degraded_wait` JSON。
+  - 说明：`VirtualDisplayWindowService` 是主屏悬浮小窗 UI（约 600ms 轮询抓帧显示），本身不产生状态事件源；
+    虚拟屏状态变化源改由 VdHost 帧推送 + ShellManager 生命周期/断连状态提供，旧宿主自动降级并标记 `degraded_wait=true`。
+
+### 测试命令与结果
+
+```bash
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:testDebugUnitTest \
+  --tests "com.shizuku.toolbox.agent.EventWaiterTest" \
+  --tests "com.shizuku.toolbox.agent.VirtualDisplayWaitTest"
+# EventWaiterTest 32 tests, VirtualDisplayWaitTest 10 tests，0 失败
+
+JAVA_HOME="D:/Android/jdk-17.0.20.1+1" ./gradlew --offline -q :app:assembleDebug :app:testDebugUnitTest
+# tests=277 failures=0 errors=0 skipped=0
+```
+
+### 未解决问题 / 后续阶段
+
+- P4 真机验收时需确认设备侧旧 `autoshizuku_vd.dex` 被新资产替换（宿主进程退出/重启后握手为 `VDHOST/2`，
+  帧事件推送生效；若仍是旧宿主则以 `degraded_wait=true` 低频兜底运行，行为安全但非事件驱动）。
+- `EventWaiter` 选择 `degraded_wait` 目前体现在 `WaitResult`/`EventWaiter.metrics()`/`DispatchResult`/`VerifyResult`，
+  任务级指标汇聚（含 `degraded_wait` 统计）在 P3 统一接入 `MetricsContext`。
+- `McpCore.applySkillVerifier` 仍使用旧 `BooleanSupplier` 取消签名（按剩余总超时截断等待预算）；
+  其等待由 deadline 预算截断，不依赖长取消切片。

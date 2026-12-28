@@ -51,6 +51,8 @@ public final class ActionDispatcher {
         /** 动作效果核实：confirmed（观察到预期变化/回读一致）/ uncertain（已派发但未核实到效果）/ not_checked（只读或无法核实） */
         public String effectStatus = EFFECT_NOT_CHECKED;
         public String effectDetail;
+        /** APERT Runtime P1：本次动作等待是否走了无可靠事件源的降级兜底（degraded_wait） */
+        public boolean degradedWait;
         public JSONObject resolvedTarget;
         public String imageBase64;        // capture_screen 时非空
         public String imageMime = "image/jpeg";
@@ -63,7 +65,9 @@ public final class ActionDispatcher {
     private final ConditionEvaluator finder;
     /** 目标屏：0=主屏；>0=虚拟屏 displayId（input -d N / am start --display N / vdScreenshotSync） */
     private final int display;
-    /** APERT Runtime P1：统一事件等待器（主屏订阅无障碍事件；虚拟屏降级低频兜底） */
+    /** APERT Runtime P1：按 displayId 选择独立等待源（主屏无障碍事件 / 虚拟屏帧与生命周期事件） */
+    private final EventWaiter.EventSource waitSource;
+    /** 统一事件等待器（事件驱动；无推送能力/源不可用时低频有上限兜底并标记 degraded_wait） */
     private final EventWaiter waiter;
 
     public ActionDispatcher(Context appContext, ConditionEvaluator finder) {
@@ -75,8 +79,8 @@ public final class ActionDispatcher {
         this.shell = ShellManager.get(this.appContext);
         this.finder = finder;
         this.display = Math.max(0, display);
-        this.waiter = new EventWaiter(
-                this.display <= 0 ? UiTreeService.eventSource() : EventWaiter.UNAVAILABLE_SOURCE);
+        this.waitSource = EventSources.forDisplay(this.display);
+        this.waiter = new EventWaiter(waitSource);
     }
 
     /** 按屏注入前缀：主屏 input ...；虚拟屏 input -d N ... */
@@ -98,10 +102,12 @@ public final class ActionDispatcher {
     public DispatchResult dispatch(AgentModels.Action action, BooleanSupplier cancelled) {
         long t0 = android.os.SystemClock.uptimeMillis();
         DispatchResult r = new DispatchResult();
-        // 主屏且无障碍已连接时，动作后以窗口/内容变化事件（或输入框回读）核实是否真的生效
-        boolean trackEffect = display <= 0 && UiTreeService.isConnected()
-                && isEffectTracked(action.type);
-        long epochBefore = trackEffect ? UiTreeService.stateEpoch() : -1L;
+        // 动作后以窗口/内容变化事件核实是否真的生效：
+        // 主屏要求无障碍已连接；虚拟屏要求事件源可用且宿主支持帧推送（否则不做效果核实，避免误判 uncertain）
+        boolean trackEffect = isEffectTracked(action.type)
+                && waitSource.isAvailable()
+                && (display <= 0 || waitSource.pushCapable());
+        long epochBefore = trackEffect ? waitSource.currentVersion() : -1L;
         try {
             switch (action.type) {
                 case "launch_app":
@@ -208,7 +214,8 @@ public final class ActionDispatcher {
      */
     private void verifyEffect(AgentModels.Action a, DispatchResult r, long epochBefore) {
         String type = a.type == null ? "" : a.type;
-        if ("input_text".equals(type) && !a.argBool("submit", false)) {
+        // 焦点输入框回读依赖主屏无障碍服务，虚拟屏不走该分支（改用虚拟屏帧事件）
+        if (display <= 0 && "input_text".equals(type) && !a.argBool("submit", false)) {
             String typed = a.argString("text", "");
             boolean changed = waitEpochChange(epochBefore, 250);
             String read = null;
@@ -263,47 +270,34 @@ public final class ActionDispatcher {
     }
 
     /**
-     * 等待无障碍窗口/内容变化事件（事件驱动，P1 起不再 40ms 轮询 epoch）。
-     * 超时返回 false；取消提前结束（调用方随后把结果标为 CANCELLED）。
+     * 等待状态变化事件（事件驱动，不再轮询 epoch）：
+     * 主屏读无障碍事件源版本（=stateEpoch），虚拟屏读 VirtualDisplayEventSource 独立版本，
+     * 两者绝不混用同一个 stateEpoch。超时返回 false；取消提前结束。
      */
     private boolean waitEpochChange(long epochBefore, int timeoutMs) {
-        if (epochBefore < 0 || display > 0 || !UiTreeService.isConnected()) {
+        if (epochBefore < 0 || !waitSource.isAvailable()) {
             return false;
         }
         EventWaiter.WaitResult wr = waiter.await(
-                () -> UiTreeService.stateEpoch() != epochBefore,
+                () -> waitSource.currentVersion() != epochBefore,
                 EventWaiter.EventFilter.ALL,
                 Math.max(0, timeoutMs),
-                () -> isCancelled());
+                currentToken());
         return wr.status == EventWaiter.Status.SATISFIED;
     }
 
     /** 可被取消/事件提前唤醒的短等待（替代盲睡；事件到达或超时即返回） */
     private void settleAfterChange(long maxMs) throws CancelledException {
-        if (display <= 0 && UiTreeService.isConnected()) {
-            long ep = UiTreeService.stateEpoch();
+        if (display <= 0 && !UiTreeService.isConnected()) {
+            sleepCancellable(maxMs);
+        } else {
+            final EventWaiter.EventSource src = waitSource;
+            final long ep = src.currentVersion();
             waiter.await(
-                    () -> UiTreeService.stateEpoch() != ep || isCancelled(),
+                    () -> src.currentVersion() != ep || isCancelled(),
                     EventWaiter.EventFilter.ALL,
                     Math.max(0L, maxMs),
-                    () -> isCancelled());
-        } else {
-            long deadline = android.os.SystemClock.uptimeMillis() + Math.max(0L, maxMs);
-            while (true) {
-                if (isCancelled()) {
-                    throw new CancelledException();
-                }
-                long remain = deadline - android.os.SystemClock.uptimeMillis();
-                if (remain <= 0) {
-                    break;
-                }
-                try {
-                    Thread.sleep(Math.min(20L, remain));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new CancelledException();
-                }
-            }
+                    currentToken());
         }
         if (isCancelled()) {
             throw new CancelledException();
@@ -690,7 +684,12 @@ public final class ActionDispatcher {
             ConditionEvaluator.MatchResult m = finder.evaluate(c);
             last[0] = m;
             return m.success;
-        }, EventWaiter.EventFilter.ALL, timeout, () -> isCancelled(), poll);
+        }, EventWaiter.EventFilter.ALL, timeout, currentToken(), poll);
+        if (wr.degradedWait) {
+            r.degradedWait = true;
+            r.note = (r.note == null || r.note.isEmpty() ? "" : r.note + "；")
+                    + "degraded_wait=true（事件源不可用或无推送能力，已降级低频有上限兜底）";
+        }
         if (wr.status == EventWaiter.Status.SATISFIED) {
             r.status = S_SUCCESS;
             return;
@@ -701,8 +700,14 @@ public final class ActionDispatcher {
         if (wr.status == EventWaiter.Status.INTERRUPTED) {
             Thread.currentThread().interrupt();
         }
-        r.status = S_TIMEOUT;
         String detail = last[0] == null ? "未知" : last[0].detail;
+        if (wr.status == EventWaiter.Status.SOURCE_UNAVAILABLE) {
+            // 监听源不可用（服务断开/虚拟屏宿主断连）：显式失败，不得静默当作超时或成功
+            r.status = S_FAILED;
+            r.error = "等待条件失败（SOURCE_UNAVAILABLE）：监听源不可用，无法确认条件；" + detail;
+            return;
+        }
+        r.status = S_TIMEOUT;
         r.error = "等待条件超时（" + timeout + "ms）：" + detail;
     }
 
@@ -791,9 +796,24 @@ public final class ActionDispatcher {
     }
 
     private volatile BooleanSupplier cancelHook;
+    /** APERT Runtime P1：可选主动唤醒取消令牌（设置后等待不再依赖 legacy 取消重检切片） */
+    private volatile EventWaiter.CancellationToken cancellationToken;
 
     public void setCancelHook(BooleanSupplier hook) {
         this.cancelHook = hook;
+    }
+
+    /** 设置主动唤醒取消令牌（Signal）；未设置时退回 cancelHook 旧式 lambda 令牌 */
+    public void setCancellation(EventWaiter.CancellationToken token) {
+        this.cancellationToken = token;
+    }
+
+    private EventWaiter.CancellationToken currentToken() {
+        EventWaiter.CancellationToken t = cancellationToken;
+        if (t != null) {
+            return t;
+        }
+        return () -> isCancelled();
     }
 
     private boolean isCancelled() {

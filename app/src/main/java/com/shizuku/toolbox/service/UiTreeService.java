@@ -89,6 +89,10 @@ public class UiTreeService extends AccessibilityService {
     private static final CopyOnWriteArrayList<EventWaiter.Listener> EVENT_LISTENERS =
             new CopyOnWriteArrayList<>();
 
+    /** 可用性变化订阅者（服务连接/断开时主动唤醒等待者，避免等待者靠轮询发现源不可用） */
+    private static final CopyOnWriteArrayList<Runnable> AVAILABILITY_LISTENERS =
+            new CopyOnWriteArrayList<>();
+
     /** 事件源适配：版本=STATE_EPOCH，可用性=无障碍是否已连接 */
     private static final EventWaiter.EventSource EVENT_SOURCE = new EventWaiter.EventSource() {
         @Override
@@ -114,7 +118,35 @@ public class UiTreeService extends AccessibilityService {
                 EVENT_LISTENERS.remove(listener);
             }
         }
+
+        @Override
+        public void addAvailabilityListener(Runnable listener) {
+            if (listener != null) {
+                AVAILABILITY_LISTENERS.addIfAbsent(listener);
+            }
+        }
+
+        @Override
+        public void removeAvailabilityListener(Runnable listener) {
+            if (listener != null) {
+                AVAILABILITY_LISTENERS.remove(listener);
+            }
+        }
+
+        @Override
+        public boolean supportsAvailabilityEvents() {
+            return true;
+        }
     };
+
+    private static void notifyAvailabilityListeners() {
+        for (Runnable r : AVAILABILITY_LISTENERS) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
 
     public static EventWaiter.EventSource eventSource() {
         return EVENT_SOURCE;
@@ -360,6 +392,7 @@ public class UiTreeService extends AccessibilityService {
         super.onServiceConnected();
         instance = this;
         android.util.Log.i("UiTreeService", "onServiceConnected");
+        notifyAvailabilityListeners();
         // 自愈：无障碍一旦连上就确保 MCP 服务在运行，并启动周期性自愈循环
         try {
             McpServerService.start(this);
@@ -393,12 +426,17 @@ public class UiTreeService extends AccessibilityService {
         instance = null;
         android.util.Log.i("UiTreeService", "onUnbind");
         MAIN.removeCallbacks(selfHealLoop);
+        notifyAvailabilityListeners();
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
         android.util.Log.i("UiTreeService", "onDestroy");
+        if (instance == this) {
+            instance = null;
+            notifyAvailabilityListeners();
+        }
         super.onDestroy();
     }
 }

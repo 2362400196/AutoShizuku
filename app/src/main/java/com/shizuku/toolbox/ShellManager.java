@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor;
 import android.util.Base64;
 import android.util.Log;
 
+import com.shizuku.toolbox.agent.VirtualDisplayEventSource;
 import com.shizuku.toolbox.service.ShellUserService;
 
 import java.io.BufferedInputStream;
@@ -131,6 +132,8 @@ public final class ShellManager {
                 .version(BuildConfig.VERSION_CODE)
                 .processNameSuffix("shell")
                 .debuggable(BuildConfig.DEBUG);
+        // 虚拟屏事件源订阅钩子：EventWaiter 有等待者时通知 VdHost 开启/关闭帧事件推送
+        VirtualDisplayEventSource.setWatchHook(this::vdSetWatch);
     }
 
     private final ServiceConnection connection = new ServiceConnection() {
@@ -551,13 +554,18 @@ public final class ShellManager {
     private static final String VD_HOST_PID_FILE = "/data/local/tmp/autoshizuku_vd.pid";
     private static final String VD_HOST_NAME = "autoshizuku_vd";
     private static final String VD_HOST_CLASS = "com.shizuku.toolbox.vd.VdHost";
-    private static final String VD_HOST_HELLO = "OK VDHOST/1";
+    private static final String VD_HOST_HELLO_PREFIX = "OK VDHOST/";
+    /** VDHOST/2 起支持 WATCH 订阅 + EVENT FRAME 帧到达推送 */
+    private static final int VD_HOST_VERSION_PUSH = 2;
 
     private final Object vdLock = new Object();
     private Process vdProcess;
     private Socket vdSocket;
     private BufferedInputStream vdIn;
     private OutputStream vdOut;
+    private int vdHostVersion;
+    private boolean vdPushCapable;
+    private int vdActiveDisplayId;
 
     /** 创建离屏虚拟屏，返回 JSON：{ok, displayId, width, height, dpi} 或 {ok:false, error}。禁止在UI线程调用 */
     public String vdCreateSync(int width, int height, int dpi) throws Exception {
@@ -572,6 +580,15 @@ public final class ShellManager {
             }
             if (resp.startsWith("OK ")) {
                 String id = resp.substring(3).trim();
+                int displayId = -1;
+                try {
+                    displayId = Integer.parseInt(id.trim());
+                } catch (Throwable ignored) {
+                }
+                if (displayId > 0) {
+                    vdActiveDisplayId = displayId;
+                    VirtualDisplayEventSource.onDisplayState(displayId, true, vdPushCapable);
+                }
                 return "{\"ok\":true,\"displayId\":" + id + ",\"width\":" + width
                         + ",\"height\":" + height + ",\"dpi\":" + dpi + "}";
             }
@@ -591,10 +608,20 @@ public final class ShellManager {
                 if (resp.startsWith("OK 1 ")) {
                     String[] p = resp.split(" ");
                     if (p.length >= 6) {
+                        int displayId = -1;
+                        try {
+                            displayId = Integer.parseInt(p[2]);
+                        } catch (Throwable ignored) {
+                        }
+                        if (displayId > 0) {
+                            vdActiveDisplayId = displayId;
+                            VirtualDisplayEventSource.onDisplayState(displayId, true, vdPushCapable);
+                        }
                         return "{\"active\":true,\"displayId\":" + p[2] + ",\"width\":" + p[3]
                                 + ",\"height\":" + p[4] + ",\"dpi\":" + p[5] + "}";
                     }
                 }
+                markVirtualDisplayInactiveLocked();
                 return "{\"active\":false}";
             } catch (Exception e) {
                 closeVdLocked();
@@ -611,7 +638,38 @@ public final class ShellManager {
             }
             try {
                 vdRequestLocked("DESTROY");
+                markVirtualDisplayInactiveLocked();
             } catch (IOException e) {
+                closeVdLocked();
+            }
+        }
+    }
+
+    private void markVirtualDisplayInactiveLocked() {
+        int id = vdActiveDisplayId;
+        vdActiveDisplayId = 0;
+        if (id > 0) {
+            VirtualDisplayEventSource.onDisplayState(id, false, false);
+        } else {
+            VirtualDisplayEventSource.onHostUnavailable();
+        }
+    }
+
+    /**
+     * 订阅/退订虚拟屏帧到达事件（由 VirtualDisplayEventSource 监听者增减触发）。
+     * 旧宿主（VDHOST/1）不支持 WATCH，直接忽略（事件源 pushCapable=false 走降级兜底）。
+     */
+    private void vdSetWatch(boolean on) {
+        synchronized (vdLock) {
+            if (vdSocket == null || vdHostVersion < VD_HOST_VERSION_PUSH) {
+                return;
+            }
+            try {
+                vdOut.write(("WATCH " + (on ? 1 : 0) + "\n").getBytes(StandardCharsets.US_ASCII));
+                vdOut.flush();
+                readVdResponseLine();
+            } catch (Throwable t) {
+                // 宿主连接异常：标记虚拟屏不可用并关闭连接，等待者会收到 SOURCE_UNAVAILABLE
                 closeVdLocked();
             }
         }
@@ -687,21 +745,40 @@ public final class ShellManager {
             s.setTcpNoDelay(true);
             BufferedInputStream in = new BufferedInputStream(s.getInputStream(), 8192);
             OutputStream out = s.getOutputStream();
+            int version = 1;
             if (verifyHello) {
                 out.write("HELLO\n".getBytes(StandardCharsets.US_ASCII));
                 out.flush();
                 String line = readLine(in);
-                if (!VD_HOST_HELLO.equals(line)) {
+                if (line == null || !line.startsWith(VD_HOST_HELLO_PREFIX)) {
                     try {
                         s.close();
                     } catch (Throwable ignored) {
                     }
                     return false;
                 }
+                try {
+                    version = Integer.parseInt(line.substring(VD_HOST_HELLO_PREFIX.length()).trim());
+                } catch (Throwable ignored) {
+                    version = 1;
+                }
             }
             vdSocket = s;
             vdIn = in;
             vdOut = out;
+            vdHostVersion = version;
+            vdPushCapable = version >= VD_HOST_VERSION_PUSH;
+            // 应用重启后若已有等待者订阅虚拟屏事件，连接恢复时立即补发 WATCH 1
+            if (vdPushCapable && VirtualDisplayEventSource.hasActiveListeners()) {
+                try {
+                    vdOut.write("WATCH 1\n".getBytes(StandardCharsets.US_ASCII));
+                    vdOut.flush();
+                    readVdResponseLine();
+                } catch (Throwable t) {
+                    closeVdLocked();
+                    return false;
+                }
+            }
             return true;
         } catch (Throwable t) {
             if (s != null) {
@@ -717,13 +794,41 @@ public final class ShellManager {
     private String vdRequestLocked(String line) throws IOException {
         vdOut.write((line + "\n").getBytes(StandardCharsets.US_ASCII));
         vdOut.flush();
-        return readLine(vdIn);
+        return readVdResponseLine();
+    }
+
+    /**
+     * 读取宿主响应行：跳过并处理服务端主动推送的 EVENT 行（帧到达/状态变化），
+     * 保证命令响应与推送事件共用一个 socket 时不串包。
+     */
+    private String readVdResponseLine() throws IOException {
+        while (true) {
+            String line = readLine(vdIn);
+            if (line.startsWith("EVENT ")) {
+                handleVdEventLine(line);
+                continue;
+            }
+            return line;
+        }
+    }
+
+    private void handleVdEventLine(String line) {
+        try {
+            // EVENT FRAME <displayId> <seq>
+            String[] p = line.split("\\s+");
+            if (p.length >= 4 && "FRAME".equalsIgnoreCase(p[1])) {
+                int displayId = Integer.parseInt(p[2]);
+                long seq = Long.parseLong(p[3]);
+                VirtualDisplayEventSource.onFrame(displayId, seq);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private Bitmap vdShotLocked() throws IOException {
         vdOut.write("SHOT\n".getBytes(StandardCharsets.US_ASCII));
         vdOut.flush();
-        String head = readLine(vdIn);
+        String head = readVdResponseLine();
         if (head.startsWith("FRAME ")) {
             int len;
             try {
@@ -790,6 +895,11 @@ public final class ShellManager {
         vdOut = null;
         vdIn = null;
         vdSocket = null;
+        vdHostVersion = 0;
+        vdPushCapable = false;
+        vdActiveDisplayId = 0;
+        // 宿主断连/进程退出：虚拟屏事件源立即置为不可用并唤醒等待者（避免等待者静默到超时）
+        VirtualDisplayEventSource.onHostUnavailable();
     }
 
     /** 把 assets 中的宿主 dex 分块写入 /data/local/tmp（shell 身份可执行/加载） */

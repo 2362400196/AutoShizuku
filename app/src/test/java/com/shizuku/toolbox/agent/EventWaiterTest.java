@@ -33,8 +33,49 @@ public class EventWaiterTest {
         final CopyOnWriteArrayList<EventWaiter.Listener> listeners = new CopyOnWriteArrayList<>();
         final AtomicInteger registerCount = new AtomicInteger();
         final AtomicInteger unregisterCount = new AtomicInteger();
+        final CopyOnWriteArrayList<Runnable> availListeners = new CopyOnWriteArrayList<>();
         volatile boolean available = true;
+        volatile boolean pushCapable = true;
+        volatile boolean availabilityEvents = false;
         volatile Runnable onRegister;      // 注册瞬间触发（模拟注册窗口内发生事件）
+
+        @Override
+        public boolean pushCapable() {
+            return pushCapable;
+        }
+
+        @Override
+        public boolean supportsAvailabilityEvents() {
+            return availabilityEvents;
+        }
+
+        @Override
+        public void addAvailabilityListener(Runnable listener) {
+            if (listener != null) {
+                availListeners.addIfAbsent(listener);
+            }
+        }
+
+        @Override
+        public void removeAvailabilityListener(Runnable listener) {
+            if (listener != null) {
+                availListeners.remove(listener);
+            }
+        }
+
+        void setAvailable(boolean value) {
+            boolean changed = available != value;
+            available = value;
+            if (changed) {
+                for (Runnable r : availListeners) {
+                    r.run();
+                }
+            }
+        }
+
+        int availabilityListenerCount() {
+            return availListeners.size();
+        }
 
         @Override
         public long currentVersion() {
@@ -522,6 +563,261 @@ public class EventWaiterTest {
         Verifier.VerifyResult re = verifier.verifyWait(new AgentModels.Condition(), 1000, 250, () -> false);
         assertTrue(re.success);
         assertEquals(before, source.registerCount.get());
+    }
+
+    // ------------------------------------------------------------ 12. P1 取消主动唤醒与回调生命周期
+
+    @Test
+    public void p1_1_cancelSignal_wakesImmediatelyWithoutSlicePolling() throws Exception {
+        // 旧式令牌切片故意设得很大（5s）：只有真正通过取消回调主动唤醒才能在远小于切片的时间内返回
+        EventWaiter w = new EventWaiter(source, 10L, 20L, 5000L);
+        EventWaiter.CancellationToken.Signal token = new EventWaiter.CancellationToken.Signal();
+        Thread t = new Thread(() -> {
+            sleep(60);
+            token.cancel();
+        });
+        t.start();
+        long t0 = System.nanoTime();
+        EventWaiter.WaitResult wr = w.await(() -> false, EventWaiter.EventFilter.ALL,
+                6000, token);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        t.join(2000);
+        assertEquals(EventWaiter.Status.CANCELLED, wr.status);
+        assertEquals("cancelled", wr.detail);
+        assertTrue("取消应通过回调主动唤醒，不等 5s 切片: " + elapsedMs, elapsedMs < 1500);
+        assertEquals("退出路径应注销取消回调", 0, token.callbackCountForTest());
+        assertEquals("退出路径应注销事件监听", 0, source.listenerCount());
+        assertEquals(0, source.availabilityListenerCount());
+        assertEquals(source.registerCount.get(), source.unregisterCount.get());
+    }
+
+    @Test
+    public void p1_1_cancelSignal_beforeWait_noRegisterNoCallbackLeak() {
+        EventWaiter.CancellationToken.Signal token = new EventWaiter.CancellationToken.Signal();
+        assertTrue(token.cancel());
+        assertFalse(token.cancel()); // 幂等
+        AtomicInteger evals = new AtomicInteger();
+        EventWaiter.WaitResult wr = waiter.await(() -> {
+            evals.incrementAndGet();
+            return false;
+        }, EventWaiter.EventFilter.ALL, 3000, token);
+        assertEquals(EventWaiter.Status.CANCELLED, wr.status);
+        assertEquals("cancelled_before_wait", wr.detail);
+        assertEquals(0, evals.get());
+        assertEquals(0, source.registerCount.get());
+        assertEquals(0, token.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+    }
+
+    @Test
+    public void p1_1_cancelSignal_callbacksReleasedOnSatisfiedTimeoutInterrupt() throws Exception {
+        // satisfied
+        EventWaiter.CancellationToken.Signal s1 = new EventWaiter.CancellationToken.Signal();
+        EventWaiter.WaitResult r1 = waiter.await(() -> true, EventWaiter.EventFilter.ALL, 100, s1);
+        assertEquals(EventWaiter.Status.SATISFIED, r1.status);
+        assertEquals(0, s1.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+
+        // timeout
+        source.availabilityEvents = true;
+        EventWaiter.CancellationToken.Signal s2 = new EventWaiter.CancellationToken.Signal();
+        EventWaiter.WaitResult r2 = waiter.await(() -> false, EventWaiter.EventFilter.ALL, 40, s2);
+        assertEquals(EventWaiter.Status.TIMEOUT, r2.status);
+        assertEquals(0, s2.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+        assertEquals(0, source.availabilityListenerCount());
+
+        // interrupt
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicReference<EventWaiter.WaitResult> res = new AtomicReference<>();
+        EventWaiter.CancellationToken.Signal s3 = new EventWaiter.CancellationToken.Signal();
+        Thread t = new Thread(() -> {
+            started.countDown();
+            res.set(waiter.await(() -> false, EventWaiter.EventFilter.ALL, 5000, s3));
+        });
+        t.start();
+        assertTrue(started.await(2, TimeUnit.SECONDS));
+        sleep(60);
+        t.interrupt();
+        t.join(3000);
+        assertFalse(t.isAlive());
+        assertEquals(EventWaiter.Status.INTERRUPTED, res.get().status);
+        assertEquals(0, s3.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+        assertEquals(0, source.availabilityListenerCount());
+    }
+
+    // ------------------------------------------------------------ 13. 事件竞态 / 取消与事件同时
+
+    @Test
+    public void p1_1_cancelSignal_andEventSimultaneous_cancelWinsNoLeak() throws Exception {
+        final AtomicBoolean state = new AtomicBoolean(false);
+        EventWaiter.CancellationToken.Signal token = new EventWaiter.CancellationToken.Signal();
+        // 等待者在条件不满足时进入等待；随后条件已满足 + 事件到达 + 同时取消：取消优先
+        Thread t = new Thread(() -> {
+            sleep(60);
+            state.set(true);
+            token.cancel();
+            source.fire(1);
+        });
+        t.start();
+        EventWaiter.WaitResult wr = waiter.await(state::get, EventWaiter.EventFilter.ALL,
+                3000, token);
+        t.join(2000);
+        assertEquals("取消与事件同时到达时应返回 CANCELLED，不得静默成功/超时",
+                EventWaiter.Status.CANCELLED, wr.status);
+        assertEquals(0, token.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+        assertEquals(source.registerCount.get(), source.unregisterCount.get());
+    }
+
+    @Test
+    public void p1_1_concurrentCancelAndEvent_neverTimeoutAndNoListenerLeak() throws Exception {
+        for (int i = 0; i < 30; i++) {
+            final AtomicBoolean state = new AtomicBoolean(false);
+            final EventWaiter.CancellationToken.Signal token = new EventWaiter.CancellationToken.Signal();
+            final EventWaiter w = new EventWaiter(source, 5L, 15L, 5L);
+            final EventWaiter.WaitResult[] holder = new EventWaiter.WaitResult[1];
+            Thread run = new Thread(() -> holder[0] = w.await(state::get,
+                    EventWaiter.EventFilter.ALL, 1000, token));
+            run.start();
+            sleep(10);
+            Thread a = new Thread(token::cancel);
+            Thread b = new Thread(() -> {
+                state.set(true);
+                source.fire(1);
+            });
+            a.start();
+            b.start();
+            a.join(1000);
+            b.join(1000);
+            run.join(2000);
+            assertFalse(run.isAlive());
+            assertTrue(holder[0] != null);
+            assertTrue("并发竞态只能是 CANCELLED 或 SATISFIED，绝不能 TIMEOUT: " + holder[0].status,
+                    holder[0].status == EventWaiter.Status.CANCELLED
+                            || holder[0].status == EventWaiter.Status.SATISFIED);
+            assertEquals(0, token.callbackCountForTest());
+            assertEquals(0, source.listenerCount());
+        }
+        assertEquals(source.registerCount.get(), source.unregisterCount.get());
+    }
+
+    @Test
+    public void p1_1_unrelatedEventDoesNotTriggerSuccess() throws Exception {
+        final AtomicBoolean state = new AtomicBoolean(false);
+        final AtomicInteger evals = new AtomicInteger();
+        EventWaiter.EventFilter onlyType7 = (type, v) -> type == 7;
+        Thread t = new Thread(() -> {
+            sleep(25);
+            // 状态已满足，但派发的是被过滤掉的无关事件类型（type=3）：等待者不应被它唤醒求值
+            state.set(true);
+            source.fire(3);
+        });
+        t.start();
+        EventWaiter.WaitResult wr = waiter.await(() -> {
+            evals.incrementAndGet();
+            return state.get();
+        }, onlyType7, 120, EventWaiter.CancellationToken.NONE);
+        t.join(2000);
+        assertEquals(EventWaiter.Status.SATISFIED, wr.status);
+        assertEquals("无关事件不得直接判定成功，只能在超时兜底求值时命中",
+                "timeout_fallback_satisfied", wr.detail);
+        assertEquals(0, wr.events);
+        assertEquals(2, evals.get());
+        assertEquals(0, source.listenerCount());
+    }
+
+    // ------------------------------------------------------------ 14. 可用性变化 / 降级标记 degraded_wait
+
+    @Test
+    public void p1_1_availabilityChange_wakesWaiterAndFallsBackToSatisfy() throws Exception {
+        source.availabilityEvents = true;
+        final AtomicBoolean state = new AtomicBoolean(false);
+        EventWaiter.CancellationToken.Signal token = new EventWaiter.CancellationToken.Signal();
+        Thread t = new Thread(() -> {
+            sleep(50);
+            source.setAvailable(false);   // 服务断开：可用性回调应立即唤醒等待者进入兜底
+            sleep(60);
+            state.set(true);              // 断连后条件在兜底轮询中变为满足
+        });
+        t.start();
+        long t0 = System.nanoTime();
+        EventWaiter.WaitResult wr = waiter.await(state::get, EventWaiter.EventFilter.ALL,
+                5000, token, 15);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        t.join(2000);
+        assertEquals(EventWaiter.Status.SATISFIED, wr.status);
+        assertEquals("fallback_poll_satisfied", wr.detail);
+        assertTrue(wr.fallbackUsed);
+        assertTrue("无推送能力/不可用应标记 degraded_wait=true", wr.degradedWait);
+        assertTrue("可用性回调应唤醒等待者并转入低频兜底，而不是等满 5s: " + elapsedMs,
+                elapsedMs < 1500);
+        assertEquals(0, token.callbackCountForTest());
+        assertEquals(0, source.listenerCount());
+        assertEquals(0, source.availabilityListenerCount());
+        assertTrue(source.registerCount.get() >= 1);
+        assertEquals(source.registerCount.get(), source.unregisterCount.get());
+    }
+
+    @Test
+    public void p1_1_unavailableAtTimeout_explicitSourceUnavailableAndDegraded() {
+        source.available = false;
+        source.availabilityEvents = true;
+        EventWaiter.WaitResult wr = waiter.await(() -> false, EventWaiter.EventFilter.ALL,
+                80, EventWaiter.CancellationToken.NONE);
+        assertEquals(EventWaiter.Status.SOURCE_UNAVAILABLE, wr.status);
+        assertEquals("source_unavailable", wr.detail);
+        assertTrue(wr.fallbackUsed);
+        assertTrue(wr.degradedWait);
+        assertTrue(wr.toJson().optBoolean("degraded_wait"));
+        JSONObject m = EventWaiter.metrics();
+        assertEquals(1, m.optLong("event_wait_source_unavailable"));
+        assertTrue(m.optLong("event_wait_degraded") >= 1);
+        assertEquals(0, source.listenerCount());
+        assertEquals(0, source.availabilityListenerCount());
+    }
+
+    @Test
+    public void p1_1_pushIncapableSource_degradedWaitButTimeoutNotUnavailable() {
+        source.pushCapable = false; // 可用但无法推送事件（如旧宿主虚拟屏）
+        EventWaiter.WaitResult sat = waiter.await(() -> true, EventWaiter.EventFilter.ALL,
+                60, EventWaiter.CancellationToken.NONE, 15);
+        // 初始即满足：注册后立即求值成功，不算降级等待
+        assertEquals(EventWaiter.Status.SATISFIED, sat.status);
+        assertFalse(sat.degradedWait);
+
+        final AtomicLong start = new AtomicLong(System.nanoTime());
+        EventWaiter.WaitResult wr = waiter.await(
+                () -> (System.nanoTime() - start.get()) / 1_000_000L >= 50,
+                EventWaiter.EventFilter.ALL, 3000, EventWaiter.CancellationToken.NONE, 15);
+        assertEquals(EventWaiter.Status.SATISFIED, wr.status);
+        assertEquals("fallback_poll_satisfied", wr.detail);
+        assertTrue(wr.fallbackUsed);
+        assertTrue(wr.degradedWait);
+        assertTrue(wr.toJson().optBoolean("degraded_wait"));
+
+        EventWaiter.WaitResult to = waiter.await(() -> false, EventWaiter.EventFilter.ALL,
+                70, EventWaiter.CancellationToken.NONE, 15);
+        assertEquals("源本身可用但无推送能力：超时应为 TIMEOUT 而不是 SOURCE_UNAVAILABLE",
+                EventWaiter.Status.TIMEOUT, to.status);
+        assertTrue(to.degradedWait);
+        assertEquals(0, source.listenerCount());
+    }
+
+    @Test
+    public void p1_1_monotonicDeadline_timedWaitNotEarlyOrPolled() {
+        final AtomicInteger evals = new AtomicInteger();
+        long t0 = System.nanoTime();
+        EventWaiter.WaitResult wr = waiter.await(() -> {
+            evals.incrementAndGet();
+            return false;
+        }, EventWaiter.EventFilter.ALL, 90, EventWaiter.CancellationToken.NONE);
+        long elapsed = (System.nanoTime() - t0) / 1_000_000L;
+        assertEquals(EventWaiter.Status.TIMEOUT, wr.status);
+        assertEquals(2, evals.get());
+        assertTrue("定时等待应等到 deadline 附近: " + elapsed, elapsed >= 75);
+        assertTrue("不应被固定切片唤醒反复空转: " + elapsed, elapsed < 600);
     }
 
     private static void sleep(long ms) {
