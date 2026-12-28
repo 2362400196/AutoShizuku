@@ -35,6 +35,12 @@ public class UiTreeService extends AccessibilityService {
     /** 窗口/内容变化纪元：每次窗口切换或内容变化 +1，用于感知层缓存失效（Phase 7） */
     private static final java.util.concurrent.atomic.AtomicLong STATE_EPOCH =
             new java.util.concurrent.atomic.AtomicLong(0);
+    /**
+     * 窗口切换纪元（APERT Runtime P3）：仅 TYPE_WINDOW_STATE_CHANGED 时递增。
+     * 感知层用它精确失效「截图/OCR」缓存——内容变化事件只失效语义（控件树）缓存，不重建截图+OCR。
+     */
+    private static final java.util.concurrent.atomic.AtomicLong WINDOW_STATE_EPOCH =
+            new java.util.concurrent.atomic.AtomicLong(0);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private final Runnable selfHealLoop = new Runnable() {
@@ -72,6 +78,11 @@ public class UiTreeService extends AccessibilityService {
     /** 当前窗口/内容变化纪元（感知层缓存失效依据） */
     public static long stateEpoch() {
         return STATE_EPOCH.get();
+    }
+
+    /** 当前窗口切换纪元（只统计 TYPE_WINDOW_STATE_CHANGED；感知层精确失效截图/OCR 缓存依据） */
+    public static long windowStateEpoch() {
+        return WINDOW_STATE_EPOCH.get();
     }
 
     /** 进程内事件订阅者（APERT Runtime P1：事件驱动等待，不再靠调用方轮询 epoch） */
@@ -365,6 +376,9 @@ public class UiTreeService extends AccessibilityService {
         int type = event == null ? 0 : event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 || type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                WINDOW_STATE_EPOCH.incrementAndGet();
+            }
             long version = STATE_EPOCH.incrementAndGet();
             notifyEventListeners(type, version);
         }

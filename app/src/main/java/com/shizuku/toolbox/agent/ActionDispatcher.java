@@ -168,6 +168,13 @@ public final class ActionDispatcher {
             r.status = S_CANCELLED;
         }
         r.durationMs = android.os.SystemClock.uptimeMillis() - t0;
+        // APERT Runtime P3：动作派发后失效感知分层缓存——界面动作失效语义层，
+        // 页面级动作（切页/点击/滑动/提交等）同时失效 OCR 层，避免改变目标页后复用旧状态
+        try {
+            boolean submitted = "input_text".equals(action.type) && action.argBool("submit", false);
+            PerceptionProvider.invalidateAfterAction(display, action.type, submitted);
+        } catch (Throwable ignored) {
+        }
         return r;
     }
 

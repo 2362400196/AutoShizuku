@@ -372,6 +372,13 @@ public final class AgentRuntime {
         // （用户确认后原样重发计划才能命中绑定在本实例上的 Grant）；否则使用新实例 ID。
         final String instanceId = ConfirmationService.reuseInstanceIdForTask(taskId,
                 java.util.UUID.randomUUID().toString());
+        // APERT Runtime P3：任务级感知作用域 + 验收计数起点（不跨任务复用缓存，任务结束清空）
+        final JSONObject perceptionStats = new JSONObject();
+        final long[] perceptionStart = PerceptionProvider.counterSnapshot();
+        try {
+            perception.setTaskScope(instanceId);
+        } catch (Throwable ignored) {
+        }
         final boolean legacyAllowedByDevice = McpConfig.isLegacyPlanAllowed(appContext);
 
         JSONArray results = new JSONArray();
@@ -1469,6 +1476,36 @@ public final class AgentRuntime {
                 }
             }
         } finally {
+            // APERT Runtime P3：记录本任务感知验收计数（snapshot_count/ui_tree_count/screenshot_count/ocr_count）
+            // 并结束任务作用域清空缓存（敏感文本不长期驻留、不跨任务复用）
+            try {
+                long[] pe = PerceptionProvider.counterSnapshot();
+                long snapshotCount = pe[0] - perceptionStart[0];
+                long uiTreeCount = pe[1] - perceptionStart[1];
+                long screenshotCount = pe[2] - perceptionStart[2];
+                long ocrCount = pe[3] - perceptionStart[3];
+                long cacheHits = pe[4] - perceptionStart[4];
+                long cacheMisses = pe[5] - perceptionStart[5];
+                perceptionStats.put("snapshot_count", snapshotCount);
+                perceptionStats.put("ui_tree_count", uiTreeCount);
+                perceptionStats.put("screenshot_count", screenshotCount);
+                perceptionStats.put("ocr_count", ocrCount);
+                perceptionStats.put("cache_hits", cacheHits);
+                perceptionStats.put("cache_misses", cacheMisses);
+                AuditLog.write("perception_stats", new JSONObject()
+                        .put("task_id", taskId).put("trace_id", traceId)
+                        .put("snapshot_count", snapshotCount)
+                        .put("ui_tree_count", uiTreeCount)
+                        .put("screenshot_count", screenshotCount)
+                        .put("ocr_count", ocrCount)
+                        .put("cache_hits", cacheHits)
+                        .put("cache_misses", cacheMisses));
+            } catch (Throwable ignored) {
+            }
+            try {
+                perception.endTaskScope();
+            } catch (Throwable ignored) {
+            }
             // ---- 9) 统一清理：锁、任务状态、取消标记、未消费授权、轨迹与审计（覆盖异常/取消/提前返回）
             if (lockAcquired) {
                 DISPLAY_OWNER.remove(display, taskId);
@@ -1566,6 +1603,9 @@ public final class AgentRuntime {
 
         JSONObject out = planResult(taskId, plan, finalStatus, results, null, display, instanceId);
         out.put("trace_id", traceId);
+        if (perceptionStats.length() > 0) {
+            out.put("perception_stats", perceptionStats);
+        }
         if (!bctx.stepResults.isEmpty()) {
             JSONArray stepArr = new JSONArray();
             for (StepResult sr : bctx.stepResults) {

@@ -23,13 +23,16 @@ public final class PerceptionProvider {
     private final int display;
     private static final AtomicLong STATE_VERSION = new AtomicLong(0);
 
-    // Phase 7：短 TTL 快照缓存，窗口/内容变化（纪元）时失效
+    // Phase 7 / APERT Runtime P3：分层短 TTL 缓存（semantic=轻量状态/控件树，ocr=截图+OCR）
     private static final long CACHE_TTL_MS = 300;
+    /** OCR 层 TTL 比语义层长：普通内容变化事件只失效语义层，不重建截图 + OCR */
+    private static final long OCR_CACHE_TTL_MS = 1000;
     /** 虚拟屏快照含 OCR 识别，缓存稍长避免高频轮询重复识别 */
     private static final long VIRTUAL_CACHE_TTL_MS = 800;
-    private PerceptionProvider.Snapshot cache;
-    private long cacheAt;
-    private long cacheEpoch = -1;
+    private final PerceptionCache layers;
+    /** 动作失效代数（APERT Runtime P3）：动作派发后递增，使所有感知实例的对应层缓存失效 */
+    private static final AtomicLong SEMANTIC_GENERATION = new AtomicLong(0);
+    private static final AtomicLong OCR_GENERATION = new AtomicLong(0);
     /** state_version → state_hash 历史（变更检测 since_version 用） */
     private final java.util.Map<Long, String> hashHistory =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -48,6 +51,9 @@ public final class PerceptionProvider {
     public PerceptionProvider(Context appContext, int display) {
         this.appContext = appContext.getApplicationContext();
         this.display = Math.max(0, display);
+        this.layers = this.display > 0
+                ? new PerceptionCache(VIRTUAL_CACHE_TTL_MS, VIRTUAL_CACHE_TTL_MS)
+                : new PerceptionCache(CACHE_TTL_MS, OCR_CACHE_TTL_MS);
     }
 
     public int display() {
@@ -55,26 +61,87 @@ public final class PerceptionProvider {
     }
 
     /**
-     * 采集轻量快照（不截图）。a11y 直读毫秒级完成；
-     * 300ms 内且窗口纪元未变时复用缓存，避免同一轮 precondition/verify 重复走树。
+     * 采集轻量快照（不主动截图；仅语义不足时按需升级 OCR）。
+     * 分层复用（P3）：语义层（控件树）在 TTL 内且窗口纪元未变、未被动作失效时复用；
+     * OCR 层（截图+识别）只受窗口切换纪元、页面级动作、TTL 与任务作用域影响，
+     * 普通内容变化事件只重建语义层，不会重复截屏识别。
      */
     public synchronized Snapshot snapshotLight() {
         long now = android.os.SystemClock.uptimeMillis();
+        PerceptionCache.recordSnapshot();
         long epoch = display <= 0 ? com.shizuku.toolbox.service.UiTreeService.stateEpoch() : 0L;
-        long ttl = display > 0 ? VIRTUAL_CACHE_TTL_MS : CACHE_TTL_MS;
-        if (cache != null && now - cacheAt < ttl && epoch == cacheEpoch) {
-            // 缓存命中：返回保留原版本号的不可变副本，不修改缓存对象，同步登记 hash 历史
-            Snapshot s = cache.copy();
+        long windowEpoch = display <= 0
+                ? com.shizuku.toolbox.service.UiTreeService.windowStateEpoch() : 0L;
+        long semGen = SEMANTIC_GENERATION.get();
+        long ocrGen = OCR_GENERATION.get();
+        Object hit = layers.getSemantic(now, epoch, windowEpoch, semGen);
+        if (hit instanceof Snapshot) {
+            // 缓存命中：返回保留原版本号/采集时间的不可变副本，不修改缓存对象，同步登记 hash 历史
+            Snapshot s = ((Snapshot) hit).copy();
             rememberHash(s.stateVersion, s.stateHash);
             return s;
         }
-        Snapshot s = buildSnapshot();
+        Snapshot s = display > 0
+                ? buildVirtualSnapshotLayered(now, windowEpoch, ocrGen)
+                : buildSnapshotLayered(now, windowEpoch, ocrGen);
         assignVersion(s);
-        cache = s.copy();
-        cacheAt = now;
-        cacheEpoch = epoch;
+        layers.putSemantic(s.copy(), now, epoch, windowEpoch, semGen);
         rememberHash(s.stateVersion, s.stateHash);
         return s;
+    }
+
+    /** 任务作用域：不同任务互不复用感知缓存（敏感文本不跨任务复用） */
+    public synchronized void setTaskScope(String scope) {
+        layers.setScope(scope);
+    }
+
+    /** 任务结束：清空本实例感知缓存并复位作用域，敏感文本不长期驻留 */
+    public synchronized void endTaskScope() {
+        layers.clear();
+        layers.setScope("");
+    }
+
+    /** 清空两层缓存 */
+    public synchronized void clearCache() {
+        layers.clear();
+    }
+
+    /**
+     * 动作派发后的感知失效（APERT Runtime P3）：界面动作失效语义层；
+     * 页面级动作（切页/点击/滑动/提交等）同时失效 OCR 层，避免动作改变目标页后继续用旧 OCR 文本。
+     */
+    public static void invalidateAfterAction(int display, String actionType, boolean inputSubmitted) {
+        if (!PerceptionCache.mutatesUi(actionType)) {
+            return;
+        }
+        SEMANTIC_GENERATION.incrementAndGet();
+        if (PerceptionCache.changesPage(actionType, inputSubmitted)) {
+            OCR_GENERATION.incrementAndGet();
+        }
+    }
+
+    public static long semanticGeneration() {
+        return SEMANTIC_GENERATION.get();
+    }
+
+    public static long ocrGeneration() {
+        return OCR_GENERATION.get();
+    }
+
+    /** 感知验收计数：snapshot_count / ui_tree_count / screenshot_count / ocr_count / cache_hits / cache_misses */
+    public static JSONObject metrics() {
+        return PerceptionCache.metricsJson();
+    }
+
+    /** [snapshot_count, ui_tree_count, screenshot_count, ocr_count, cache_hits, cache_misses] */
+    public static long[] counterSnapshot() {
+        return PerceptionCache.counterSnapshot();
+    }
+
+    public static void resetPerceptionMetricsForTest() {
+        PerceptionCache.resetMetricsForTest();
+        SEMANTIC_GENERATION.set(0);
+        OCR_GENERATION.set(0);
     }
 
     /** 按内容指纹分配版本：内容未变复用原版本，变化才递增（全局按 display 维度） */
@@ -120,9 +187,9 @@ public final class PerceptionProvider {
         return !old.equals(cur.stateHash);
     }
 
-    /** 强制绕过缓存重新采集（动作执行后验证前可用） */
+    /** 强制绕过缓存重新采集（动作执行后验证前可用；两层缓存都清空） */
     public synchronized Snapshot snapshotFresh() {
-        cache = null;
+        layers.clear();
         return snapshotLight();
     }
 
@@ -154,11 +221,20 @@ public final class PerceptionProvider {
         public long captureMs;
         /** 页面内容指纹：前台包名 + 可见文本（Phase 7 变更检测） */
         public String stateHash = "";
+        /** 采集时间（单调时钟 uptimeMillis；缓存命中保持原始采集时间，不随读取刷新） */
+        public long capturedAt;
+        /** 状态来源：a11y（无障碍语义）/ ocr（截图 OCR）/ none（仅轻量前台信息或不可用） */
+        public String source = "none";
+        /** 完整度：light（仅轻量/降级）/ tree（控件树语义可用）/ ocr（语义不足，文本来自 OCR） */
+        public String completeness = "light";
 
         /** 不可变副本：缓存命中时返回副本，避免外部修改缓存快照的内容或版本 */
         public Snapshot copy() {
             Snapshot c = new Snapshot();
             c.stateVersion = stateVersion;
+            c.capturedAt = capturedAt;
+            c.source = source;
+            c.completeness = completeness;
             c.a11yConnected = a11yConnected;
             c.display = display;
             c.ocrUsed = ocrUsed;
@@ -229,6 +305,9 @@ public final class PerceptionProvider {
                 }
                 o.put("node_count", nodeCount);
                 o.put("state_hash", stateHash == null ? "" : stateHash);
+                o.put("captured_at", capturedAt);
+                o.put("source", source == null ? "none" : source);
+                o.put("completeness", completeness == null ? "light" : completeness);
             } catch (Exception ignored) {
             }
             return o;
@@ -290,24 +369,25 @@ public final class PerceptionProvider {
         }
     }
 
-    /** 实际采集（绕过缓存层，由 snapshotLight 调用） */
-    private Snapshot buildSnapshot() {
+    /**
+     * 实际采集（分层，由 snapshotLight 调用）：
+     * 先取无障碍控件树（语义层）；控件树不可用/为空（语义不足）时才按需升级截图 + OCR（OCR 层），
+     * OCR 结果按窗口纪元 + TTL + 动作失效代数复用，不因普通内容变化事件重复截屏识别。
+     */
+    private Snapshot buildSnapshotLayered(long now, long windowEpoch, long ocrGen) {
         long t0 = android.os.SystemClock.uptimeMillis();
         Snapshot s = new Snapshot();
         s.display = display;
-        if (display > 0) {
-            s.a11yConnected = false;
-            buildVirtualSnapshot(s);
-            s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
-            s.stateHash = stateHash(s);
-            return s;
-        }
+        s.capturedAt = now;
+        PerceptionCache.recordUiTree();
         AccessibilityNodeInfo root = com.shizuku.toolbox.service.UiTreeService.rootOrNull(2500);
         if (root == null) {
             s.a11yConnected = false;
             s.a11yEmpty = true;
             s.foregroundPackage = foregroundPackageFallback();
-            applyOcrFallback(s);
+            applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);
+            s.source = s.ocrUsed ? "ocr" : "none";
+            s.completeness = s.ocrUsed ? "ocr" : "light";
             s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
             s.stateHash = stateHash(s);
             return s;
@@ -323,30 +403,57 @@ public final class PerceptionProvider {
         // 控件树只有根节点/空节点（微信等屏蔽无障碍的应用）：页面并非空白，改用屏幕 OCR 兜底
         if (s.nodeCount <= 1) {
             s.a11yEmpty = true;
-            applyOcrFallback(s);
+            applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);
+            s.source = s.ocrUsed ? "ocr" : "a11y";
+            s.completeness = s.ocrUsed ? "ocr" : "light";
+        } else {
+            s.source = "a11y";
+            s.completeness = "tree";
         }
         s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
         s.stateHash = stateHash(s);
         return s;
     }
 
-    /** 控件树为空时的 OCR 兜底：截屏识别，填充 visibleTexts / ocrItems；失败只记录 ocrError */
-    private void applyOcrFallback(Snapshot s) {
-        try {
-            ShellManager shell = ShellManager.get(appContext);
-            ScreenOcr.Result r = ScreenOcr.read(appContext, shell, s.display);
-            if (!r.ok()) {
-                s.ocrError = r.error;
-                return;
-            }
-            s.ocrUsed = true;
-            s.ocrItems = r.items;
-            s.ocrHeight = r.height;
-            s.visibleTexts = r.texts(60);
-        } catch (Throwable t) {
-            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
-            s.ocrError = msg.length() > 160 ? msg.substring(0, 160) : msg;
+    /** 控件树为空时的 OCR 兜底：优先复用 OCR 层缓存（窗口纪元未变/未过期/未被页面动作失效），未命中才截屏识别 */
+    private void applyOcrFallbackLayered(Snapshot s, long now, long windowEpoch, long ocrGen) {
+        Object hit = layers.getOcr(now, windowEpoch, ocrGen);
+        if (hit instanceof ScreenOcr.Result) {
+            applyOcrResult(s, (ScreenOcr.Result) hit);
+            return;
         }
+        ScreenOcr.Result r;
+        try {
+            PerceptionCache.recordScreenshot();
+            PerceptionCache.recordOcr();
+            ShellManager shell = ShellManager.get(appContext);
+            r = ScreenOcr.read(appContext, shell, s.display);
+        } catch (Throwable t) {
+            r = new ScreenOcr.Result();
+            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
+            r.error = msg.length() > 160 ? msg.substring(0, 160) : msg;
+        }
+        if (r == null) {
+            r = new ScreenOcr.Result();
+            r.error = "OCR 结果为空";
+        }
+        layers.putOcr(r, now, windowEpoch, ocrGen);
+        applyOcrResult(s, r);
+    }
+
+    /** 把 OCR 结果填入快照（复制列表与文本，避免外部修改缓存对象） */
+    private static void applyOcrResult(Snapshot s, ScreenOcr.Result r) {
+        if (r == null) {
+            return;
+        }
+        if (!r.ok()) {
+            s.ocrError = r.error == null ? "" : r.error;
+            return;
+        }
+        s.ocrUsed = true;
+        s.ocrItems = new ArrayList<>(r.items);
+        s.ocrHeight = r.height;
+        s.visibleTexts = r.texts(60);
     }
 
     private void collect(AccessibilityNodeInfo root, Snapshot s) {
@@ -460,27 +567,23 @@ public final class PerceptionProvider {
     // ------------------------------------------------------------ 虚拟屏感知（无控件树）
 
     /**
-     * 虚拟屏快照：无无障碍控件树。
-     * 前台包名/窗口从 dumpsys 的对应 display 段落解析；可见文本从虚拟屏截图 OCR 获得。
+     * 虚拟屏快照（分层）：无无障碍控件树。
+     * 前台包名/窗口从 dumpsys 的对应 display 段落解析；可见文本从虚拟屏截图 OCR（OCR 层可复用）获得。
      */
-    private void buildVirtualSnapshot(Snapshot s) {
+    private Snapshot buildVirtualSnapshotLayered(long now, long windowEpoch, long ocrGen) {
+        long t0 = android.os.SystemClock.uptimeMillis();
+        Snapshot s = new Snapshot();
+        s.display = display;
+        s.capturedAt = now;
+        s.a11yConnected = false;
         s.foregroundPackage = foregroundPackageVirtual(display);
         s.foregroundWindow = foregroundWindowVirtual(display);
-        try {
-            ShellManager shell = ShellManager.get(appContext);
-            ScreenOcr.Result r = ScreenOcr.read(appContext, shell, display);
-            if (!r.ok()) {
-                s.ocrError = r.error;
-                return;
-            }
-            s.ocrUsed = true;
-            s.ocrItems = r.items;
-            s.ocrHeight = r.height;
-            s.visibleTexts = r.texts(60);
-        } catch (Throwable t) {
-            String msg = t.getMessage() == null ? t.toString() : t.getMessage();
-            s.ocrError = msg.length() > 160 ? msg.substring(0, 160) : msg;
-        }
+        applyOcrFallbackLayered(s, now, windowEpoch, ocrGen);
+        s.source = s.ocrUsed ? "ocr" : "none";
+        s.completeness = s.ocrUsed ? "ocr" : "light";
+        s.captureMs = android.os.SystemClock.uptimeMillis() - t0;
+        s.stateHash = stateHash(s);
+        return s;
     }
 
     /** 虚拟屏当前前台包名：解析 dumpsys activity activities 的 Display #N 段落中的 topResumedActivity */

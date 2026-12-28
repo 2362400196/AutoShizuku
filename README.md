@@ -62,6 +62,12 @@
   - **副作用保护**：有副作用动作派发返回 `TIMEOUT` 时显式记 `effect_status=uncertain`（派发超时 ≠ 动作未发生），不自动重试；上一步 `FAILED`/`UNCERTAIN` 后默认停止后续有副作用步骤（`on_failure=continue` 也只允许继续只读步骤），被阻断步骤记 `BLOCKED_AFTER_FAILURE` 并把整份计划终止为 `REPLAN_REQUIRED`（`side_effect_blocked_after_failure` 审计）；取消/deadline 在步前与派发前各检查一次，命中即不再派发；重试退避改为可取消切片等待
   - **步级可观测**：每任务分配 `trace_id` 贯穿 `step_result` 审计与 `action` 审计；`execute_plan` 结果新增 `trace_id` 与 `step_results`（每步 `step_id/action_type/status/action_digest/开始结束时间/各阶段延迟/state_version_before/after/error_code/error_message`）；`TraceRecorder.Step` 同步补充对应字段
   - **单测**：新增 `ActionBatchExecutorTest` 14 例（顺序执行与步级记录/前置失败不派发/后置失败停止/步前取消不派发/准备阶段取消/步前 deadline/中途 deadline/派发失败默认停止/`continue` 后只读继续且副作用阻断/UNCERTAIN 不重试且阻断后续副作用/上下文不可重复执行/空计划/异常传播），全量 191 例 0 失败
+- **感知分层缓存与复用 PerceptionCache（v1.37，APERT Runtime 性能与可靠性改造 P3）**：复用 `PerceptionProvider` 作为唯一感知入口（不新建第二套状态缓存），把状态按「语义层（轻量/控件树）/ OCR 层（截图+识别）」分层缓存并精确失效：
+  - **分层按需升级**：默认只走轻量 + 无障碍控件树（`source=a11y`、`completeness=tree`）；仅当控件树不可用或为空（语义不足，如微信等屏蔽无障碍应用）时才升级截图 + OCR（`source=ocr`、`completeness=ocr`）；OCR 结果独立成层、TTL 更长（1s，虚拟屏 800ms）
+  - **事件精确失效**：`UiTreeService` 新增 `windowStateEpoch()`（仅 `TYPE_WINDOW_STATE_CHANGED` 递增）；普通内容变化事件只失效语义层，不会每次都重建截图+OCR；窗口切换才失效 OCR 层；`ActionDispatcher` 派发后调用 `PerceptionProvider.invalidateAfterAction()`——界面动作失效语义层，页面级动作（切页/点击/滑动/滚动/提交输入）同时失效 OCR 层（未提交的 `input_text` 只失效语义层）
+  - **状态元数据与作用域**：`Snapshot` 新增 `capturedAt`（单调时钟，缓存命中保持原始采集时间）、`source`、`completeness` 并输出到状态 JSON；任务开始时 `setTaskScope(instanceId)`、结束时清空并复位作用域，任务间互不复用缓存、敏感文本不长期驻留；`snapshotFresh()` 同时清空两层
+  - **验收计数**：`snapshot_count / ui_tree_count / screenshot_count / ocr_count`（另含 `cache_hits / cache_misses`）按任务差量写入 `perception_stats` 审计，并在 `execute_plan` 结果中返回 `perception_stats`
+  - **单测**：新增 `PerceptionCacheTest` 15 例（语义层 TTL/epoch/窗口纪元/动作代数失效、OCR 层跨内容事件保持命中且 TTL/窗口/页面动作失效、动作分类表、静态失效代数推进、任务作用域隔离、清空、8 线程并发读写安全、验收计数、快照字段 copy/JSON），全量 206 例 0 失败
 - **轨迹库（技能层）**：计划执行成功自动录制**脱敏**轨迹（7 天过期/40 条上限，`input_text` 默认不落原文）；可提炼为参数化技能 `agent_skill_save`，用 `agent_skill_run` 秒级重放（实测抖音搜索进主页热启动 ~2.6s / 冷启动 ~4.5s）；重放前校验参数完整性/前置条件/重放上限/连续失败熔断，副作用动作重走风险确认；支持无副作用技能失败自动复位重试（auto_reset_retry）；`agent_metrics` 提供端到端指标与 P50/P95
 - **离线 OCR 视觉定位**：`ocr_find` 通过独立插件 App（**ShizukuOCR**，内置 ML Kit 中文模型，bundled 离线无需联网/GMS）完成识别，截屏全屏识别返回文字像素坐标，支持一步找+点——微信等无障碍窗口不可读的应用也能自动化；模型体积（~44MB）独立在插件内，主包保持 ~6MB
 - **控件树为空自动 OCR 兜底（v1.22）**：微信等屏蔽无障碍的应用控件树只有空节点，模型容易误判「页面为空/找不到控件」而停止；现在 `agent_get_state` 自动用 OCR 填充 `visible_texts`/`visible_items`（带可点击坐标，`a11y_tree_empty=true`、`text_source=ocr`）、`ui_dump` 返回 OCR 坐标清单、`find_element` 自动改用 OCR 匹配，Agent 失败结果的 `replan_hint` 也会提示改用坐标 `tap`，系统设置等正常应用不受影响
@@ -164,7 +170,7 @@
 
 ```bash
 ./gradlew :app:assembleDebug :ocr:assembleDebug
-# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例，共 191 例）
+# 纯 JVM 单元测试（第三轮安全与稳定性 45 例 + v1.29 Skill 标准 v1 技能包 64 例 + v1.30 Skill Runtime 14 例 + v1.31 防重放生命周期 6 例 + v1.32 隐私授权范围校验 10 例 + v1.33 确认授权签发边界 ConfirmationService 9 例 + v1.34 防重放占位容量保护 7 例 + v1.35 统一事件等待 EventWaiter 22 例 + v1.36 本地批量编排 ActionBatchExecutor 14 例 + v1.37 感知分层缓存 PerceptionCache 15 例，共 206 例）
 ./gradlew :app:testDebugUnitTest
 ```
 

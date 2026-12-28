@@ -59,6 +59,13 @@ AutoShizuku 内置了一个局域网可访问的 **MCP（Model Context Protocol�
 > - **步级记录**：每步记录 `step_id / action_type / status(PENDING/RUNNING/SUCCEEDED/FAILED/UNCERTAIN/SKIPPED) / action_digest / 开始结束时间 / dispatchLatencyMs / waitLatencyMs / verificationLatencyMs / beforeStateVersion / afterStateVersion / errorCode / errorMessage`；`execute_plan` 结果新增 `trace_id` 与 `step_results`，并写 `step_result` 审计；`action` 审计补充 `trace_id / step_index / state_version_before`。
 > - **副作用保护**：有副作用动作派发超时（`TIMEOUT`）显式记 `effect_status=uncertain` 且不自动重试；上一步 `FAILED`/`UNCERTAIN` 后默认停止后续有副作用步骤（`on_failure=continue` 也只继续只读步骤），被阻断步骤记 `error_code=BLOCKED_AFTER_FAILURE`、整份计划以 `REPLAN_REQUIRED` 终止并写 `side_effect_blocked_after_failure` 审计；取消/deadline 在每步前与派发前各检查一次，命中后不再派发。
 > - **单测**：新增 `ActionBatchExecutorTest` 14 例，全量 191 例 0 失败。
+>
+> **v1.37 感知分层缓存 PerceptionCache（APERT Runtime 性能与可靠性改造 P3）**
+> - **分层按需获取**：复用 `PerceptionProvider`（不新建第二套状态缓存），语义层（轻量/无障碍控件树）与 OCR 层（截图+识别）分开缓存；控件树可用时 `source=a11y / completeness=tree`，仅当语义不足（树为空/不可用）才升级 `source=ocr / completeness=ocr`。
+> - **事件精确失效**：`UiTreeService.windowStateEpoch()` 只在窗口切换事件递增；普通内容变化只失效语义层、不重复截屏+OCR；窗口切换失效 OCR 层；`ActionDispatcher` 派发后按动作类型失效（界面动作失效语义层，页面级动作同时失效 OCR 层，未提交的 `input_text` 只失效语义层）。
+> - **任务隔离与元数据**：`Snapshot` 增加 `captured_at / source / completeness`；任务开始 `setTaskScope(instanceId)`、结束清空缓存并复位作用域，敏感文本不跨任务复用、不长期驻留；`snapshotFresh()` 清空两层。
+> - **验收计数**：`snapshot_count / ui_tree_count / screenshot_count / ocr_count`（含 `cache_hits / cache_misses`）按任务差量写入 `perception_stats` 审计并在 `execute_plan` 结果返回。
+> - **单测**：新增 `PerceptionCacheTest` 15 例，全量 206 例 0 失败。
 
 ## 1. 快速开始
 
