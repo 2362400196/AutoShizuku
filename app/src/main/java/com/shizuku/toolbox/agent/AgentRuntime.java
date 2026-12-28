@@ -710,7 +710,7 @@ public final class AgentRuntime {
             // ---- 4) 防重放：原子 claim（检查与登记一步完成，同一指纹并发只放行一个）
             String fingerprint = planFp;
             String claim = PlanReplayGuard.claim(fingerprint, instanceId, taskId,
-                    PlanReplayGuard.DEFAULT_TTL_MS);
+                    PlanReplayGuard.DEFAULT_CLAIM_TTL_MS);
             if (!PlanReplayGuard.CLAIMED.equals(claim)) {
                 boolean capacityExceeded = PlanReplayGuard.CAPACITY_EXCEEDED.equals(claim);
                 finalStatus = capacityExceeded ? PlanReplayGuard.CAPACITY_EXCEEDED : "DUPLICATE_PLAN";
@@ -869,6 +869,39 @@ public final class AgentRuntime {
                     step.actionDigest = sr.actionDigest;
                     step.startedAtMs = sr.startedAtMs;
                     curStep = step;
+
+                    // APERT Runtime P0-2：执行租约续期（仅当前 owner 可续租）。
+                    // 续租失败说明执行租约已过期或超过最大执行生命周期：占位已由 PlanReplayGuard 转为
+                    // 可诊断的 UNCERTAIN 保留（不静默删除），禁止继续执行后续动作。
+                    if (outcome.replayFingerprint != null
+                            && !PlanReplayGuard.renewLease(outcome.replayFingerprint, instanceId)) {
+                        String leaseState = PlanReplayGuard.stateOf(outcome.replayFingerprint);
+                        String msg = "计划执行租约续期失败（占位状态="
+                                + (leaseState.isEmpty() ? "已释放/不存在" : leaseState)
+                                + "）：执行租约已过期或超过最大执行生命周期，拒绝继续执行 "
+                                + a.id + "（" + a.type + "）及后续动作；"
+                                + "占位已按不确定/失效状态保留，请先重新感知核实设备当前状态，不可直接重放已派发动作";
+                        boolean uncertainLost = ST_UNCERTAIN.equals(leaseState);
+                        step.status = uncertainLost ? ST_UNCERTAIN : "DUPLICATE_PLAN";
+                        step.error = "PLAN_LEASE_LOST";
+                        trace.steps.add(step);
+                        JSONObject res = AgentModels.result(taskId, a, "PLAN_LEASE_LOST",
+                                System.currentTimeMillis(), 0, null, msg);
+                        putQuiet(res, "replay_state", leaseState);
+                        results.put(res);
+                        outcome.finalStatus = uncertainLost ? ST_UNCERTAIN : "DUPLICATE_PLAN";
+                        outcome.finalError = a.id + "：" + msg;
+                        sr.status = uncertainLost ? StepResult.UNCERTAIN : StepResult.FAILED;
+                        sr.errorCode = "PLAN_LEASE_LOST";
+                        sr.errorMessage = msg;
+                        ctx.recoveryRequired = true;
+                        AuditLog.write("plan_lease_lost", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId).put("trace_id", traceId)
+                                .put("task_instance_id", instanceId).put("action_id", a.id)
+                                .put("state", leaseState)
+                                .put("detail", PlanReplayGuard.describe(outcome.replayFingerprint)));
+                        return ActionBatchExecutor.Flow.STOP;
+                    }
 
                     // 每步按最新前台状态重新求风险策略（目标应用变化会影响判定）
                     String fgNow = s0.foregroundPackage == null ? "" : s0.foregroundPackage;
@@ -1207,19 +1240,29 @@ public final class AgentRuntime {
                         ctx.dispatchedSideEffect = true;
                     }
                     if (claimLost) {
-                        outcome.finalStatus = "DUPLICATE_PLAN";
-                        outcome.finalError = a.id + "：计划执行占位已失效（过期或被其他实例占用），拒绝继续派发动作";
-                        step.status = "DUPLICATE_PLAN";
+                        String lostState = PlanReplayGuard.stateOf(outcome.replayFingerprint);
+                        boolean uncertainLost = ST_UNCERTAIN.equals(lostState);
+                        outcome.finalStatus = uncertainLost ? ST_UNCERTAIN : "DUPLICATE_PLAN";
+                        outcome.finalError = a.id + "：计划执行占位已失效（"
+                                + (uncertainLost
+                                ? "执行租约过期或超过最大执行生命周期，占位已转为 UNCERTAIN 保留"
+                                : "过期或被其他实例占用")
+                                + "），拒绝继续派发动作";
+                        step.status = uncertainLost ? ST_UNCERTAIN : "DUPLICATE_PLAN";
                         step.error = outcome.finalError;
                         trace.steps.add(step);
-                        results.put(AgentModels.result(taskId, a, "DUPLICATE_PLAN",
-                                System.currentTimeMillis(), 0, null, outcome.finalError));
+                        JSONObject lostRes = AgentModels.result(taskId, a, "DUPLICATE_PLAN",
+                                System.currentTimeMillis(), 0, null, outcome.finalError);
+                        putQuiet(lostRes, "replay_state", lostState);
+                        results.put(lostRes);
                         AuditLog.write("plan_claim_lost", new JSONObject()
                                 .put("task_id", taskId).put("plan_id", planId)
                                 .put("action_id", a.id).put("type", a.type)
-                                .put("task_instance_id", instanceId));
-                        sr.status = StepResult.FAILED;
-                        sr.errorCode = "DUPLICATE_PLAN";
+                                .put("task_instance_id", instanceId)
+                                .put("state", lostState)
+                                .put("detail", PlanReplayGuard.describe(outcome.replayFingerprint)));
+                        sr.status = uncertainLost ? StepResult.UNCERTAIN : StepResult.FAILED;
+                        sr.errorCode = uncertainLost ? "PLAN_LEASE_LOST" : "DUPLICATE_PLAN";
                         sr.errorMessage = outcome.finalError;
                         return ActionBatchExecutor.Flow.STOP;
                     }

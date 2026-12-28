@@ -10,6 +10,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -27,12 +28,16 @@ public class PlanReplayGuardTest {
     public void setUp() throws Exception {
         PlanReplayGuard.clearAll();
         PlanReplayGuard.resetCapacityForTest();
+        PlanReplayGuard.resetTimingsForTest();
+        PlanReplayGuard.resetClockForTest();
     }
 
     @After
     public void tearDown() throws Exception {
         PlanReplayGuard.clearAll();
         PlanReplayGuard.resetCapacityForTest();
+        PlanReplayGuard.resetTimingsForTest();
+        PlanReplayGuard.resetClockForTest();
     }
 
     @Test
@@ -553,5 +558,374 @@ public class PlanReplayGuardTest {
         assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-keep"));
         assertTrue(PlanReplayGuard.isClaimed("fp-keep"));
         assertTrue(PlanReplayGuard.size() <= 2);
+    }
+
+    // ------------------------------------------------------------ P0-2 分阶段 TTL：claim TTL / 执行租约 / 保留期
+
+    @Test
+    public void p0_2_dispatchedSurvivesInitialClaimTtl_andBlocksReplay() {
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(60_000L, 300_000L, 60_000L, 120_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-a", "inst-a", "task-a", 1_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-a", "inst-a"));
+        // 越过初始 claim TTL（1s），但仍在执行租约（60s）内
+        clock.addAndGet(5_000L);
+        assertEquals("DISPATCHED 不得因初始 claim TTL 到期而释放",
+                PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-p02-a"));
+        assertTrue(PlanReplayGuard.isClaimed("fp-p02-a"));
+        assertEquals("跨初始 claim TTL 仍阻止相同 fingerprint 重放",
+                PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-a", "inst-b", "task-a", 60_000L));
+
+        JSONObject d = PlanReplayGuard.describe("fp-p02-a");
+        assertEquals("inst-a", d.optString("task_instance_id"));
+        assertEquals(1_001_000L, d.optLong("claim_expires_at"));
+        assertTrue("执行租约到期时间应独立于 claim TTL",
+                d.optLong("lease_expires_at") > 1_000_000L + 1_000L);
+        assertTrue("最大执行生命周期应晚于执行租约",
+                d.optLong("max_execution_at") > d.optLong("lease_expires_at"));
+    }
+
+    @Test
+    public void p0_2_renewLeaseOnlyByCurrentOwner() {
+        AtomicLong clock = new AtomicLong(2_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(10_000L, 60_000L, 60_000L, 120_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-b", "inst-a", "task-b", 5_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-b", "inst-a"));
+        long lease0 = PlanReplayGuard.describe("fp-p02-b").optLong("lease_expires_at");
+
+        clock.addAndGet(6_000L);
+        assertFalse("非 owner 不能续租", PlanReplayGuard.renewLease("fp-p02-b", "inst-other"));
+        assertEquals("非 owner 续租不得改动租约",
+                lease0, PlanReplayGuard.describe("fp-p02-b").optLong("lease_expires_at"));
+
+        assertTrue("当前 owner 可续租", PlanReplayGuard.renewLease("fp-p02-b", "inst-a"));
+        long lease1 = PlanReplayGuard.describe("fp-p02-b").optLong("lease_expires_at");
+        assertTrue("续租后租约应延后", lease1 > lease0);
+        assertEquals(1, PlanReplayGuard.describe("fp-p02-b").optLong("lease_renewals"));
+
+        // 越过原租约到期时间（2_010_000）但未到新租约（2_016_000）
+        clock.set(2_015_000L);
+        assertEquals("续租后在原租约到期后仍保持 DISPATCHED",
+                PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-p02-b"));
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-b", "inst-b", "task-b", 10_000L));
+    }
+
+    @Test
+    public void p0_2_leaseExpiryTransitionsToDiagnosableUncertain_notDeleted() {
+        AtomicLong clock = new AtomicLong(3_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(10_000L, 60_000L, 60_000L, 30_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-c", "inst-a", "task-c", 5_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-c", "inst-a"));
+
+        clock.set(3_010_000L); // 租约到期：不得静默删除，应先转为可诊断 UNCERTAIN
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-c"));
+        JSONObject d = PlanReplayGuard.describe("fp-p02-c");
+        assertEquals("execution_lease_expired", d.optString("uncertain_reason"));
+        assertEquals(3_010_000L, d.optLong("uncertain_at"));
+        assertEquals(3_040_000L, d.optLong("uncertain_expires_at"));
+        assertTrue("保留派发时间以便诊断", d.optLong("dispatched_at") > 0);
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-c", "inst-b", "task-c", 60_000L));
+        assertFalse(PlanReplayGuard.renewLease("fp-p02-c", "inst-a"));
+        assertFalse(PlanReplayGuard.markDispatched("fp-p02-c", "inst-a"));
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-p02-c", "inst-a"));
+
+        // 保留期从进入 UNCERTAIN 时间起算（3_010_000 + 30_000）
+        clock.set(3_039_999L);
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-c"));
+        clock.set(3_040_000L);
+        assertEquals("保留期到期后才清理", "", PlanReplayGuard.stateOf("fp-p02-c"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-c", "inst-c", "task-c", 5_000L));
+    }
+
+    @Test
+    public void p0_2_maxExecutionLifetimeExceededTransitionsToUncertain() {
+        AtomicLong clock = new AtomicLong(4_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(3_000L, 5_000L, 60_000L, 20_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-d", "inst-a", "task-d", 1_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-d", "inst-a"));
+        clock.set(4_002_000L);
+        assertTrue(PlanReplayGuard.renewLease("fp-p02-d", "inst-a"));
+        clock.set(4_004_000L);
+        assertTrue(PlanReplayGuard.renewLease("fp-p02-d", "inst-a"));
+        clock.set(4_005_000L); // == maxExecutionAt
+
+        assertFalse("超过最大执行生命周期，续租必须拒绝", PlanReplayGuard.renewLease("fp-p02-d", "inst-a"));
+        JSONObject d = PlanReplayGuard.describe("fp-p02-d");
+        assertEquals("先转为可诊断 UNCERTAIN 而非静默删除",
+                PlanReplayGuard.STATE_UNCERTAIN, d.optString("state"));
+        assertEquals("execution_lifetime_exceeded", d.optString("uncertain_reason"));
+        assertEquals(4_005_000L, d.optLong("uncertain_at"));
+        assertEquals(4_025_000L, d.optLong("uncertain_expires_at"));
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-d", "inst-b", "task-d", 5_000L));
+        assertEquals("清理只按 UNCERTAIN 保留策略执行，不得删除保留期内记录",
+                0, PlanReplayGuard.purgeExpired(4_005_000L));
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-d"));
+
+        // 不由 renew 触发、由 sweep 触发同样先转 UNCERTAIN（最大生命周期优先于租约过期原因）
+        PlanReplayGuard.clearAll();
+        clock.set(5_000_000L);
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-d2", "inst-e", "task-d2", 1_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-d2", "inst-e"));
+        clock.set(5_006_000L); // > maxExecutionAt 5_005_000，也 > leaseExpiresAt 5_003_000
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-d2"));
+        assertEquals("execution_lifetime_exceeded",
+                PlanReplayGuard.describe("fp-p02-d2").optString("uncertain_reason"));
+    }
+
+    @Test
+    public void p0_2_uncertainRetentionStartsAtEnteringUncertain_notAtClaim() {
+        AtomicLong clock = new AtomicLong(10_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(60_000L, 300_000L, 60_000L, 30_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-e", "inst-u", "task-e", 1_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-e", "inst-u"));
+        clock.set(12_000L); // 初始 claim TTL（11_000）早已过期，但执行租约有效
+        assertTrue(PlanReplayGuard.markUncertain("fp-p02-e", "inst-u"));
+        JSONObject d = PlanReplayGuard.describe("fp-p02-e");
+        assertEquals("保留期从进入 UNCERTAIN 时起算",
+                12_000L, d.optLong("uncertain_at"));
+        assertEquals(12_000L + 30_000L, d.optLong("uncertain_expires_at"));
+
+        // 幂等重复标记不得延长保留期
+        clock.set(30_000L);
+        assertTrue(PlanReplayGuard.markUncertain("fp-p02-e", "inst-u"));
+        assertEquals(42_000L, PlanReplayGuard.describe("fp-p02-e").optLong("uncertain_expires_at"));
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-e", "inst-x", "task-e", 1_000L));
+
+        clock.set(41_999L);
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-e"));
+        clock.set(42_000L);
+        assertEquals("", PlanReplayGuard.stateOf("fp-p02-e"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-e", "inst-x", "task-e", 1_000L));
+    }
+
+    @Test
+    public void p0_2_completedRetentionStartsAtCompletionTime_notAtClaim() {
+        AtomicLong clock = new AtomicLong(50_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(20_000L, 500_000L, 10_000L, 30_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-f", "inst-c", "task-f", 1_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-f", "inst-c"));
+        clock.set(60_000L);
+        assertTrue(PlanReplayGuard.markCompleted("fp-p02-f", "inst-c"));
+        JSONObject d = PlanReplayGuard.describe("fp-p02-f");
+        assertEquals(60_000L, d.optLong("completed_at"));
+        assertEquals(70_000L, d.optLong("replay_retention_expires_at"));
+        // 幂等 markCompleted 不延长保留期
+        clock.set(65_000L);
+        assertTrue(PlanReplayGuard.markCompleted("fp-p02-f", "inst-c"));
+        assertEquals(70_000L, PlanReplayGuard.describe("fp-p02-f").optLong("replay_retention_expires_at"));
+
+        clock.set(69_999L);
+        assertEquals(PlanReplayGuard.STATE_COMPLETED, PlanReplayGuard.stateOf("fp-p02-f"));
+        assertEquals(PlanReplayGuard.DUPLICATE,
+                PlanReplayGuard.claim("fp-p02-f", "inst-x", "task-f", 1_000L));
+        clock.set(70_000L);
+        assertEquals("", PlanReplayGuard.stateOf("fp-p02-f"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-f", "inst-x", "task-f", 1_000L));
+    }
+
+    @Test
+    public void p0_2_oldOwnerCannotReleaseRenewOrOverwriteNewOwnerRecord() {
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(60_000L, 300_000L, 60_000L, 120_000L);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-g", "inst-old", "task-g", 1_000L));
+        clock.addAndGet(1_000L); // 旧 CLAIMED 占位 claim TTL 到期
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-g", "inst-new", "task-g", 60_000L));
+
+        assertFalse(PlanReplayGuard.renewLease("fp-p02-g", "inst-old"));
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-p02-g", "inst-old"));
+        assertFalse(PlanReplayGuard.markDispatched("fp-p02-g", "inst-old"));
+        assertFalse(PlanReplayGuard.markCompleted("fp-p02-g", "inst-old"));
+        assertFalse(PlanReplayGuard.markUncertain("fp-p02-g", "inst-old"));
+        assertEquals("inst-new", PlanReplayGuard.describe("fp-p02-g").optString("task_instance_id"));
+        assertEquals(PlanReplayGuard.STATE_CLAIMED, PlanReplayGuard.stateOf("fp-p02-g"));
+
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-g", "inst-new"));
+        assertFalse(PlanReplayGuard.renewLease("fp-p02-g", "inst-old"));
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-p02-g", "inst-old"));
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-p02-g"));
+        assertEquals("inst-new", PlanReplayGuard.describe("fp-p02-g").optString("task_instance_id"));
+    }
+
+    @Test
+    public void p0_2_capacityProtectsActiveDispatchedAndUncertainAfterClaimTtlExpiry() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(100_000L, 500_000L, 60_000L, 60_000L);
+        PlanReplayGuard.setMaxEntriesForTest(2);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-hd", "inst-d", "task-h", 100L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-hd", "inst-d"));
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-hu", "inst-u", "task-h", 100L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-hu", "inst-u"));
+        assertTrue(PlanReplayGuard.markUncertain("fp-p02-hu", "inst-u"));
+
+        clock.set(2_000L); // 两条记录的初始 claim TTL 均已过期，但 DISPATCHED/UNCERTAIN 仍活跃
+        assertEquals("活跃记录占满容量时新 claim 返回明确容量错误，不淘汰活跃记录",
+                PlanReplayGuard.CAPACITY_EXCEEDED,
+                PlanReplayGuard.claim("fp-p02-hn", "inst-n", "task-n", 1_000L));
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, PlanReplayGuard.stateOf("fp-p02-hd"));
+        assertEquals(PlanReplayGuard.STATE_UNCERTAIN, PlanReplayGuard.stateOf("fp-p02-hu"));
+        assertEquals("inst-d", PlanReplayGuard.describe("fp-p02-hd").optString("task_instance_id"));
+        assertEquals("inst-u", PlanReplayGuard.describe("fp-p02-hu").optString("task_instance_id"));
+        assertEquals(2, PlanReplayGuard.size());
+        assertEquals("", PlanReplayGuard.stateOf("fp-p02-hn"));
+    }
+
+    @Test
+    public void p0_2_concurrentClaimRenewCleanupNoDuplicateOwner() throws Exception {
+        AtomicLong clock = new AtomicLong(100_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(60_000L, 300_000L, 60_000L, 120_000L);
+        PlanReplayGuard.setMaxEntriesForTest(32);
+
+        assertEquals(PlanReplayGuard.CLAIMED,
+                PlanReplayGuard.claim("fp-p02-conc", "inst-owner", "task-conc", 5_000L));
+        assertTrue(PlanReplayGuard.markDispatched("fp-p02-conc", "inst-owner"));
+
+        int n = 24;
+        ExecutorService pool = Executors.newFixedThreadPool(n);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(n);
+        AtomicInteger claimWins = new AtomicInteger();
+        AtomicInteger claimDup = new AtomicInteger();
+        AtomicInteger renewOtherOk = new AtomicInteger();
+        AtomicInteger renewOwnerFail = new AtomicInteger();
+        for (int i = 0; i < n; i++) {
+            final int idx = i;
+            pool.submit(() -> {
+                try {
+                    start.await();
+                    if (idx % 4 == 0) {
+                        String r = PlanReplayGuard.claim("fp-p02-conc",
+                                "inst-claim-" + idx, "task-conc", 5_000L);
+                        if (PlanReplayGuard.CLAIMED.equals(r)) {
+                            claimWins.incrementAndGet();
+                        } else if (PlanReplayGuard.DUPLICATE.equals(r)) {
+                            claimDup.incrementAndGet();
+                        }
+                    } else if (idx % 4 == 1) {
+                        if (PlanReplayGuard.renewLease("fp-p02-conc", "inst-other-" + idx)) {
+                            renewOtherOk.incrementAndGet();
+                        }
+                    } else if (idx % 4 == 2) {
+                        if (!PlanReplayGuard.renewLease("fp-p02-conc", "inst-owner")) {
+                            renewOwnerFail.incrementAndGet();
+                        }
+                    } else {
+                        PlanReplayGuard.purgeExpired(clock.get());
+                        PlanReplayGuard.stateOf("fp-p02-conc");
+                    }
+                } catch (InterruptedException ignored) {
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+        start.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        pool.shutdownNow();
+
+        assertEquals("活跃记录不允许被并发 claim 抢占", 0, claimWins.get());
+        assertEquals(6, claimDup.get());
+        assertEquals("非 owner 并发续租不得成功", 0, renewOtherOk.get());
+        assertEquals("owner 续租不应失败", 0, renewOwnerFail.get());
+        JSONObject d = PlanReplayGuard.describe("fp-p02-conc");
+        assertEquals("inst-owner", d.optString("task_instance_id"));
+        assertEquals(PlanReplayGuard.STATE_DISPATCHED, d.optString("state"));
+        assertEquals("并发下不得产生额外 owner 记录", 1, PlanReplayGuard.size());
+        assertFalse(PlanReplayGuard.releaseIfOwned("fp-p02-conc", "inst-claim-0"));
+    }
+
+    @Test
+    public void p0_2_concurrentLeaseExpiryRaceNeverCreatesDuplicateOwner() throws Exception {
+        AtomicLong clock = new AtomicLong(1_000_000L);
+        PlanReplayGuard.setClockForTest(clock::get);
+        PlanReplayGuard.setTimingsForTest(1_000L, 5_000L, 60_000L, 120_000L);
+        PlanReplayGuard.setMaxEntriesForTest(16);
+
+        for (int round = 0; round < 20; round++) {
+            PlanReplayGuard.clearAll();
+            String fp = "fp-p02-race-" + round;
+            clock.set(2_000_000L);
+            assertEquals(PlanReplayGuard.CLAIMED,
+                    PlanReplayGuard.claim(fp, "inst-old", "task-race", 500L));
+            assertTrue(PlanReplayGuard.markDispatched(fp, "inst-old")); // lease 1s, max 5s
+            clock.set(2_001_000L); // 租约恰好到期
+            int n = 8;
+            ExecutorService pool = Executors.newFixedThreadPool(n * 2);
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(n * 2);
+            AtomicInteger claimWins = new AtomicInteger();
+            for (int i = 0; i < n; i++) {
+                final int idx = i;
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        String r = PlanReplayGuard.claim(fp, "inst-new-" + idx, "task-race", 500L);
+                        if (PlanReplayGuard.CLAIMED.equals(r)) {
+                            claimWins.incrementAndGet();
+                        }
+                    } catch (InterruptedException ignored) {
+                    } finally {
+                        done.countDown();
+                    }
+                });
+                pool.submit(() -> {
+                    try {
+                        start.await();
+                        PlanReplayGuard.renewLease(fp, "inst-old");
+                        PlanReplayGuard.markDispatched(fp, "inst-old");
+                        PlanReplayGuard.releaseIfOwned(fp, "inst-old");
+                        PlanReplayGuard.purgeExpired(clock.get());
+                    } catch (InterruptedException ignored) {
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            pool.shutdownNow();
+            assertEquals("租约到期的 DISPATCHED 先转 UNCERTAIN，不允许并发抢占产生新 owner",
+                    0, claimWins.get());
+            JSONObject d = PlanReplayGuard.describe(fp);
+            assertEquals(PlanReplayGuard.STATE_UNCERTAIN, d.optString("state"));
+            assertEquals("inst-old", d.optString("task_instance_id"));
+            assertEquals("execution_lease_expired", d.optString("uncertain_reason"));
+            assertEquals(1, PlanReplayGuard.size());
+        }
     }
 }
