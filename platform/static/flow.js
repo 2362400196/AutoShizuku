@@ -512,6 +512,7 @@ const FL = {
   zoom: 1, pan: { x: 40, y: 40 },
   devices: [], runDevRow: null,
   pendingConn: null, dragging: null, panning: null,
+  undo: [], redo: [], savedSnap: "", historyMax: 100,
 };
 
 function flowV2() {
@@ -574,7 +575,7 @@ async function renderFlows(view) {
       <div class="fl-main">
         <div class="fl-toolbar panel" id="fl-toolbar"></div>
         <div class="fl-viewport" id="fl-viewport"><div class="fl-stage" id="fl-stage"><svg id="fl-edges"></svg></div></div>
-        <div class="fl-tip">单击节点编辑参数 · 拖动圆点连线 · 拖空白处平移 · 滚轮缩放 · 选中后 Delete 删除 · Shift+点选多选</div>
+        <div class="fl-tip">单击节点编辑参数 · 拖动圆点连线 · 拖空白处平移 · 滚轮缩放 · 选中后 Delete 删除 · Shift+点选多选 · Ctrl+Z 撤销 · Ctrl+Shift+Z 重做</div>
       </div>
     </div>
     <div id="fl-modal-mask" class="modal-mask hidden"><div class="modal fl-modal" id="fl-modal"></div></div>`;
@@ -622,7 +623,11 @@ async function loadFlowList() {
   $$("#fl-items [data-del]").forEach(b => b.onclick = async () => {
     if (!(await uiConfirm("删除该流程？"))) return;
     await api(`/api/flows/${b.dataset.del}`, { method: "DELETE" });
-    if (FL.curId === +b.dataset.del) { FL.curId = null; FL.nodes = []; FL.edges = []; renderEditorEmpty(); }
+    if (FL.curId === +b.dataset.del) {
+      FL.curId = null; FL.nodes = []; FL.edges = [];
+      FL.undo = []; FL.redo = []; FL.savedSnap = "";
+      renderEditorEmpty();
+    }
     await loadFlowList();
   });
   $$("#fl-items [data-run]").forEach(b => b.onclick = () => runFlowById(+b.dataset.run));
@@ -634,6 +639,7 @@ async function openFlowById(id) {
   FL.curId = f.id; FL.name = f.name;
   loadV2(f.flow || {});
   FL.dirty = false;
+  FL.undo = []; FL.redo = []; FL.savedSnap = flowSnapshot();
   FL.runDevRow = DEVICES.find(d => d.online)?.id || DEVICES[0]?.id || null;
   renderToolbar(); renderCanvas(); renderFlowListActive();
 }
@@ -665,14 +671,26 @@ function renderToolbar() {
     ${deviceSelectHtml("fl-run-dev")}
     <button class="btn tiny orange" id="fl-run">▶ 运行</button>
     <span class="pts-sep"></span>
+    <button class="btn tiny" id="fl-undo" title="${FL.undo.length ? `撤销：${esc(FL.undo[FL.undo.length - 1].label)}（Ctrl+Z）` : "撤销（Ctrl+Z）"}" ${FL.undo.length ? "" : "disabled"}>↶ 撤销</button>
+    <button class="btn tiny" id="fl-redo" title="${FL.redo.length ? `重做：${esc(FL.redo[FL.redo.length - 1].label)}（Ctrl+Shift+Z）` : "重做（Ctrl+Shift+Z / Ctrl+Y）"}" ${FL.redo.length ? "" : "disabled"}>↷ 重做</button>
+    <button class="btn tiny" id="fl-autolayout" title="按连线关系自动整理节点位置（可撤销）">自动排版</button>
     <button class="btn tiny" id="fl-fit">适配视图</button>
     <button class="btn tiny ${FL.dirty ? "orange" : ""}" id="fl-save">保存${FL.dirty ? " ●" : ""}</button>
     <span class="fl-cur-name">${esc(FL.name)}</span>`;
 
   $$("[data-add]", tb).forEach(b => b.onclick = () => addNode(b.dataset.add));
-  $("#fl-loops").onchange = () => { FL.loops = Math.max(1, Math.round(+$("#fl-loops").value || 1)); markDirty(); };
+  $("#fl-loops").onchange = () => {
+    const before = flowSnapshot();
+    FL.loops = Math.max(1, Math.round(+$("#fl-loops").value || 1));
+    commitHistory(before, "修改循环次数");
+    markDirty();
+  };
   $("#fl-save").onclick = saveFlow;
+  $("#fl-undo").onclick = undoFlow;
+  $("#fl-redo").onclick = redoFlow;
+  $("#fl-autolayout").onclick = autoLayoutFlow;
   $("#fl-fit").onclick = fitView;
+  updateHistoryButtons();
   $("#fl-save-tool").onclick = saveSelectionAsTool;
   $("#fl-tools").onclick = openToolLibrary;
   $("#fl-pub").onclick = () => {
@@ -692,6 +710,61 @@ function markDirty() {
   if (b) { b.classList.add("orange"); b.textContent = "保存 ●"; }
 }
 
+// ---- 撤销 / 重做（画布级历史：节点位置、增删、连线、参数、循环次数、自动排版、AI 编排） ----
+function flowSnapshot() {
+  try { return JSON.stringify(flowV2()); } catch (e) { return ""; }
+}
+
+function updateHistoryButtons() {
+  const u = $("#fl-undo"), r = $("#fl-redo");
+  if (u) {
+    u.disabled = !FL.undo.length;
+    u.title = FL.undo.length ? `撤销：${FL.undo[FL.undo.length - 1].label}（Ctrl+Z）` : "撤销（Ctrl+Z）";
+  }
+  if (r) {
+    r.disabled = !FL.redo.length;
+    r.title = FL.redo.length ? `重做：${FL.redo[FL.redo.length - 1].label}（Ctrl+Shift+Z）` : "重做（Ctrl+Shift+Z / Ctrl+Y）";
+  }
+}
+
+/** 把已经改动前的快照压入撤销栈（改动后调用；与当前无差异则忽略） */
+function commitHistory(beforeSnap, label) {
+  if (!FL.curId || beforeSnap == null) return false;
+  if (beforeSnap === flowSnapshot()) return false;
+  FL.undo.push({ snap: beforeSnap, label: label || "操作" });
+  if (FL.undo.length > FL.historyMax) FL.undo.shift();
+  FL.redo = [];
+  updateHistoryButtons();
+  return true;
+}
+
+function applyFlowSnapshot(snap) {
+  loadV2(JSON.parse(snap));
+  FL.sel = new Set([...FL.sel].filter(id => FL.nodes.some(n => n.id === id)));
+  FL.dirty = flowSnapshot() !== FL.savedSnap;
+  renderToolbar();
+  renderCanvas();
+  updateSelection();
+}
+
+function undoFlow() {
+  if (!FL.curId || !FL.undo.length) return false;
+  const item = FL.undo.pop();
+  FL.redo.push({ snap: flowSnapshot(), label: item.label });
+  applyFlowSnapshot(item.snap);
+  toast(`已撤销：${item.label}`);
+  return true;
+}
+
+function redoFlow() {
+  if (!FL.curId || !FL.redo.length) return false;
+  const item = FL.redo.pop();
+  FL.undo.push({ snap: flowSnapshot(), label: item.label });
+  applyFlowSnapshot(item.snap);
+  toast(`已重做：${item.label}`);
+  return true;
+}
+
 async function saveFlow() {
   if (!FL.curId) return;
   if (!FL.nodes.some(n => n.nodeType === "start")) { toast("流程缺少「开始」节点", true); return; }
@@ -700,6 +773,7 @@ async function saveFlow() {
   try {
     await api("/api/flows", { method: "POST", body: { id: FL.curId, name: FL.name, flow: flowV2() } });
     FL.dirty = false;
+    FL.savedSnap = flowSnapshot();
     toast("流程已保存");
     await loadFlowList();
     renderToolbar();
@@ -831,7 +905,9 @@ function redrawEdges(tempLine) {
     const g = ev.target.closest("[data-e]");
     if (!g || !g.dataset.e) return;
     const [src, handle] = g.dataset.e.split("::");
+    const before = flowSnapshot();
     FL.edges = FL.edges.filter(e => !(e.source === src && (e.sourceHandle || "out") === handle));
+    commitHistory(before, "删除连线");
     markDirty(); redrawEdges();
   }));
 }
@@ -857,6 +933,160 @@ function fitView() {
   FL.zoom = Math.min(1.3, Math.max(0.35, Math.min(vp.width / (maxX - minX), vp.height / (maxY - minY))));
   FL.pan = { x: -minX * FL.zoom + 20, y: -minY * FL.zoom + 20 };
   applyTransform();
+}
+
+/** 自动排版：按连线关系分层（左→右），分支按出口顺序排布，回边/环不参与分层；可撤销 */
+function autoLayoutFlow() {
+  if (!FL.curId || !FL.nodes.length) { toast("当前没有可排版的流程", true); return; }
+  if ($("#fl-modal-mask")?.classList.contains("hidden") === false) return;
+  const before = flowSnapshot();
+  const nodes = FL.nodes;
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const orderIndex = new Map(nodes.map((n, i) => [n.id, i]));
+  const out = new Map(nodes.map(n => [n.id, []]));
+  const undirected = new Map(nodes.map(n => [n.id, []]));
+  for (const e of FL.edges) {
+    if (!e || !byId.has(e.source) || !byId.has(e.target) || e.source === e.target) continue;
+    out.get(e.source).push(e);
+    undirected.get(e.source).push(e.target);
+    undirected.get(e.target).push(e.source);
+  }
+  // 同一节点的多个出口按手柄定义顺序（如「是」在「否」上方），同手柄内保持原连接顺序
+  for (const n of nodes) {
+    const hs = nodeHandles(n.nodeType).map(h => h.id);
+    out.get(n.id).sort((a, b) => {
+      const ia = hs.indexOf(a.sourceHandle || "out"), ib = hs.indexOf(b.sourceHandle || "out");
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || orderIndex.get(a.target) - orderIndex.get(b.target);
+    });
+  }
+  // 弱连通分量（没有连线的孤点各自成组）
+  const compId = new Map();
+  const comps = [];
+  for (const n of nodes) {
+    if (compId.has(n.id)) continue;
+    const cid = comps.length, list = [];
+    const stack = [n.id];
+    compId.set(n.id, cid);
+    while (stack.length) {
+      const u = stack.pop();
+      list.push(u);
+      for (const v of undirected.get(u)) if (!compId.has(v)) { compId.set(v, cid); stack.push(v); }
+    }
+    comps.push(list);
+  }
+  const startNode = nodes.find(n => n.nodeType === "start");
+  const compOrder = comps.map((list, cid) => ({
+    list, cid,
+    main: startNode ? list.includes(startNode.id) : false,
+    minIdx: Math.min(...list.map(id => orderIndex.get(id))),
+    minY: Math.min(...list.map(id => byId.get(id).position.y)),
+    minX: Math.min(...list.map(id => byId.get(id).position.x)),
+  })).sort((a, b) => (b.main - a.main) || (a.minY - b.minY) || (a.minX - b.minX) || (a.minIdx - b.minIdx));
+
+  const H_GAP = 84, V_GAP = 40, BAND_GAP = 120;
+  const heightOf = id => {
+    const el = document.getElementById(`fl-node-${id}`);
+    return (el && el.offsetHeight) || 78;
+  };
+  let curBandY = 0;
+  for (const comp of compOrder) {
+    const ids = comp.list;
+    const idSet = new Set(ids);
+    // DFS 标记回边（环）：避免循环体把层级无限拉长
+    const color = new Map();
+    const back = new Set();
+    const dfs = u => {
+      color.set(u, 1);
+      for (const e of out.get(u)) {
+        if (!idSet.has(e.target)) continue;
+        const c = color.get(e.target) || 0;
+        if (c === 0) dfs(e.target);
+        else if (c === 1) back.add(e);
+      }
+      color.set(u, 2);
+    };
+    const dfsRoots = [];
+    if (startNode && idSet.has(startNode.id)) dfsRoots.push(startNode.id);
+    ids.filter(id => id !== startNode?.id).sort((a, b) => orderIndex.get(a) - orderIndex.get(b)).forEach(id => dfsRoots.push(id));
+    for (const id of dfsRoots) if (!color.get(id)) dfs(id);
+    // 去掉回边后做拓扑最长路径分层
+    const indeg = new Map(ids.map(id => [id, 0]));
+    const dagOut = new Map(ids.map(id => [id, []]));
+    const incoming = new Map(ids.map(id => [id, []]));
+    for (const u of ids) {
+      for (const e of out.get(u)) {
+        if (!idSet.has(e.target) || back.has(e)) continue;
+        dagOut.get(u).push(e);
+        incoming.get(e.target).push({ u, h: e.sourceHandle || "out" });
+        indeg.set(e.target, indeg.get(e.target) + 1);
+      }
+    }
+    const rank = new Map(ids.map(id => [id, 0]));
+    const queue = ids.filter(id => indeg.get(id) === 0).sort((a, b) => orderIndex.get(a) - orderIndex.get(b));
+    let qi = 0;
+    while (qi < queue.length) {
+      const u = queue[qi++];
+      for (const e of dagOut.get(u)) {
+        const v = e.target;
+        const nr = rank.get(u) + 1;
+        if (nr > rank.get(v)) rank.set(v, nr);
+        indeg.set(v, indeg.get(v) - 1);
+        if (indeg.get(v) === 0) queue.push(v);
+      }
+    }
+    // 未入队节点（极端环结构）兜底放到当前所在层
+    for (const id of ids) if (indeg.get(id) > 0) rank.set(id, rank.get(id) || 0);
+    const rawLayers = [];
+    for (const id of ids) {
+      const r = rank.get(id) || 0;
+      (rawLayers[r] = rawLayers[r] || []).push(id);
+    }
+    const layers = rawLayers.filter(layer => layer && layer.length);
+    if (!layers.length) continue;
+    // 层内按前驱重心排序，减少连线交叉（两遍）
+    for (let pass = 0; pass < 2; pass++) {
+      const pos = new Map();
+      layers.forEach(layer => layer.forEach((id, idx) => pos.set(id, idx)));
+      for (let r = 1; r < layers.length; r++) {
+        const layer = layers[r];
+        const score = new Map();
+        layer.forEach((id, idx) => {
+          const preds = incoming.get(id) || [];
+          if (!preds.length) { score.set(id, idx); return; }
+          const avg = preds.reduce((s, p) => s + (pos.get(p.u) ?? 0), 0) / preds.length;
+          const hRank = Math.min(...preds.map(p => {
+            const hs = nodeHandles(byId.get(p.u).nodeType).map(h => h.id);
+            const i = hs.indexOf(p.h);
+            return i < 0 ? 99 : i;
+          }));
+          score.set(id, avg + hRank * 0.01 + idx * 0.0001);
+        });
+        layer.sort((a, b) => score.get(a) - score.get(b));
+      }
+    }
+    const colHeights = layers.map(layer => layer.reduce((s, id, i) => s + heightOf(id) + (i ? V_GAP : 0), 0));
+    const maxH = Math.max(...colHeights, 0);
+    layers.forEach((layer, r) => {
+      const x = r * (NODE_W + H_GAP);
+      let y = curBandY + (maxH - colHeights[r]) / 2;
+      for (const id of layer) {
+        const n = byId.get(id);
+        n.position = { x: Math.round(x), y: Math.round(y) };
+        y += heightOf(id) + V_GAP;
+      }
+    });
+    curBandY += maxH + BAND_GAP;
+  }
+  if (before === flowSnapshot()) {
+    fitView();
+    toast("当前已是自动排版结果");
+    return;
+  }
+  commitHistory(before, "自动排版");
+  renderCanvas();
+  updateSelection();
+  markDirty();
+  fitView();
 }
 
 function bindCanvas() {
@@ -916,16 +1146,36 @@ function bindCanvas() {
       updateSelection();
     }
   });
-  document.addEventListener("keydown", e => {
+  // 文档级快捷键只保留一份：重复进入流程编排页时移除旧监听，避免 Ctrl+Z 一次撤销多步
+  if (FL._docKeyHandler) document.removeEventListener("keydown", FL._docKeyHandler);
+  FL._docKeyHandler = e => {
     if (!$("#fl-viewport") || $("#fl-modal-mask")?.classList.contains("hidden") === false) return;
-    const tag = (document.activeElement?.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    const ae = document.activeElement;
+    const tag = (ae?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || ae?.isContentEditable) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const k = (e.key || "").toLowerCase();
+      if (k === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redoFlow(); else undoFlow();
+        return;
+      }
+      if (k === "y") {
+        e.preventDefault();
+        redoFlow();
+        return;
+      }
+    }
     if ((e.key === "Delete" || e.key === "Backspace") && FL.sel.size) {
       e.preventDefault();
-      [...FL.sel].forEach(removeNode);
+      const ids = [...FL.sel];
+      const before = flowSnapshot();
+      ids.forEach(id => removeNode(id, { skipHistory: true }));
+      commitHistory(before, "删除节点");
     }
     if (e.key === "Escape") { FL.sel = new Set(); updateSelection(); }
-  });
+  };
+  document.addEventListener("keydown", FL._docKeyHandler);
 }
 
 function updateSelection() {
@@ -935,6 +1185,7 @@ function updateSelection() {
 function startNodeDrag(e, nodeEl) {
   const id = nodeEl.dataset.id;
   if (!FL.sel.has(id)) { if (!e.shiftKey) FL.sel = new Set([id]); else FL.sel.add(id); updateSelection(); }
+  const beforeSnap = flowSnapshot();
   const start = screenToStage(e.clientX, e.clientY);
   const origins = new Map([...FL.sel].map(sid => {
     const n = FL.nodes.find(x => x.id === sid);
@@ -959,7 +1210,10 @@ function startNodeDrag(e, nodeEl) {
   const up = () => {
     document.removeEventListener("pointermove", move);
     document.removeEventListener("pointerup", up);
-    if (FL.dragging?.moved) markDirty();
+    if (FL.dragging?.moved) {
+      commitHistory(beforeSnap, "移动节点");
+      markDirty();
+    }
     setTimeout(() => { FL.dragging = null; }, 0);
   };
   document.addEventListener("pointermove", move);
@@ -991,17 +1245,21 @@ function startConnection(e, source, handle) {
 }
 
 function connect(source, handle, target) {
+  const before = flowSnapshot();
   FL.edges = FL.edges.filter(e => !(e.source === source && (e.sourceHandle || "out") === handle));
   FL.edges.push({ source, target, sourceHandle: handle });
+  commitHistory(before, "连接节点");
   markDirty(); redrawEdges();
 }
 
-function removeNode(id) {
+function removeNode(id, opts) {
+  const before = opts?.skipHistory ? null : flowSnapshot();
   FL.nodes = FL.nodes.filter(n => n.id !== id);
   FL.edges = FL.edges.filter(e => e.source !== id && e.target !== id);
   FL.sel.delete(id);
   const el = $(`#fl-node-${id}`);
   if (el) el.remove();
+  if (!opts?.skipHistory) commitHistory(before, "删除节点");
   markDirty(); redrawEdges();
   closeFlModal();
 }
@@ -1025,6 +1283,7 @@ function selectedAnchor() {
 
 function addNode(type) {
   if (type === "start" && FL.nodes.some(n => n.nodeType === "start")) { toast("已存在「开始」节点", true); return; }
+  const before = flowSnapshot();
   const id = `n${FL.seq++}`;
   const pos = selectedAnchor()?.position || canvasCenterPos();
   const node = { id, nodeType: type, position: { x: pos.x + 240, y: pos.y }, name: "", ...defaultParams(type) };
@@ -1039,6 +1298,7 @@ function addNode(type) {
     for (const o of old) FL.edges.push({ source: id, target: o.target, sourceHandle: "out" });
   }
   FL.sel = new Set([id]); updateSelection();
+  commitHistory(before, "添加节点");
   markDirty(); redrawEdges();
 }
 
@@ -1307,7 +1567,9 @@ function aiChatFinish(msg, outcome, aborted) {
     const ops = outcome.done.ops || [];
     if (ops.length) {
       try {
+        const before = flowSnapshot();
         const applied = applyAiOps(ops);
+        commitHistory(before, "AI 编排");
         FL.sel = new Set(applied.newIds); updateSelection();
         renderCanvas(); redrawEdges(); markDirty();
         const bits = [];
@@ -1598,6 +1860,7 @@ function insertRecording(doc, name) {
 async function insertToolFragment(frag, name) {
   const nodesIn = Array.isArray(frag?.nodes) ? frag.nodes : [];
   if (!nodesIn.length) { toast("该工具没有节点", true); return; }
+  const before = flowSnapshot();
   // 位置：放在现有内容最右侧
   const maxX = FL.nodes.length ? Math.max(...FL.nodes.map(n => n.position.x)) : 0;
   const baseX = maxX + 140, baseY = 120;
@@ -1627,6 +1890,7 @@ async function insertToolFragment(frag, name) {
   }
   FL.edges.push(...newEdges);
   FL.sel = new Set(newNodes.map(n => n.id)); updateSelection();
+  commitHistory(before, name ? `插入「${name}」` : "插入片段");
   markDirty(); redrawEdges();
   toast(`已插入工具「${name}」（${newNodes.length} 节点）`);
 }
@@ -1748,6 +2012,7 @@ async function openNodeEditor(id) {
   }
 
   $("#ne-ok").onclick = () => {
+    const before = flowSnapshot();
     n.name = $("#ne-name").value.trim();
     readNodeFields(n);
     closeFlModal();
@@ -1757,6 +2022,7 @@ async function openNodeEditor(id) {
       el.replaceWith(fresh);
       fresh.classList.toggle("selected", FL.sel.has(n.id));
     }
+    commitHistory(before, "编辑节点");
     markDirty(); redrawEdges();
   };
 
