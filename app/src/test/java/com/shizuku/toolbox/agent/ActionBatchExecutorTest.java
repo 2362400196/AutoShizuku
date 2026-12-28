@@ -54,6 +54,17 @@ public class ActionBatchExecutorTest {
         boolean advanceVersion = true;
         Runnable onStep = null;
         String cancelledStatus = "CANCELLED";
+        // P0-1：模拟 AgentRuntime 的真实分支
+        /** dispatch 显式给出 SUCCEEDED 并返回 CONTINUE（普通成功动作） */
+        boolean dispatchExplicitSuccess = false;
+        /** 指定步 dispatch 给出 UNCERTAIN 但返回 CONTINUE（效果未核实、等待后置验证） */
+        int dispatchUncertainContinueAt = -1;
+        /** verify 阶段按 StepVerifyPolicy.noPostcondition 执行（无后置条件分支） */
+        boolean useVerifyPolicyNoPostcondition = false;
+        /** verify 阶段保留 dispatch 写入的状态并返回 CONTINUE（不收敛、不补成功） */
+        boolean verifyPreserveStatus = false;
+        /** verify 阶段故意不给出终态（仍为 RUNNING）并返回 CONTINUE */
+        boolean verifyLeaveRunning = false;
 
         @Override
         public ActionBatchExecutor.Flow prepareStep(BatchExecutionContext ctx, int index,
@@ -94,6 +105,15 @@ public class ActionBatchExecutorTest {
             if (markDispatchFlag && action.type.startsWith("send")) {
                 ctx.dispatchedSideEffect = true;
             }
+            if (index == dispatchUncertainContinueAt) {
+                sr.status = StepResult.UNCERTAIN;
+                sr.errorCode = "EFFECT_UNCERTAIN";
+                return ActionBatchExecutor.Flow.CONTINUE;
+            }
+            if (dispatchExplicitSuccess) {
+                sr.status = StepResult.SUCCEEDED;
+                return ActionBatchExecutor.Flow.CONTINUE;
+            }
             sr.status = StepResult.RUNNING;
             return ActionBatchExecutor.Flow.CONTINUE;
         }
@@ -106,6 +126,27 @@ public class ActionBatchExecutorTest {
                 ctx.stateVersion = ctx.stateVersion + 1;
             }
             sr.verificationLatencyMs = 7;
+            if (useVerifyPolicyNoPostcondition) {
+                StepVerifyPolicy.Decision pd = StepVerifyPolicy.noPostcondition(sr.status,
+                        action == null ? "" : action.id, action == null ? "" : action.type,
+                        sideEffect.contains(action == null ? "" : action.id));
+                sr.status = pd.stepStatus;
+                if (!pd.errorCode.isEmpty()) {
+                    sr.errorCode = pd.errorCode;
+                }
+                if (!pd.errorMessage.isEmpty()) {
+                    sr.errorMessage = pd.errorMessage;
+                }
+                return pd.action == StepVerifyPolicy.Action.STOP
+                        ? ActionBatchExecutor.Flow.STOP : ActionBatchExecutor.Flow.CONTINUE;
+            }
+            if (verifyLeaveRunning) {
+                sr.status = StepResult.RUNNING;
+                return ActionBatchExecutor.Flow.CONTINUE;
+            }
+            if (verifyPreserveStatus) {
+                return ActionBatchExecutor.Flow.CONTINUE;
+            }
             if (index == verifyStopAt) {
                 sr.status = StepResult.FAILED;
                 sr.errorCode = "POSTCONDITION_FAILED";
@@ -460,5 +501,126 @@ public class ActionBatchExecutorTest {
             assertEquals("boom", expected.getMessage());
         }
         assertEquals(0, c.stepResults.size());
+    }
+
+    // ------------------------------------------------------------ 8. P0-1：UNCERTAIN 不得被无 postcondition 覆盖为成功
+
+    @Test
+    public void p0_1_uncertainNoPostcondition_remainsUncertain_andStopsSendDeleteSubmit() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.dispatchUncertainContinueAt = 0;
+        d.useVerifyPolicyNoPostcondition = true;
+        d.sideEffect.addAll(Arrays.asList("tap", "send_message", "delete_message", "submit_form"));
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "tap"), act("a2", "send_message"),
+                        act("a3", "delete_message"), act("a4", "submit_form")), d);
+        assertTrue(r.stopped);
+        assertEquals("verify_stop", r.stopPhase);
+        assertEquals("a1", r.stopStepId);
+        assertEquals("仅派发第 1 步；后续发送/删除/提交一律不得派发", Arrays.asList(0), d.dispatched);
+        assertEquals(1, c.stepResults.size());
+        StepResult s0 = c.stepResults.get(0);
+        assertEquals("Dispatcher 返回 UNCERTAIN 且无 postcondition 必须保持 UNCERTAIN",
+                StepResult.UNCERTAIN, s0.status);
+        assertEquals(StepVerifyPolicy.ERROR_UNCERTAIN_UNVERIFIED, s0.errorCode);
+        assertTrue(s0.errorMessage != null && s0.errorMessage.contains("a1"));
+        assertEquals(0, r.stepsSucceeded);
+        assertEquals(1, r.stepsUncertain);
+        assertTrue(c.recoveryRequired);
+        assertFalse(d.calls.contains("prepare:1"));
+        assertFalse(d.calls.contains("dispatch:1"));
+        assertFalse(d.calls.contains("prepare:2"));
+        assertFalse(d.calls.contains("prepare:3"));
+    }
+
+    @Test
+    public void p0_1_ordinaryNoPostconditionAction_preservesDispatcherStatusWithoutFabricating() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.dispatchExplicitSuccess = true;
+        d.useVerifyPolicyNoPostcondition = true;
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "launch_app"), act("a2", "wait_until")), d);
+        assertTrue(r.completed);
+        assertFalse(r.stopped);
+        assertEquals(2, r.stepsSucceeded);
+        assertEquals(StepResult.SUCCEEDED, c.stepResults.get(0).status);
+        assertEquals(StepResult.SUCCEEDED, c.stepResults.get(1).status);
+        assertEquals(Arrays.asList(0, 1), d.dispatched);
+    }
+
+    @Test
+    public void p0_1_verifyLeavesRunning_notFabricatedAsSuccess_stopsWithUncertain() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.verifyLeaveRunning = true;
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "tap"), act("a2", "send_message")), d);
+        assertTrue(r.stopped);
+        assertEquals("验证阶段未给出终态时不得补成功，必须按未决 UNCERTAIN 停止",
+                "verify_unresolved", r.stopPhase);
+        assertEquals(Arrays.asList(0), d.dispatched);
+        assertEquals(1, c.stepResults.size());
+        StepResult s0 = c.stepResults.get(0);
+        assertEquals(StepResult.UNCERTAIN, s0.status);
+        assertEquals(StepVerifyPolicy.ERROR_VERIFY_UNRESOLVED, s0.errorCode);
+        assertEquals(0, r.stepsSucceeded);
+        assertTrue(c.recoveryRequired);
+        assertFalse(d.calls.contains("prepare:1"));
+    }
+
+    @Test
+    public void p0_1_uncertainPreservedByVerify_stillBlocksNextSideEffectStep() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.dispatchUncertainContinueAt = 0;
+        d.verifyPreserveStatus = true;
+        d.sideEffect.addAll(Arrays.asList("tap", "send_message"));
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "tap"), act("a2", "send_message")), d);
+        assertTrue(r.stopped);
+        assertEquals("side_effect_blocked", r.stopPhase);
+        assertEquals("a2", r.stopStepId);
+        assertEquals("UNCERTAIN 后发送步骤不得派发", Arrays.asList(0), d.dispatched);
+        assertEquals(2, c.stepResults.size());
+        assertEquals(StepResult.UNCERTAIN, c.stepResults.get(0).status);
+        assertEquals(StepResult.FAILED, c.stepResults.get(1).status);
+        assertEquals("BLOCKED_AFTER_FAILURE", c.stepResults.get(1).errorCode);
+        assertFalse(d.calls.contains("dispatch:1"));
+    }
+
+    @Test
+    public void p0_1_postconditionSuccess_convergesUncertainToSucceededAndContinues() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.dispatchUncertainContinueAt = 0;
+        // FakeDriver 默认 verifyStep 收敛为 SUCCEEDED（等价于 AgentRuntime 后置条件验证通过）
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "tap"), act("a2", "wait_until")), d);
+        assertTrue(r.completed);
+        assertFalse(r.stopped);
+        assertEquals(StepResult.SUCCEEDED, c.stepResults.get(0).status);
+        assertEquals(StepResult.SUCCEEDED, c.stepResults.get(1).status);
+        assertEquals(Arrays.asList(0, 1), d.dispatched);
+    }
+
+    @Test
+    public void p0_1_postconditionFailure_stopsPlanAndBlocksDangerousNextStep() throws Exception {
+        FakeDriver d = new FakeDriver();
+        d.dispatchExplicitSuccess = true;
+        d.verifyStopAt = 0;
+        d.sideEffect.addAll(Arrays.asList("tap", "send_message"));
+        BatchExecutionContext c = ctx();
+        ActionBatchExecutor.Result r = new ActionBatchExecutor().execute(c,
+                actions(act("a1", "tap"), act("a2", "send_message")), d);
+        assertTrue(r.stopped);
+        assertEquals("verify_stop", r.stopPhase);
+        assertEquals(Arrays.asList(0), d.dispatched);
+        assertEquals(1, c.stepResults.size());
+        assertEquals(StepResult.FAILED, c.stepResults.get(0).status);
+        assertEquals(StepVerifyPolicy.ERROR_POSTCONDITION_FAILED, c.stepResults.get(0).errorCode);
+        assertTrue(c.recoveryRequired);
+        assertFalse(d.calls.contains("prepare:1"));
     }
 }

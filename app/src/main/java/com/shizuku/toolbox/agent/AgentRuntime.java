@@ -55,6 +55,11 @@ public final class AgentRuntime {
     public static final String ST_INVALID_PLAN = "INVALID_PLAN";
     /** 技能总超时（total_timeout_ms）到达：停止剩余动作并返回结构化超时状态 */
     public static final String ST_TOTAL_TIMEOUT = "TOTAL_TIMEOUT";
+    /**
+     * APERT Runtime P0-1：动作已派发但效果无法核实（待核实独立终态）。
+     * 不得被「无后置条件」分支覆盖为 SUCCESS；需重新感知并通过独立明确条件验证后才能收敛。
+     */
+    public static final String ST_UNCERTAIN = StepVerifyPolicy.ST_UNCERTAIN;
 
     /** 外部 task_id → 当前活跃任务实例 ID（UUID）；putIfAbsent 原子占位，finally 按实例释放 */
     private static final ConcurrentHashMap<String, String> ACTIVE_IDS = new ConcurrentHashMap<>();
@@ -1402,10 +1407,6 @@ public final class AgentRuntime {
                 @Override
                 public ActionBatchExecutor.Flow verifyStep(BatchExecutionContext ctx, int index,
                                                            AgentModels.Action a, StepResult sr) throws Exception {
-                    if (a.postcondition == null || a.postcondition.isEmpty()) {
-                        sr.status = StepResult.SUCCEEDED;
-                        return ActionBatchExecutor.Flow.CONTINUE;
-                    }
                     TraceRecorder.Step step = curStep;
                     if (step == null) {
                         step = new TraceRecorder.Step(a.id, a.type);
@@ -1413,6 +1414,38 @@ public final class AgentRuntime {
                         step.actionDigest = sr.actionDigest;
                         step.startedAtMs = sr.startedAtMs;
                         curStep = step;
+                    }
+                    boolean sideEffectStep = curDecision != null && curDecision.sideEffect;
+                    // APERT Runtime P0-1：没有后置条件不等于动作已验证成功。
+                    // 无 postcondition 分支只保留 Dispatcher 已给出的状态（UNCERTAIN 保持 UNCERTAIN 并停止），
+                    // 禁止无条件覆盖为 SUCCEEDED；未决状态同样不得补成功。
+                    if (a.postcondition == null || a.postcondition.isEmpty()) {
+                        StepVerifyPolicy.Decision pd = StepVerifyPolicy.noPostcondition(
+                                sr.status, a.id, a.type, sideEffectStep);
+                        sr.status = pd.stepStatus;
+                        sr.errorCode = pd.errorCode;
+                        sr.errorMessage = pd.errorMessage;
+                        if (pd.planFinalStatus != null) {
+                            outcome.finalStatus = pd.planFinalStatus;
+                            outcome.finalError = pd.planFinalError;
+                        }
+                        if (StepVerifyPolicy.Action.STOP == pd.action) {
+                            if (StepResult.UNCERTAIN.equals(pd.stepStatus)) {
+                                ctx.recoveryRequired = true;
+                                step.status = StepResult.UNCERTAIN;
+                                step.error = pd.errorCode;
+                                AuditLog.write("step_uncertain_unverified", new JSONObject()
+                                        .put("task_id", taskId).put("plan_id", planId)
+                                        .put("trace_id", traceId).put("step_id", a.id)
+                                        .put("action_type", a.type)
+                                        .put("side_effect", sideEffectStep)
+                                        .put("task_final_status",
+                                                pd.planFinalStatus == null ? "" : pd.planFinalStatus)
+                                        .put("reason", pd.errorMessage));
+                            }
+                            return ActionBatchExecutor.Flow.STOP;
+                        }
+                        return ActionBatchExecutor.Flow.CONTINUE;
                     }
                     JSONObject resolvedTarget = curDr == null ? null : curDr.resolvedTarget;
                     long v0 = android.os.SystemClock.uptimeMillis();
@@ -1422,35 +1455,60 @@ public final class AgentRuntime {
                     step.verifyLevel = post.level;
                     sr.verificationLatencyMs = step.verifyMs;
                     RuntimeMetrics.recordVerify(step.verifyMs);
+                    boolean priorUncertain = StepResult.UNCERTAIN.equals(sr.status);
                     if (!post.success) {
-                        if (timedOut.getAsBoolean() && !cancelFlag.get()) {
+                        boolean totalTimeout = timedOut.getAsBoolean() && !cancelFlag.get();
+                        StepVerifyPolicy.Decision pd = totalTimeout
+                                ? StepVerifyPolicy.postconditionTimeout(priorUncertain,
+                                        a.id, a.type, totalTimeoutBudgetMs)
+                                : StepVerifyPolicy.postconditionFailed(priorUncertain,
+                                        a.id, a.type, post.detail);
+                        sr.status = pd.stepStatus;
+                        sr.errorCode = pd.errorCode;
+                        sr.errorMessage = pd.errorMessage;
+                        outcome.finalStatus = pd.planFinalStatus;
+                        outcome.finalError = pd.planFinalError;
+                        ctx.recoveryRequired = true;
+                        if (totalTimeout) {
                             step.status = ST_TOTAL_TIMEOUT;
-                            step.error = "超过技能总超时上限 " + totalTimeoutBudgetMs + "ms（后置条件验证期间）";
+                            step.error = pd.errorMessage;
                             JSONObject to = AgentModels.result(taskId, a, ST_TOTAL_TIMEOUT,
-                                    System.currentTimeMillis(), post.waitedMs, resolvedTarget, step.error);
+                                    System.currentTimeMillis(), post.waitedMs, resolvedTarget,
+                                    pd.errorMessage);
                             putQuiet(to, "timeout_kind", "total_timeout");
                             results.put(to);
-                            outcome.finalStatus = ST_TOTAL_TIMEOUT;
-                            outcome.finalError = a.id + "：" + step.error;
-                            sr.status = StepResult.FAILED;
-                            sr.errorCode = ST_TOTAL_TIMEOUT;
-                            sr.errorMessage = step.error;
+                        } else if (priorUncertain) {
+                            step.status = StepResult.UNCERTAIN;
+                            step.error = pd.errorMessage;
+                            JSONObject res = AgentModels.result(taskId, a, StepResult.UNCERTAIN,
+                                    System.currentTimeMillis(), post.waitedMs, resolvedTarget,
+                                    pd.errorMessage);
+                            putQuiet(res, "postcondition_failed", true);
+                            putQuiet(res, "effect_status", ActionDispatcher.EFFECT_UNCERTAIN);
+                            results.put(res);
                         } else {
                             step.status = "POSTCONDITION_FAILED";
                             step.error = post.detail;
                             results.put(AgentModels.result(taskId, a, "POSTCONDITION_FAILED",
                                     System.currentTimeMillis(), post.waitedMs, resolvedTarget,
                                     "后置条件未满足：" + post.detail));
-                            outcome.finalStatus = "POSTCONDITION_FAILED";
-                            outcome.finalError = a.id + " 后置条件未满足：" + post.detail;
-                            sr.status = StepResult.FAILED;
-                            sr.errorCode = "POSTCONDITION_FAILED";
-                            sr.errorMessage = post.detail;
                         }
                         return ActionBatchExecutor.Flow.STOP;
                     }
-                    // 后置条件通过：效果已由后置条件确认，不再因派发阶段 effect=uncertain 阻断后续步骤
-                    sr.status = StepResult.SUCCEEDED;
+                    // 后置条件通过（重新感知 + 独立明确结果条件）：效果确认，允许收敛为 SUCCEEDED；
+                    // 若原派发效果为 UNCERTAIN，将其从待核实列表移除并标记结果已确认。
+                    StepVerifyPolicy.Decision okd = StepVerifyPolicy.postconditionPassed(priorUncertain);
+                    sr.status = okd.stepStatus;
+                    sr.errorCode = "";
+                    sr.errorMessage = "";
+                    if (okd.convergedFromUncertain) {
+                        resolveUncertainAfterPostcondition(a.id, uncertainActions, results);
+                        AuditLog.write("uncertain_resolved", new JSONObject()
+                                .put("task_id", taskId).put("plan_id", planId)
+                                .put("trace_id", traceId).put("step_id", a.id)
+                                .put("action_type", a.type)
+                                .put("method", "postcondition"));
+                    }
                     return ActionBatchExecutor.Flow.CONTINUE;
                 }
 
@@ -1757,6 +1815,10 @@ public final class AgentRuntime {
                     if (dispatchThrew) {
                         changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
                         replayOutcome = "uncertain_dispatch_exception";
+                    } else if (ST_UNCERTAIN.equals(finalStatus)) {
+                        // P0-1：UNCERTAIN 为独立待核实终态，占位按不确定保留（禁止普通释放/重复派发）
+                        changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
+                        replayOutcome = "uncertain_unverified";
                     } else if (success && uncertainActions.length() > 0) {
                         changed = PlanReplayGuard.markUncertain(replayFingerprint, instanceId);
                         replayOutcome = "uncertain_success";
@@ -1908,6 +1970,37 @@ public final class AgentRuntime {
         return out;
     }
 
+    /**
+     * APERT Runtime P0-1：派发效果为 UNCERTAIN 的动作经独立后置条件验证通过后收敛：
+     * 从不确定动作列表移除，并把对应结果条目标记为已确认（保留派发时 effect_status 以便审计追溯）。
+     */
+    private static void resolveUncertainAfterPostcondition(String actionId, JSONArray uncertainActions,
+                                                           JSONArray results) {
+        try {
+            for (int i = uncertainActions.length() - 1; i >= 0; i--) {
+                JSONObject u = uncertainActions.optJSONObject(i);
+                if (u != null && actionId.equals(u.optString("action_id", ""))) {
+                    uncertainActions.remove(i);
+                }
+            }
+            for (int i = 0; i < results.length(); i++) {
+                JSONObject r = results.optJSONObject(i);
+                if (r != null && actionId.equals(r.optString("action_id", ""))) {
+                    String prevEffect = r.optString("effect_status", "");
+                    if (!prevEffect.isEmpty() && !ActionDispatcher.EFFECT_UNCERTAIN.equals(prevEffect)) {
+                        continue;
+                    }
+                    putQuiet(r, "dispatch_effect_status", ActionDispatcher.EFFECT_UNCERTAIN);
+                    putQuiet(r, "effect_status", ActionDispatcher.EFFECT_CONFIRMED);
+                    putQuiet(r, "verified", true);
+                    putQuiet(r, "postcondition_verified", true);
+                    putQuiet(r, "effect_detail", "后置条件验证通过，已确认动作生效");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 应用级护栏 NEEDS_USER 的统一提示（交还用户，不绕过自动操作） */
     private static String handoffHint() {
         return "应用级护栏判定该计划涉及需用户本人操作的应用（user_only：系统设置/权限管理/支付金融等），"
@@ -1977,6 +2070,7 @@ public final class AgentRuntime {
         }
         switch (status) {
             case ST_REPLAN_REQUIRED:
+            case ST_UNCERTAIN:
             case "POSTCONDITION_FAILED":
             case "PRECONDITION_FAILED":
                 return true;

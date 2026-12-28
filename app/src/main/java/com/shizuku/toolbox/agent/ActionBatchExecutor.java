@@ -240,9 +240,25 @@ public final class ActionBatchExecutor {
             }
 
             // 6) 后置条件验证（仅在派发成功后进入）
+            // APERT Runtime P0-1：没有后置条件不等于动作已验证成功。verifyStep 返回后若步骤
+            // 仍未给出明确终态（RUNNING/PENDING/空），不得由执行器兜底补成 SUCCEEDED，
+            // 必须按未决 UNCERTAIN 停止，交上游重新感知/核实。
             f = driver.verifyStep(ctx, index, action, sr);
-            if (StepResult.RUNNING.equals(sr.status) || StepResult.PENDING.equals(sr.status)) {
-                sr.status = StepResult.SUCCEEDED;
+            if (sr.status == null || StepResult.RUNNING.equals(sr.status)
+                    || StepResult.PENDING.equals(sr.status)) {
+                StepVerifyPolicy.Decision ud = StepVerifyPolicy.unresolvedStatus(
+                        action == null ? "" : action.id,
+                        action == null ? "" : action.type, sr.status);
+                sr.status = ud.stepStatus;
+                sr.errorCode = ud.errorCode;
+                sr.errorMessage = ud.errorMessage;
+                ctx.recoveryRequired = true;
+                finishStep(ctx, driver, index, action, sr);
+                res.stopped = true;
+                res.stopPhase = "verify_unresolved";
+                res.stopStepId = sr.stepId;
+                count(res, sr);
+                return res;
             }
             finishStep(ctx, driver, index, action, sr);
             if (f == Flow.STOP) {
